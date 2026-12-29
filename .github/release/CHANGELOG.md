@@ -13,6 +13,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Make the Git panel work like VS Code's, with Staged Changes and Changes sections, and stage, unstage and discard buttons instead of checkboxes.
 - Show the commit graph below the changes in the Git panel, in a section you can resize or collapse, instead of in a History tab.
 - Add buttons to the Graph section to go to the current commit, fetch, pull, push and refresh.
+- Turn on sticky scroll, bracket colors and the VS Code keymap by default.
 - Free memory after closing a Git diff on Linux.
 
 ## 1.8.1 - 2026-12-22

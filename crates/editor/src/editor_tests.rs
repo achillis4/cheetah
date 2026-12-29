@@ -41825,6 +41825,57 @@ async fn test_no_duplicated_sticky_headers(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_sticky_header_count_below_expanded_deletion(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    update_test_editor_settings(cx, &|settings| {
+        settings.sticky_scroll = Some(settings::StickyScrollContent {
+            enabled: Some(true),
+        });
+    });
+
+    let mut cx = EditorTestContext::new(cx).await;
+    cx.set_state(indoc! {"
+        fn first() {
+            one();
+        }
+        fn second() {
+            ˇtwo();
+        }
+    "});
+    cx.update_buffer(|buffer, cx| buffer.set_language(Some(rust_lang()), cx));
+    cx.set_head_text(indoc! {"
+        // deleted
+        // deleted
+        // deleted
+        fn first() {
+            one();
+        }
+        fn second() {
+            two();
+        }
+    "});
+    cx.run_until_parked();
+    cx.update_editor(|editor, window, cx| {
+        editor.expand_all_diff_hunks(&ExpandAllDiffHunks, window, cx);
+    });
+    cx.run_until_parked();
+
+    cx.update_editor(|editor, window, cx| {
+        let snapshot = editor.snapshot(window, cx);
+        let counts = (0..9)
+            .map(|row| {
+                editor.visible_sticky_header_count_for_point(
+                    &snapshot,
+                    DisplayPoint::new(DisplayRow(row), 0),
+                    cx,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(counts, [0, 0, 0, 0, 1, 0, 0, 1, 0]);
+    });
+}
+
+#[gpui::test]
 async fn test_autoscroll_margin_reserves_sticky_header_space(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     update_test_editor_settings(cx, &|settings| {

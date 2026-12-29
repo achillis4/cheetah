@@ -7,10 +7,10 @@ use crate::{
 };
 use gpui::{App, Bounds, Context, Pixels, Window};
 use language::Point;
-use multi_buffer::Anchor;
+use multi_buffer::{Anchor, ToPoint as _};
 use settings::Settings;
 use std::cmp;
-use text::Bias;
+use text::{Bias, ToPoint as _};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Autoscroll {
@@ -332,13 +332,27 @@ impl Editor {
             return 0;
         }
 
-        let Some(buffer_snapshot) = display_map.buffer_snapshot().as_singleton() else {
+        let multi_buffer_snapshot = display_map.buffer_snapshot();
+        if multi_buffer_snapshot.as_singleton().is_none() {
+            return 0;
+        }
+
+        // Even in a singleton, expanded diff hunks make positions differ from those in the buffer.
+        let Some((text_anchor, buffer_snapshot)) = multi_buffer_snapshot.anchor_to_buffer_anchor(
+            multi_buffer_snapshot.anchor_before(target_point.to_point(display_map)),
+        ) else {
             return 0;
         };
-
-        let point = target_point.to_point(display_map);
+        let point = text_anchor.to_point(buffer_snapshot);
         let mut item_ranges = buffer_snapshot
             .outline_ranges_containing(point..point)
+            .filter_map(|item_range| {
+                let start = multi_buffer_snapshot
+                    .anchor_in_buffer(buffer_snapshot.anchor_after(item_range.start))?;
+                let end = multi_buffer_snapshot
+                    .anchor_in_buffer(buffer_snapshot.anchor_before(item_range.end))?;
+                Some(start.to_point(multi_buffer_snapshot)..end.to_point(multi_buffer_snapshot))
+            })
             .collect::<Vec<_>>();
         item_ranges.sort_by_key(|item_range| item_range.start);
 

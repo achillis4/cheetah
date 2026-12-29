@@ -443,7 +443,7 @@ pub struct LanguageSettingsContent {
     pub word_diff_enabled: Option<bool>,
     /// Whether to use tree-sitter bracket queries to detect and colorize the brackets in the editor.
     ///
-    /// Default: false
+    /// Default: true
     pub colorize_brackets: Option<bool>,
 }
 

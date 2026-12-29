@@ -111,7 +111,7 @@ pub struct EditorSettingsContent {
     pub fast_scroll_sensitivity: Option<f32>,
     /// Settings for sticking scopes to the top of the editor.
     ///
-    /// Default: sticky scroll is disabled
+    /// Default: sticky scroll is enabled
     pub sticky_scroll: Option<StickyScrollContent>,
     /// Whether the line numbers on editors gutter are relative or not.
     /// When "enabled" shows relative number of buffer lines, when "wrapped" shows
@@ -435,7 +435,7 @@ pub struct ScrollbarContent {
 pub struct StickyScrollContent {
     /// Whether sticky scroll is enabled.
     ///
-    /// Default: false
+    /// Default: true
     pub enabled: Option<bool>,
 }
 
