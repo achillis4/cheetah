@@ -5841,7 +5841,7 @@ fn panels_page() -> SettingsPage {
         ]
     }
 
-    fn git_panel_section() -> [SettingsPageItem; 19] {
+    fn git_panel_section() -> [SettingsPageItem; 20] {
         [
             SettingsPageItem::SectionHeader(n!("Git Panel")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -5956,6 +5956,24 @@ fn panels_page() -> SettingsPage {
                     pick: |settings_content| settings_content.git_panel.as_ref()?.sort_by.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.git_panel.get_or_insert_default().sort_by = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Smart Commit"),
+                description: n!("What to do when committing while no changes are staged."),
+                field: Box::new(SettingField {
+                    json_path: Some("git_panel.smart_commit"),
+                    pick: |settings_content| {
+                        settings_content.git_panel.as_ref()?.smart_commit.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .git_panel
+                            .get_or_insert_default()
+                            .smart_commit = value;
                     },
                 }),
                 metadata: None,

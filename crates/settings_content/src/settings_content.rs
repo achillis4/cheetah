@@ -610,12 +610,12 @@ pub struct GitPanelSettingsContent {
     pub default_width: Option<PixelSetting>,
     /// How entry statuses are displayed.
     ///
-    /// Default: icon
+    /// Default: letter
     pub status_style: Option<StatusStyle>,
 
     /// Whether to show file icons in the git panel.
     ///
-    /// Default: false
+    /// Default: true
     pub file_icons: Option<bool>,
 
     /// What to show for directories in the git panel.
@@ -639,9 +639,14 @@ pub struct GitPanelSettingsContent {
     /// Default: path
     pub sort_by: Option<GitPanelSortBy>,
 
+    /// What to do when committing while no changes are staged.
+    ///
+    /// Default: prompt
+    pub smart_commit: Option<GitPanelSmartCommit>,
+
     /// How to group entries in the git panel.
     ///
-    /// Default: status
+    /// Default: staging
     pub group_by: Option<GitPanelGroupBy>,
 
     /// Whether to collapse untracked files in the diff panel.
@@ -656,7 +661,7 @@ pub struct GitPanelSettingsContent {
 
     /// Whether to show the addition/deletion change count next to each file in the Git panel.
     ///
-    /// Default: true
+    /// Default: false
     pub diff_stats: Option<bool>,
 
     /// Whether to show a badge on the git panel icon with the count of uncommitted changes.
@@ -677,7 +682,7 @@ pub struct GitPanelSettingsContent {
 
     /// Default action when clicking a changed file in the Git panel.
     ///
-    /// Default: project_diff
+    /// Default: file_diff
     pub entry_primary_click_action: Option<GitPanelClickBehavior>,
 
     /// How commits are shown in the Git panel's History tab.
@@ -726,9 +731,9 @@ pub enum GitPanelHistoryStyle {
 #[serde(rename_all = "snake_case")]
 pub enum GitPanelClickBehavior {
     /// Open the project diff, showing all changed files.
-    #[default]
     ProjectDiff,
     /// Open a single-file diff view.
+    #[default]
     FileDiff,
     /// Open the file in the editor without a diff view.
     ViewFile,
@@ -770,10 +775,35 @@ pub enum GitPanelSortBy {
     strum::VariantNames,
 )]
 #[serde(rename_all = "snake_case")]
+pub enum GitPanelSmartCommit {
+    /// Ask whether to stage all changes and commit them.
+    #[default]
+    Prompt,
+    /// Stage all changes and commit them without asking.
+    Always,
+    /// Only commit changes that are already staged.
+    Never,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum GitPanelGroupBy {
     None,
-    #[default]
     Status,
+    #[default]
     Staging,
 }
 
@@ -793,9 +823,10 @@ pub enum GitPanelGroupBy {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum StatusStyle {
-    #[default]
     Icon,
     LabelColor,
+    #[default]
+    Letter,
 }
 
 #[with_fallible_options]

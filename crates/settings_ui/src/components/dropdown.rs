@@ -230,6 +230,8 @@ pub(crate) fn translated_setting_value(label: &str) -> Option<SharedString> {
         "Instruction" => tc!("setting value", "Instruction"),
         "KeepWindowOpen" => tc!("setting value", "Keep Window Open"),
         "LabelColor" => tc!("setting value", "Label Color"),
+        "Letter" => tc!("setting value", "Letter"),
+        "Prompt" => tc!("setting value", "Prompt"),
         "Last Used" => tc!("setting value", "Last Used"),
         "LastSession" => tc!("setting value", "Last Session"),
         "LastWorkspace" => tc!("setting value", "Last Workspace"),

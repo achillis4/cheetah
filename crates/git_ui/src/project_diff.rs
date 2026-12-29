@@ -1,7 +1,7 @@
 use crate::{
     branch_diff::BranchDiff,
     diff_multibuffer::DiffMultibuffer,
-    git_panel::{GitPanel, GitPanelAddon, GitStatusEntry},
+    git_panel::{GitPanel, GitPanelAddon, GitStatusEntry, StageIntent},
     staged_diff::StagedDiff,
     unstaged_diff::UnstagedDiff,
 };
@@ -239,6 +239,7 @@ impl ProjectDiff {
                         rhs_editor.set_read_only(false);
                         rhs_editor.register_addon(GitPanelAddon {
                             workspace: workspace_handle,
+                            stage_intent: StageIntent::Toggle,
                         });
                     });
                 },
@@ -973,6 +974,8 @@ mod tests {
             cx.update_global::<SettingsStore, _>(|store, cx| {
                 store.update_user_settings(cx, |settings| {
                     settings.editor.diff_view_style = Some(DiffViewStyle::Unified);
+                    settings.git_panel.get_or_insert_default().group_by =
+                        Some(settings::GitPanelGroupBy::Status);
                 });
             });
             theme_settings::init(theme::LoadThemes::JustBase, cx);

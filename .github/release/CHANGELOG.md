@@ -9,6 +9,7 @@ All notable user-facing changes to Wu are listed here, newest first.
 - Add a setting to disable extension auto-updates.
 - Fix input method resetting on window switch on X11.
 - Open another folder in the connected container or server.
+- Make the Git panel work like VS Code's, with Staged Changes and Changes sections, and stage, unstage and discard buttons instead of checkboxes.
 
 ## 1.8.1 - 2026-12-22
 

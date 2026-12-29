@@ -250,6 +250,10 @@
     "name": "切换工作树",
     "description": "将工作区切换到现有的关联工作树。在统一的工作树选择器中选择现有工作树时触发。"
   },
+  "git::Sync": {
+    "name": "同步",
+    "description": "从远程仓库拉取更改，然后推送本地提交。"
+  },
   "git::ToggleDiffBase": {
     "name": "切换差异基准",
     "description": "在 HEAD 和默认分支之间切换 Git 差异基准。"
