@@ -69,7 +69,7 @@ async fn test_invert_axis_on_panel_position_change(
     assert_eq!(
         dock_position,
         DockPosition::Bottom,
-        "Default dock position should be bottom for debug panel"
+        "The debug panel should start at the bottom, as init_test configures"
     );
 
     let pre_serialized_layout = debug_panel
