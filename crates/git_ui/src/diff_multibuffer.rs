@@ -28,7 +28,7 @@ use project::{
     },
 };
 use settings::{GitPanelGroupBy, GitPanelSortBy, Settings, SettingsStore};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use theme::ActiveTheme;
 use ui::{CommonAnimationExt as _, KeyBinding, prelude::*};
 use util::{ResultExt as _, rel_path::RelPath};
@@ -41,6 +41,9 @@ use ztracing::instrument;
 /// Loading every changed file at once makes the first one land no sooner than the
 /// last, leaving a large diff on a spinner. Throughput flattens past this point.
 const MAX_CONCURRENT_BUFFER_LOADS: usize = 16;
+
+/// Gives buffers and syntax trees, some of which are dropped in the background, time to go.
+const RELEASE_MEMORY_DELAY: Duration = Duration::from_secs(2);
 
 struct BufferSubscriptions {
     _diff: Entity<BufferDiff>,
@@ -141,6 +144,16 @@ impl DiffMultibuffer {
             was_group_by = group_by;
             was_tree_view = tree_view;
             was_collapse_untracked_diff = is_collapse_untracked_diff;
+        })
+        .detach();
+
+        cx.on_release(|_, cx| {
+            let executor = cx.background_executor().clone();
+            cx.background_spawn(async move {
+                executor.timer(RELEASE_MEMORY_DELAY).await;
+                util::release_free_memory();
+            })
+            .detach();
         })
         .detach();
 

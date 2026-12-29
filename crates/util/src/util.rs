@@ -222,6 +222,18 @@ where
     }
 }
 
+/// Returns memory the process has already freed to the system. glibc otherwise keeps
+/// most of it, so memory use stays at its peak after something large is closed.
+pub fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let start = std::time::Instant::now();
+        // SAFETY: `malloc_trim` has no preconditions and can be called from any thread.
+        unsafe { libc::malloc_trim(0) };
+        log::debug!("released free memory in {:?}", start.elapsed());
+    }
+}
+
 /// Prevents execution of the application with root privileges on Unix systems.
 ///
 /// This function checks if the current process is running with root privileges
