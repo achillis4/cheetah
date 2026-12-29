@@ -515,12 +515,26 @@ struct DiffState {
 }
 
 impl DiffState {
-    fn snapshot(&self, buffer_id: BufferId, cx: &App) -> DiffStateSnapshot {
+    fn snapshot(
+        &self,
+        buffer_id: BufferId,
+        ignore_whitespace: bool,
+        cx: &App,
+    ) -> DiffStateSnapshot {
         DiffStateSnapshot {
             buffer_id,
-            diff: self.diff.read(cx).snapshot(cx),
+            diff: displayed_diff(self.diff.read(cx), ignore_whitespace, cx),
             main_buffer: self.main_buffer.as_ref().map(|b| b.read(cx).snapshot()),
         }
+    }
+}
+
+fn displayed_diff(diff: &BufferDiff, ignore_whitespace: bool, cx: &App) -> BufferDiffSnapshot {
+    let snapshot = diff.snapshot(cx);
+    if ignore_whitespace {
+        snapshot.ignoring_whitespace()
+    } else {
+        snapshot
     }
 }
 
@@ -708,6 +722,7 @@ pub struct MultiBufferSnapshot {
     all_diff_hunks_expanded: bool,
     show_deleted_hunks: bool,
     use_extended_diff_range: bool,
+    ignore_whitespace_in_diffs: bool,
     show_headers: bool,
 }
 
@@ -1877,6 +1892,7 @@ impl MultiBuffer {
             all_diff_hunks_expanded: _,
             show_deleted_hunks: _,
             use_extended_diff_range: _,
+            ignore_whitespace_in_diffs: _,
             show_headers: _,
             path_keys: _,
             buffers,
@@ -2061,6 +2077,7 @@ impl MultiBuffer {
             return;
         };
         let snapshot = self.sync_mut(cx);
+        let ignore_whitespace = snapshot.ignore_whitespace_in_diffs;
 
         let diff = diff.read(cx);
         let buffer_id = diff.buffer_id;
@@ -2070,7 +2087,7 @@ impl MultiBuffer {
         };
         let new_diff = DiffStateSnapshot {
             buffer_id,
-            diff: diff.snapshot(cx),
+            diff: displayed_diff(diff, ignore_whitespace, cx),
             main_buffer: None,
         };
         let snapshot = self.snapshot.get_mut();
@@ -2109,6 +2126,7 @@ impl MultiBuffer {
         cx: &mut Context<Self>,
     ) {
         let snapshot = self.sync_mut(cx);
+        let ignore_whitespace = snapshot.ignore_whitespace_in_diffs;
 
         let base_text_buffer_id = diff.read(cx).base_text_buffer().read(cx).remote_id();
         let Some(path) = snapshot.path_for_buffer(base_text_buffer_id).cloned() else {
@@ -2119,7 +2137,7 @@ impl MultiBuffer {
         let diff = diff.read(cx);
         let new_diff = DiffStateSnapshot {
             buffer_id: base_text_buffer_id,
-            diff: diff.snapshot(cx),
+            diff: displayed_diff(diff, ignore_whitespace, cx),
             main_buffer: Some(main_buffer_snapshot),
         };
         let snapshot = self.snapshot.get_mut();
@@ -2369,6 +2387,45 @@ impl MultiBuffer {
         });
     }
 
+    /// Whether diffs leave out changes to leading and trailing whitespace.
+    pub fn set_ignore_whitespace_in_diffs(&mut self, ignore: bool, cx: &mut Context<Self>) {
+        let snapshot = self.snapshot.get_mut();
+        if snapshot.ignore_whitespace_in_diffs == ignore {
+            return;
+        }
+        snapshot.ignore_whitespace_in_diffs = ignore;
+
+        let diffs: Vec<_> = self
+            .diffs
+            .values()
+            .map(|state| (state.diff.clone(), state.main_buffer.clone()))
+            .collect();
+        if diffs.is_empty() {
+            return;
+        }
+        for (diff, main_buffer) in diffs {
+            if let Some(main_buffer) = main_buffer {
+                let base_text_len = diff.read(cx).base_text(cx).len();
+                self.inverted_buffer_diff_changed(diff, main_buffer, Some(0..base_text_len), cx);
+            } else {
+                let buffer_id = diff.read(cx).buffer_id;
+                self.buffer_diff_changed(
+                    diff,
+                    Some(text::Anchor::min_max_range_for_buffer(buffer_id)),
+                    cx,
+                );
+            }
+        }
+        cx.emit(Event::BufferDiffChanged);
+    }
+
+    /// The diff of the given buffer with the hunks that this multibuffer shows.
+    pub fn displayed_diff_for(&self, buffer_id: BufferId, cx: &App) -> Option<BufferDiffSnapshot> {
+        let state = self.diffs.get(&buffer_id)?;
+        let ignore_whitespace = self.snapshot.borrow().ignore_whitespace_in_diffs;
+        Some(displayed_diff(state.diff.read(cx), ignore_whitespace, cx))
+    }
+
     pub fn set_use_extended_diff_range(&mut self, use_extended: bool, _cx: &mut Context<Self>) {
         self.snapshot.get_mut().use_extended_diff_range = use_extended;
     }
@@ -2560,6 +2617,7 @@ impl MultiBuffer {
             all_diff_hunks_expanded: _,
             show_deleted_hunks: _,
             use_extended_diff_range: _,
+            ignore_whitespace_in_diffs,
             show_headers: _,
         } = snapshot;
         *is_dirty = false;
@@ -2582,7 +2640,11 @@ impl MultiBuffer {
                     if diffs_to_add.capacity() == 0 {
                         diffs_to_add.reserve(diffs.len());
                     }
-                    diffs_to_add.push(sum_tree::Edit::Insert(diff.snapshot(*id, cx)));
+                    diffs_to_add.push(sum_tree::Edit::Insert(diff.snapshot(
+                        *id,
+                        *ignore_whitespace_in_diffs,
+                        cx,
+                    )));
                 }
             }
             buffer_diff.edit(diffs_to_add, ());

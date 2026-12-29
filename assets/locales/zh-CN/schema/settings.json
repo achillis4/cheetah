@@ -725,6 +725,7 @@
   "Whether and how to display code lenses from language servers.\n\nDefault: \"off\"": "是否以及如何显示来自语言服务器的 CodeLens。\n\n默认值：\"off\"",
   "Whether cmd-click (ctrl-click on Linux and Windows) opens hyperlinks even\nwhen the terminal application has enabled mouse reporting (e.g. vim with\nmouse=a, htop). When false, these clicks are forwarded to the application\ninstead, and hyperlinks can still be opened with shift-cmd-click\n(shift-ctrl-click).\n\nDefault: true": "当终端应用启用了鼠标报告时（例如设置了 mouse=a 的 vim、htop），按住 cmd 点击（在 Linux 和 Windows 上为按住 ctrl 点击）是否仍然打开超链接。为 false 时，这些点击会转发给应用，此时仍可按住 shift-cmd 点击（shift-ctrl 点击）打开超链接。\n\n默认值：true",
   "Whether cursor movement animation is enabled.\n\nDefault: false": "是否启用光标移动动画。\n\n默认值：false",
+  "Whether diff views leave out changes to leading and trailing whitespace.\n\nDefault: false": "差异视图是否忽略行首和行尾空白的更改。\n\n默认值：false",
   "Whether files open with a single click or a double click.\n\nDefault: single_click": "单击还是双击打开文件。\n\n默认值：single_click",
   "Whether indentation of pasted content should be adjusted based on the context.\n\nDefault: true": "是否根据上下文调整粘贴内容的缩进。\n\n默认值：true",
   "Whether invoking a panel's `ToggleFocus` action while the panel is\nalready focused closes the panel, instead of just moving focus back\nto the editor. This only applies to a panel's focus-toggle action, not\nto its regular visibility-toggle action.\n\nDefault: false": "面板已聚焦时调用其 `ToggleFocus` 操作，是否关闭该面板，而不仅仅是把焦点移回编辑器。此设置只影响面板的聚焦切换操作，不影响其常规的显示切换操作。\n\n默认值：false",

@@ -50,6 +50,7 @@
   "Go to Implementation": "转到实现",
   "Go to Type Definition": "转到类型定义",
   "How many breakpoint hits to ignore": "要忽略的断点命中次数",
+  "Ignore Leading and Trailing Whitespace": "忽略行首和行尾空白",
   "Implementations": "实现",
   "Implementations for {target}": "{target} 的实现",
   "Interface": "接口",

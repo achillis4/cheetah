@@ -8,7 +8,7 @@ use editor::{
     DefaultDiffHunkRenderer, DiffHunkRenderer, DiffStyleControls, Direction, Editor, EditorEvent,
     EditorSettings, SplittableEditor, ToggleSplitDiff,
     actions::{GoToHunk, GoToPreviousHunk},
-    file_status_label_color,
+    diff_view_snapshot, file_status_label_color,
 };
 use git::{
     Commit, Restore, StageAndNext, StageFile, ToggleStaged, UnstageAndNext, UnstageFile,
@@ -210,6 +210,7 @@ impl SoloDiffView {
         });
 
         let mut previous_diff_view_style = EditorSettings::get_global(cx).diff_view_style;
+        let mut previous_ignore_whitespace = EditorSettings::get_global(cx).diff_ignore_whitespace;
         let settings_subscription =
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
                 let diff_view_style = EditorSettings::get_global(cx).diff_view_style;
@@ -220,6 +221,12 @@ impl SoloDiffView {
                         }
                     });
                     previous_diff_view_style = diff_view_style;
+                    cx.notify();
+                }
+                let ignore_whitespace = EditorSettings::get_global(cx).diff_ignore_whitespace;
+                if ignore_whitespace != previous_ignore_whitespace {
+                    this.reset_excerpts(cx);
+                    previous_ignore_whitespace = ignore_whitespace;
                     cx.notify();
                 }
             });
@@ -277,8 +284,7 @@ impl SoloDiffView {
         cx: &App,
     ) -> Vec<Range<Point>> {
         let buffer = buffer.read(cx);
-        diff.read(cx)
-            .snapshot(cx)
+        diff_view_snapshot(diff, cx)
             .hunks_intersecting_range(
                 Anchor::min_for_buffer(buffer.remote_id())
                     ..Anchor::max_for_buffer(buffer.remote_id()),
@@ -827,6 +833,10 @@ mod tests {
 
     #[gpui::test]
     fn test_changes_only_multibuffer_has_one_buffer_and_expand_controls(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
         let base_text = (0..20)
             .map(|line| format!("line {line}"))
             .collect::<Vec<_>>()

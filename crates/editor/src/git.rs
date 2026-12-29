@@ -178,10 +178,12 @@ impl Editor {
         let mut resolved = Vec::new();
 
         for (source_buffer_id, hunks) in &chunk_by {
-            let Some(diff) = multibuffer.diff_for(source_buffer_id) else {
+            let Some((diff, diff_snapshot)) = multibuffer
+                .diff_for(source_buffer_id)
+                .zip(multibuffer.displayed_diff_for(source_buffer_id, cx))
+            else {
                 continue;
             };
-            let diff_snapshot = diff.read(cx).snapshot(cx);
             let main_buffer_id = diff_snapshot.buffer_id();
             let buffer = multibuffer.buffer(main_buffer_id).or_else(|| {
                 self.project

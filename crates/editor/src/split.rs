@@ -69,6 +69,16 @@ pub(crate) fn patches_for_rhs_range(
     )
 }
 
+/// A snapshot of `diff` with the hunks that diff views show.
+pub fn diff_view_snapshot(diff: &Entity<BufferDiff>, cx: &App) -> BufferDiffSnapshot {
+    let snapshot = diff.read(cx).snapshot(cx);
+    if EditorSettings::get_global(cx).diff_ignore_whitespace {
+        snapshot.ignoring_whitespace()
+    } else {
+        snapshot
+    }
+}
+
 fn buffer_range_to_base_text_range(
     rhs_range: &Range<Point>,
     diff_snapshot: &BufferDiffSnapshot,
@@ -123,7 +133,7 @@ fn translate_lhs_selections_to_rhs(
             continue;
         };
 
-        let diff_snapshot = diff.read(cx).snapshot(cx);
+        let diff_snapshot = diff_view_snapshot(&diff, cx);
         let rhs_buffer_snapshot = rhs_buffer.read(cx).snapshot();
         let base_text_buffer = diff.read(cx).base_text_buffer();
         let base_text_snapshot = base_text_buffer.read(cx).snapshot();
@@ -139,8 +149,13 @@ fn translate_lhs_selections_to_rhs(
                 let rhs_end =
                     diff_snapshot.base_text_point_to_buffer_point(end_point, &rhs_buffer_snapshot);
 
-                BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_start))
-                    ..BufferOffset(rhs_buffer_snapshot.point_to_offset(rhs_end))
+                let to_offset = |point| {
+                    BufferOffset(
+                        rhs_buffer_snapshot
+                            .point_to_offset(rhs_buffer_snapshot.clip_point(point, Bias::Left)),
+                    )
+                };
+                to_offset(rhs_start)..to_offset(rhs_end)
             })
             .collect();
 
@@ -458,8 +473,21 @@ impl RenderOnce for DiffStyleControls {
             IconName::DiffSplit
         };
 
+        let ignore_whitespace = EditorSettings::get_global(cx).diff_ignore_whitespace;
+
         h_flex()
             .gap_1()
+            .child(
+                IconButton::new("diff-ignore-whitespace", IconName::Space)
+                    .icon_size(IconSize::Small)
+                    .toggle_state(ignore_whitespace)
+                    .tooltip(Tooltip::text(t!("Ignore Leading and Trailing Whitespace")))
+                    .on_click(move |_, _, cx| {
+                        update_settings_file(<dyn Fs>::global(cx), cx, move |settings, _| {
+                            settings.editor.diff_ignore_whitespace = Some(!ignore_whitespace);
+                        });
+                    }),
+            )
             .child(
                 IconButton::new("diff-style-unified", IconName::DiffUnified)
                     .icon_size(IconSize::Small)
@@ -541,6 +569,7 @@ pub struct SplittableEditor {
     searched_side: Option<SplitSide>,
     /// The preferred diff style.
     diff_view_style: DiffViewStyle,
+    ignore_whitespace: bool,
     /// True when the current width is below the minimum threshold for split
     /// mode, regardless of the current diff view style setting.
     too_narrow_for_split: bool,
@@ -621,6 +650,10 @@ impl SplittableEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let ignore_whitespace = EditorSettings::get_global(cx).diff_ignore_whitespace;
+        rhs_multibuffer.update(cx, |multibuffer, cx| {
+            multibuffer.set_ignore_whitespace_in_diffs(ignore_whitespace, cx);
+        });
         let rhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(rhs_multibuffer.clone(), Some(project.clone()), window, cx);
@@ -664,6 +697,7 @@ impl SplittableEditor {
                     this.toggle_split(&ToggleSplitDiff, window, cx);
                     cx.notify();
                 }
+                this.update_ignore_whitespace(cx);
             }),
         ];
 
@@ -697,6 +731,7 @@ impl SplittableEditor {
             lhs: None,
             workspace: workspace.downgrade(),
             split_state,
+            ignore_whitespace,
             searched_side: None,
             too_narrow_for_split: false,
             last_width: None,
@@ -725,6 +760,7 @@ impl SplittableEditor {
                 MultiBuffer::new(Capability::ReadOnly)
             };
             multibuffer.set_all_diff_hunks_expanded(cx);
+            multibuffer.set_ignore_whitespace_in_diffs(self.ignore_whitespace, cx);
             multibuffer
         });
 
@@ -776,6 +812,7 @@ impl SplittableEditor {
                                     anchor.to_point(&lhs_buffer),
                                     &rhs_buffer,
                                 );
+                                let rhs_point = rhs_buffer.clip_point(rhs_point, Bias::Left);
                                 rhs_snapshot.anchor_in_excerpt(rhs_buffer.anchor_before(rhs_point))
                             })
                             .collect::<Vec<_>>();
@@ -912,6 +949,25 @@ impl SplittableEditor {
             cx.notify();
         });
 
+        cx.notify();
+    }
+
+    fn update_ignore_whitespace(&mut self, cx: &mut Context<Self>) {
+        let ignore_whitespace = EditorSettings::get_global(cx).diff_ignore_whitespace;
+        if self.ignore_whitespace == ignore_whitespace {
+            return;
+        }
+        self.ignore_whitespace = ignore_whitespace;
+        let lhs_multibuffer = self.lhs.as_ref().map(|lhs| lhs.multibuffer.clone());
+        for multibuffer in [Some(self.rhs_multibuffer.clone()), lhs_multibuffer]
+            .into_iter()
+            .flatten()
+        {
+            multibuffer.update(cx, |multibuffer, cx| {
+                multibuffer.set_ignore_whitespace_in_diffs(ignore_whitespace, cx);
+            });
+        }
+        self.sync_lhs_for_paths(self.diff_paths(cx), cx);
         cx.notify();
     }
 
@@ -1295,7 +1351,7 @@ impl SplittableEditor {
                 let main_buffer_snapshot = main_buffer.read(cx).snapshot();
 
                 let base_text_buffer = diff.read(cx).base_text_buffer().clone();
-                let diff_snapshot = diff.read(cx).snapshot(cx);
+                let diff_snapshot = diff_view_snapshot(&diff, cx);
                 let base_text_buffer_snapshot = base_text_buffer.read(cx).snapshot();
 
                 let mut paired_ranges: Vec<(Range<Point>, ExcerptRange<text::Anchor>)> = Vec::new();
@@ -1895,7 +1951,7 @@ impl SplittableEditor {
             );
 
             if quiesced {
-                let diff_snapshot = diff.read(cx).snapshot(cx);
+                let diff_snapshot = diff_view_snapshot(&diff, cx);
                 let lhs_buffer_snapshot = lhs_snapshot
                     .buffer_for_id(lhs_excerpt.context.start.buffer_id)
                     .unwrap();
@@ -2309,7 +2365,7 @@ mod tests {
     use buffer_diff::BufferDiff;
     use collections::{HashMap, HashSet};
     use fs::FakeFs;
-    use gpui::{AppContext as _, Entity, Pixels, VisualTestContext};
+    use gpui::{App, AppContext as _, Entity, Pixels, VisualTestContext};
     use gpui::{BorrowAppContext as _, Element as _};
     use language::language_settings::SoftWrap;
     use language::{Buffer, Capability};
@@ -2317,7 +2373,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use project::Project;
     use rand::rngs::StdRng;
-    use settings::{DiffViewStyle, SettingsStore};
+    use settings::{DiffViewStyle, Settings as _, SettingsStore};
     use ui::{VisualContext as _, div, px};
     use util::rel_path::rel_path;
     use workspace::{Item, MultiWorkspace};
@@ -2327,7 +2383,7 @@ mod tests {
     };
     use crate::inlays::Inlay;
     use crate::test::{editor_content_with_blocks_and_width, set_block_content_for_tests};
-    use crate::{Editor, SplittableEditor};
+    use crate::{Editor, EditorSettings, SplittableEditor};
     use multi_buffer::MultiBufferOffset;
 
     async fn init_test(
@@ -2342,8 +2398,11 @@ mod tests {
                 store.update_user_settings(cx, |settings| {
                     settings.editor.diff_view_style = Some(style);
                     // The soft-wrap expectations assume a gutter wide enough for four digits.
-                    settings.editor.gutter.get_or_insert_default().min_line_number_digits =
-                        Some(4);
+                    settings
+                        .editor
+                        .gutter
+                        .get_or_insert_default()
+                        .min_line_number_digits = Some(4);
                 });
             });
             theme_settings::init(theme::LoadThemes::JustBase, cx);
@@ -2374,6 +2433,15 @@ mod tests {
             editor
         });
         (editor, cx)
+    }
+
+    fn toggle_ignore_whitespace(cx: &mut App) {
+        let ignore_whitespace = !EditorSettings::get_global(cx).diff_ignore_whitespace;
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.editor.diff_ignore_whitespace = Some(ignore_whitespace);
+            });
+        });
     }
 
     fn buffer_with_diff(
@@ -2440,6 +2508,7 @@ mod tests {
     async fn test_random_split_editor(mut rng: StdRng, cx: &mut gpui::TestAppContext) {
         use multi_buffer::ExpandExcerptDirection;
         use rand::prelude::*;
+        use rope::Point;
         use util::RandomCharIter;
 
         let (editor, cx) = init_test(cx, SoftWrap::EditorWidth, DiffViewStyle::Split).await;
@@ -2643,6 +2712,23 @@ mod tests {
                             );
                         });
                     }
+                }
+                90..=93 => {
+                    log::info!("indenting random lines");
+                    let buffer = buffers.iter().choose(rng).unwrap();
+                    buffer.update(cx, |buffer, cx| {
+                        let row = rng.random_range(0..=buffer.max_point().row);
+                        let last_row = buffer.max_point().row.min(row + rng.random_range(0..5));
+                        let edits = (row..=last_row)
+                            .map(|row| (Point::new(row, 0)..Point::new(row, 0), "    "))
+                            .collect::<Vec<_>>();
+                        buffer.edit(edits, None, cx);
+                    });
+                }
+                94..=95 => {
+                    log::info!("toggling whether whitespace is ignored");
+                    cx.update(|_, cx| toggle_ignore_whitespace(cx));
+                    cx.run_until_parked();
                 }
                 _ => {
                     log::info!("quiescing");
@@ -2860,6 +2946,80 @@ mod tests {
             .unindent(),
             &mut cx,
         );
+    }
+
+    #[gpui::test]
+    async fn test_ignoring_whitespace_keeps_reindented_lines_aligned(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use rope::Point;
+        use unindent::Unindent as _;
+
+        let (editor, mut cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+
+        let base_text = "aaa\nbbb\nccc\nddd\n";
+        let current_text = "if x {\n    aaa\n    bbb\n    new\n    ccc\n}\nddd\n";
+        let (buffer, diff) = buffer_with_diff(base_text, current_text, &mut cx);
+        editor.update(cx, |editor, cx| {
+            editor.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let hunk_rows = |cx: &mut VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                editor
+                    .rhs_multibuffer
+                    .read(cx)
+                    .snapshot(cx)
+                    .diff_hunks()
+                    .map(|hunk| hunk.row_range.start.0..hunk.row_range.end.0)
+                    .collect::<Vec<_>>()
+            })
+        };
+        let hunks_with_whitespace = hunk_rows(cx);
+        assert_eq!(hunks_with_whitespace, [0..6]);
+
+        cx.update(|_, cx| toggle_ignore_whitespace(cx));
+        cx.run_until_parked();
+        assert_eq!(hunk_rows(cx), [0..1, 3..4, 5..6]);
+        editor.update(cx, |editor, cx| editor.check_invariants(true, cx));
+        assert_split_content(
+            &editor,
+            "
+            § <no file>
+            § -----
+            if x {
+                aaa
+                bbb
+                new
+                ccc
+            }
+            ddd"
+            .unindent(),
+            "
+            § <no file>
+            § -----
+            § spacer
+            aaa
+            bbb
+            § spacer
+            ccc
+            § spacer
+            ddd"
+            .unindent(),
+            &mut cx,
+        );
+
+        cx.update(|_, cx| toggle_ignore_whitespace(cx));
+        cx.run_until_parked();
+        assert_eq!(hunk_rows(cx), hunks_with_whitespace);
     }
 
     #[gpui::test]

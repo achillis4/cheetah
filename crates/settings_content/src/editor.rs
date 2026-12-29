@@ -276,6 +276,11 @@ pub struct EditorSettingsContent {
     /// Default: split
     pub diff_view_style: Option<DiffViewStyle>,
 
+    /// Whether diff views leave out changes to leading and trailing whitespace.
+    ///
+    /// Default: false
+    pub diff_ignore_whitespace: Option<bool>,
+
     /// The minimum width (in em-widths) at which the split diff view is used.
     /// When the editor is narrower than this, the diff view automatically
     /// switches to unified mode and switches back when the editor is wide

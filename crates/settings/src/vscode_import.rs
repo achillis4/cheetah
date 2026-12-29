@@ -323,6 +323,7 @@ impl VsCodeSettings {
             completion_detail_alignment: None,
             completion_menu_item_kind: None,
             diff_view_style: None,
+            diff_ignore_whitespace: self.read_bool("diffEditor.ignoreTrimWhitespace"),
             minimum_split_diff_width: None,
         }
     }

@@ -8,7 +8,7 @@ use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use editor::{
     EditorEvent, EditorSettings, SelectionEffects, SplittableEditor, actions::GoToHunk,
-    multibuffer_context_lines, scroll::Autoscroll,
+    diff_view_snapshot, multibuffer_context_lines, scroll::Autoscroll,
 };
 use futures::{FutureExt as _, StreamExt as _, stream};
 use futures_lite::future::yield_now;
@@ -122,7 +122,9 @@ impl DiffMultibuffer {
         let mut was_tree_view = GitPanelSettings::get_global(cx).tree_view;
         let mut was_collapse_untracked_diff =
             GitPanelSettings::get_global(cx).collapse_untracked_diff;
+        let mut was_ignore_whitespace = EditorSettings::get_global(cx).diff_ignore_whitespace;
         cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
+            let ignore_whitespace = EditorSettings::get_global(cx).diff_ignore_whitespace;
             let settings = GitPanelSettings::get_global(cx);
             let sort_by = settings.sort_by;
             let group_by = settings.group_by;
@@ -132,6 +134,7 @@ impl DiffMultibuffer {
                 || group_by != was_group_by
                 || tree_view != was_tree_view
                 || is_collapse_untracked_diff != was_collapse_untracked_diff
+                || ignore_whitespace != was_ignore_whitespace
             {
                 this._task = {
                     window.spawn(cx, {
@@ -144,6 +147,7 @@ impl DiffMultibuffer {
             was_group_by = group_by;
             was_tree_view = tree_view;
             was_collapse_untracked_diff = is_collapse_untracked_diff;
+            was_ignore_whitespace = ignore_whitespace;
         })
         .detach();
 
@@ -499,7 +503,7 @@ impl DiffMultibuffer {
         );
 
         let snapshot = display_buffer.read(cx).snapshot();
-        let diff_snapshot = diff.read(cx).snapshot(cx);
+        let diff_snapshot = diff_view_snapshot(&diff, cx);
 
         let excerpt_ranges = {
             let diff_hunk_ranges = diff_snapshot

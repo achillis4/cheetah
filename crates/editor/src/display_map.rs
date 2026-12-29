@@ -308,7 +308,7 @@ impl Companion {
             }
             return Point::zero()..our_snapshot.max_point();
         };
-        excerpt.patch.edit_for_old_position(point).new
+        clip_companion_range(excerpt.patch.edit_for_old_position(point).new, our_snapshot)
     }
 
     pub(crate) fn convert_point_to_companion(
@@ -327,8 +327,19 @@ impl Companion {
         let Some(excerpt) = patches.into_iter().next() else {
             return Point::zero()..companion_snapshot.max_point();
         };
-        excerpt.patch.edit_for_old_position(point).new
+        clip_companion_range(
+            excerpt.patch.edit_for_old_position(point).new,
+            companion_snapshot,
+        )
     }
+}
+
+/// When whitespace is ignored, lines that match on both sides can have different lengths.
+fn clip_companion_range(
+    range: Range<MultiBufferPoint>,
+    snapshot: &MultiBufferSnapshot,
+) -> Range<MultiBufferPoint> {
+    snapshot.clip_point(range.start, Bias::Left)..snapshot.clip_point(range.end, Bias::Left)
 }
 
 #[derive(Default, Debug)]

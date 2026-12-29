@@ -176,6 +176,9 @@ struct InternalDiffHunk {
     diff_base_point_range: Range<Point>,
     base_word_diffs: Vec<Range<usize>>,
     buffer_word_diffs: Vec<Range<Anchor>>,
+    /// What is left of this hunk once lines that only changed their leading or trailing
+    /// whitespace are taken out, or `None` if it has no such lines.
+    without_whitespace_changes: Option<Arc<[InternalDiffHunk]>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -333,6 +336,36 @@ impl BufferDiffSnapshot {
 
     pub fn is_empty(&self) -> bool {
         self.hunks.is_empty()
+    }
+
+    /// This diff as shown when changes to leading and trailing whitespace are ignored.
+    ///
+    /// Only for display. The text between its hunks is not the same on both sides, so staging,
+    /// which relies on that to find offsets in the index, has to use the original diff.
+    pub fn ignoring_whitespace(&self) -> Self {
+        let mut this = self.clone();
+        this.secondary_diff = self
+            .secondary_diff
+            .as_ref()
+            .map(|secondary_diff| Arc::new(secondary_diff.ignoring_whitespace()));
+        if self
+            .hunks
+            .iter()
+            .any(|hunk| hunk.without_whitespace_changes.is_some())
+        {
+            this.hunks = SumTree::from_iter(
+                self.hunks.iter().flat_map(|hunk| {
+                    match &hunk.without_whitespace_changes {
+                        Some(hunks) => hunks.as_ref(),
+                        None => std::slice::from_ref(hunk),
+                    }
+                    .iter()
+                    .cloned()
+                }),
+                &self.buffer_snapshot,
+            );
+        }
+        this
     }
 
     pub fn changed_row_counts(&self) -> (u32, u32) {
@@ -1243,6 +1276,7 @@ fn compute_hunks(
                         ..diff_base_rope.offset_to_point(diff_base.len() - 1),
                     base_word_diffs: Vec::default(),
                     buffer_word_diffs: Vec::default(),
+                    without_whitespace_changes: None,
                 },
                 buffer,
             );
@@ -1258,7 +1292,13 @@ fn compute_hunks(
         // misbehaves: hunks render as staged when they aren't, and staging or
         // unstaging them corrupts the index.
         diff.postprocess_lines(&input);
-        let mut sink = HunkSink::new(&diff_base, &diff_base_rope, buffer, diff_options.as_ref());
+        let mut sink = HunkSink::new(
+            &diff_base,
+            &diff_base_rope,
+            &buffer_text,
+            buffer,
+            diff_options.as_ref(),
+        );
         for hunk in diff.hunks() {
             sink.process_change(hunk.before, hunk.after);
         }
@@ -1273,6 +1313,7 @@ fn compute_hunks(
                 diff_base_point_range: Point::new(0, 0)..Point::new(0, 0),
                 base_word_diffs: Vec::default(),
                 buffer_word_diffs: Vec::default(),
+                without_whitespace_changes: None,
             },
             buffer,
         );
@@ -1280,11 +1321,30 @@ fn compute_hunks(
 
     tree
 }
+
+fn hunk_lines<'a>(text: &'a str, line_offsets: &[usize], lines: &Range<u32>) -> Vec<&'a str> {
+    line_offsets
+        .get(lines.start as usize..=lines.end as usize)
+        .unwrap_or_default()
+        .windows(2)
+        .filter_map(|line| text.get(line[0]..line[1]))
+        .collect()
+}
+
+/// A line without its indentation and trailing whitespace, and whether it ends in a newline:
+/// adding or removing the newline at the end of a file still counts as a change.
+fn trimmed_line(line: &str) -> (&str, bool) {
+    (line.trim(), line.ends_with('\n'))
+}
+
 struct HunkSink<'a> {
+    diff_base: &'a str,
     diff_base_rope: &'a Rope,
+    buffer_text: &'a str,
     buffer: &'a text::BufferSnapshot,
     diff_options: Option<&'a DiffOptions>,
     old_line_offsets: Vec<usize>,
+    new_line_offsets: Vec<usize>,
     hunks: Vec<InternalDiffHunk>,
 }
 
@@ -1292,15 +1352,18 @@ impl<'a> HunkSink<'a> {
     fn new(
         diff_base: &'a str,
         diff_base_rope: &'a Rope,
+        buffer_text: &'a str,
         buffer: &'a text::BufferSnapshot,
         diff_options: Option<&'a DiffOptions>,
     ) -> Self {
-        let old_line_offsets = Self::compute_line_offsets(diff_base);
         Self {
+            diff_base,
             diff_base_rope,
+            buffer_text,
             buffer,
             diff_options,
-            old_line_offsets,
+            old_line_offsets: Self::compute_line_offsets(diff_base),
+            new_line_offsets: Self::compute_line_offsets(buffer_text),
             hunks: Vec::new(),
         }
     }
@@ -1318,6 +1381,49 @@ impl<'a> HunkSink<'a> {
 
 impl HunkSink<'_> {
     fn process_change(&mut self, before: Range<u32>, after: Range<u32>) {
+        let mut hunk = self.build_hunk(before.clone(), after.clone());
+        hunk.without_whitespace_changes = self.without_whitespace_changes(before, after);
+        self.hunks.push(hunk);
+    }
+
+    fn without_whitespace_changes(
+        &self,
+        before: Range<u32>,
+        after: Range<u32>,
+    ) -> Option<Arc<[InternalDiffHunk]>> {
+        if before.is_empty() || after.is_empty() {
+            return None;
+        }
+        let old_lines = hunk_lines(self.diff_base, &self.old_line_offsets, &before);
+        let new_lines = hunk_lines(self.buffer_text, &self.new_line_offsets, &after);
+
+        let mut input = InternedInput::default();
+        input.update_before(old_lines.iter().map(|line| trimmed_line(line)));
+        input.update_after(new_lines.iter().map(|line| trimmed_line(line)));
+        let mut diff = Diff::compute(Algorithm::Histogram, &input);
+        diff.postprocess_no_heuristic(&input);
+
+        let unchanged_old_lines = (0..before.len() as u32).filter(|line| !diff.is_removed(*line));
+        let unchanged_new_lines = (0..after.len() as u32).filter(|line| !diff.is_added(*line));
+        let has_whitespace_change =
+            unchanged_old_lines
+                .zip(unchanged_new_lines)
+                .any(|(old_line, new_line)| {
+                    old_lines.get(old_line as usize) != new_lines.get(new_line as usize)
+                });
+        has_whitespace_change.then(|| {
+            diff.hunks()
+                .map(|hunk| {
+                    self.build_hunk(
+                        before.start + hunk.before.start..before.start + hunk.before.end,
+                        after.start + hunk.after.start..after.start + hunk.after.end,
+                    )
+                })
+                .collect()
+        })
+    }
+
+    fn build_hunk(&self, before: Range<u32>, after: Range<u32>) -> InternalDiffHunk {
         let old_start = before.start as usize;
         let old_end = before.end as usize;
         let new_start = after.start as usize;
@@ -1369,7 +1475,7 @@ impl HunkSink<'_> {
             (Vec::default(), Vec::default())
         };
 
-        self.hunks.push(InternalDiffHunk {
+        InternalDiffHunk {
             buffer_range,
             diff_base_byte_range: diff_base_byte_range.clone(),
             diff_base_point_range: self
@@ -1380,7 +1486,8 @@ impl HunkSink<'_> {
                     .offset_to_point(diff_base_byte_range.end),
             base_word_diffs,
             buffer_word_diffs,
-        });
+            without_whitespace_changes: None,
+        }
     }
 
     fn finish(self) -> Vec<InternalDiffHunk> {
@@ -2537,6 +2644,42 @@ mod tests {
             &diff_base,
             &[],
         );
+    }
+
+    #[gpui::test]
+    async fn test_ignoring_whitespace(cx: &mut gpui::TestAppContext) {
+        let diff_base = "one\ntwo\nthree\n\nfour\nfive\nsix";
+        let buffer_text = "one\n\ttwo\n\tnew\n\tthree\n  \nfour\nFIVE\nsix\n";
+        let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(1).unwrap(), buffer_text);
+        let diff = BufferDiffSnapshot::new_sync(&buffer, diff_base.to_string(), cx);
+
+        let counts = |diff: &BufferDiffSnapshot| diff.changed_row_counts();
+        assert_eq!(counts(&diff), (6, 4));
+
+        let diff = diff.ignoring_whitespace();
+        assert_hunks(
+            diff.hunks(&buffer),
+            &buffer,
+            diff_base,
+            &[
+                (2..3, "", "\tnew\n", DiffHunkStatus::added_none()),
+                (
+                    6..8,
+                    "five\nsix",
+                    "FIVE\nsix\n",
+                    DiffHunkStatus::modified_none(),
+                ),
+            ],
+        );
+        assert_eq!(
+            diff.buffer_point_to_base_text_point(Point::new(3, 0), &buffer),
+            Point::new(2, 0)
+        );
+
+        let buffer = Buffer::new(ReplicaId::LOCAL, BufferId::new(2).unwrap(), " one\ntwo \n");
+        let diff = BufferDiffSnapshot::new_sync(&buffer, "one\ntwo\n".to_string(), cx);
+        assert!(!diff.is_empty());
+        assert!(diff.ignoring_whitespace().is_empty());
     }
 
     #[gpui::test]

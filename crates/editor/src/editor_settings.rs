@@ -69,6 +69,7 @@ pub struct EditorSettings {
     pub completion_detail_alignment: CompletionDetailAlignment,
     pub completion_menu_item_kind: CompletionMenuItemKind,
     pub diff_view_style: DiffViewStyle,
+    pub diff_ignore_whitespace: bool,
     pub minimum_split_diff_width: f32,
     pub file_diff: FileDiffSettings,
 }
@@ -318,6 +319,7 @@ impl Settings for EditorSettings {
             completion_detail_alignment: editor.completion_detail_alignment.unwrap(),
             completion_menu_item_kind: editor.completion_menu_item_kind.unwrap(),
             diff_view_style: editor.diff_view_style.unwrap(),
+            diff_ignore_whitespace: editor.diff_ignore_whitespace.unwrap(),
             minimum_split_diff_width: editor.minimum_split_diff_width.unwrap(),
             file_diff: FileDiffSettings {
                 show_full_file: file_diff.show_full_file.unwrap(),
