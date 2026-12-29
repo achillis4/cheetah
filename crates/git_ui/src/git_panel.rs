@@ -7768,39 +7768,138 @@ impl GitPanel {
                     ),
             )
             .when(!collapsed, |this| {
-                this.child(
-                    PopoverMenu::new("history-view-options-menu")
-                        .trigger_with_tooltip(
-                            IconButton::new("history-view-options-trigger", IconName::Filter)
-                                .icon_size(IconSize::Small),
-                            Tooltip::text(t!("View Options")),
-                        )
-                        .menu(move |window, cx| {
-                            let graph = GitPanelSettings::get_global(cx).history_style
-                                == GitPanelHistoryStyle::Graph;
-                            let focus_handle = focus_handle.clone();
-                            Some(ContextMenu::build(window, cx, move |menu, _, _| {
-                                let entry = |label: SharedString, selected: bool| {
-                                    ContextMenuEntry::new(label)
-                                        .toggle(IconPosition::End, selected)
-                                        .handler(move |window, cx| {
-                                            if !selected {
-                                                window.dispatch_action(
-                                                    Box::new(ToggleHistoryGraph),
-                                                    cx,
-                                                );
-                                            }
-                                        })
-                                };
-                                menu.context(focus_handle)
-                                    .header(t!("View"))
-                                    .item(entry(t!("Detailed"), !graph))
-                                    .item(entry(t!("Graph"), graph))
-                            }))
-                        })
-                        .anchor(Anchor::TopRight),
-                )
+                this.child(self.render_graph_header_actions(cx))
             })
+    }
+
+    fn render_graph_header_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus_handle = self.focus_handle.clone();
+        let has_branch = self
+            .active_repository
+            .as_ref()
+            .is_some_and(|repository| repository.read(cx).branch.is_some());
+        let is_busy = self.pending_remote_operation.is_some();
+        let remote_button = |id: &'static str,
+                             icon: IconName,
+                             label: SharedString,
+                             action: Box<dyn Action>,
+                             disabled: bool| {
+            let tooltip_action = action.boxed_clone();
+            let focus_handle = self.focus_handle.clone();
+            IconButton::new(id, icon)
+                .icon_size(IconSize::Small)
+                .disabled(disabled)
+                .tooltip(move |_, cx| {
+                    Tooltip::for_action_in(
+                        label.clone(),
+                        tooltip_action.as_ref(),
+                        &focus_handle,
+                        cx,
+                    )
+                })
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        };
+
+        h_flex()
+            .id("graph-header-actions")
+            .debug_selector(|| "graph-header-actions".into())
+            .flex_none()
+            .gap_0p5()
+            // A click on a disabled button would otherwise collapse the section.
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                IconButton::new("graph-go-to-current-commit", IconName::Crosshair)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text(t!("Go to Current Commit")))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.go_to_current_commit(window, cx);
+                    })),
+            )
+            .when(self.has_write_access(cx), |this| {
+                this.child(remote_button(
+                    "graph-fetch",
+                    IconName::CloudDownload,
+                    t!("Fetch"),
+                    git::Fetch.boxed_clone(),
+                    is_busy,
+                ))
+                .child(remote_button(
+                    "graph-pull",
+                    IconName::ArrowDown,
+                    t!("Pull"),
+                    git::Pull.boxed_clone(),
+                    is_busy || !has_branch,
+                ))
+                .child(remote_button(
+                    "graph-push",
+                    IconName::ArrowUp,
+                    t!("Push"),
+                    git::Push.boxed_clone(),
+                    is_busy || !has_branch,
+                ))
+            })
+            .child(
+                IconButton::new("graph-refresh", IconName::RotateCw)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text(t!("Refresh")))
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_graph(cx))),
+            )
+            .child(
+                PopoverMenu::new("history-view-options-menu")
+                    .trigger_with_tooltip(
+                        IconButton::new("history-view-options-trigger", IconName::Filter)
+                            .icon_size(IconSize::Small),
+                        Tooltip::text(t!("View Options")),
+                    )
+                    .menu(move |window, cx| {
+                        let graph = GitPanelSettings::get_global(cx).history_style
+                            == GitPanelHistoryStyle::Graph;
+                        let focus_handle = focus_handle.clone();
+                        Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                            let entry = |label: SharedString, selected: bool| {
+                                ContextMenuEntry::new(label)
+                                    .toggle(IconPosition::End, selected)
+                                    .handler(move |window, cx| {
+                                        if !selected {
+                                            window
+                                                .dispatch_action(Box::new(ToggleHistoryGraph), cx);
+                                        }
+                                    })
+                            };
+                            menu.context(focus_handle)
+                                .header(t!("View"))
+                                .item(entry(t!("Detailed"), !graph))
+                                .item(entry(t!("Graph"), graph))
+                        }))
+                    })
+                    .anchor(Anchor::TopRight),
+            )
+    }
+
+    fn go_to_current_commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .active_repository
+            .as_ref()
+            .and_then(|repository| repository.read(cx).head_commit.as_ref())
+            .and_then(|commit| commit.sha.parse().ok())
+            .and_then(|sha| self.history_row_index(HistoryRowKey::Commit(sha)))
+            .and_then(|(row, exact)| exact.then_some(row))
+        else {
+            return;
+        };
+        self.focus_list(GitPanelList::Graph, window, cx);
+        self.focus_history_row(row, cx);
+    }
+
+    fn refresh_graph(&mut self, cx: &mut Context<Self>) {
+        let Some(repository) = self.active_repository.clone() else {
+            return;
+        };
+        repository.update(cx, |repository, cx| {
+            repository.forget_failed_graph_data();
+            repository.rescan(cx);
+        });
+        self.load_commit_history(cx);
     }
 
     fn render_graph_resize_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -12917,6 +13016,60 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_graph_goes_to_the_current_commit_and_retries_after_an_error(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree("/root", json!({ "project": { ".git": {} } }))
+            .await;
+
+        let dot_git = Path::new(path!("/root/project/.git"));
+        let commits: Vec<Oid> = ["1111", "2222", "3333"]
+            .into_iter()
+            .map(|prefix| format!("{prefix:0<40}").parse().unwrap())
+            .collect();
+        fs.with_git_state(dot_git, false, |state| {
+            state.current_branch_name = None;
+            state.refs.insert("HEAD".into(), commits[1].to_string());
+            state.graph_commits = commits
+                .iter()
+                .map(|sha| {
+                    Arc::new(git::repository::InitialGraphCommitData {
+                        sha: *sha,
+                        parents: SmallVec::new(),
+                        ref_names: Vec::new(),
+                    })
+                })
+                .collect();
+        })
+        .unwrap();
+        fs.set_graph_error(dot_git, Some("simulated git log failure".into()));
+
+        let panel = history_panel_for_project(fs.clone(), cx).await;
+        wait_for_commit_history_to_settle(&panel, cx).await;
+        panel.read_with(cx, |panel, _| {
+            assert!(matches!(panel.commit_history, CommitHistory::Error(_)));
+        });
+
+        fs.set_graph_error(dot_git, None);
+        panel.update(cx, |panel, cx| panel.refresh_graph(cx));
+        wait_for_commit_history_to_settle(&panel, cx).await;
+        panel.read_with(cx, |panel, _| assert_eq!(panel.history_rows.len(), 3));
+
+        let window = cx.windows()[0];
+        cx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.go_to_current_commit(window, cx));
+        })
+        .unwrap();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.focused_history_entry, Some(1));
+            assert_eq!(panel.active_list, GitPanelList::Graph);
+        });
+    }
+
+    #[gpui::test]
     async fn test_history_commits_expand_to_their_files(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -13171,6 +13324,22 @@ mod tests {
             (shrunk_by - px(60.)).abs() <= px(2.),
             "dragging the edge down 60px should shrink the graph by that much, got {shrunk_by:?}"
         );
+
+        panel.update(cx, |panel, cx| {
+            panel.pending_remote_operation = Some(RemoteOperationKind::Fetch);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let actions = cx.debug_bounds("graph-header-actions").unwrap().center();
+        cx.simulate_click(actions, gpui::Modifiers::none());
+        cx.run_until_parked();
+        panel.update(cx, |panel, _| {
+            assert!(
+                !panel.graph_collapsed,
+                "clicking a disabled header button should not collapse the graph"
+            );
+            panel.pending_remote_operation = None;
+        });
 
         let header = cx.debug_bounds("graph-header").unwrap().origin + gpui::point(px(20.), px(8.));
         cx.simulate_click(header, gpui::Modifiers::none());

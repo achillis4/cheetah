@@ -145,6 +145,7 @@
   "Git Clone: {name}": "Git 克隆：{name}",
   "Git Graph": "Git 图谱",
   "Git Panel": "Git 面板",
+  "Go to Current Commit": "转到当前提交",
   "Go to Next Hunk": "转到下一个差异块",
   "Go to Previous Hunk": "转到上一个差异块",
   "Graph": "图谱",

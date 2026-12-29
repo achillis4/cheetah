@@ -7497,6 +7497,12 @@ impl Repository {
         self.initial_graph_data.get(&(log_source, log_order))
     }
 
+    /// Lets the next `graph_data` call retry histories that failed to load.
+    pub fn forget_failed_graph_data(&mut self) {
+        self.initial_graph_data
+            .retain(|_, graph_data| graph_data.error.is_none());
+    }
+
     pub fn search_commits(
         &mut self,
         log_source: LogSource,
