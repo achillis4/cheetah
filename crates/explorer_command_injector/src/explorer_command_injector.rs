@@ -44,7 +44,7 @@ struct ExplorerCommandInjector;
 impl IExplorerCommand_Impl for ExplorerCommandInjector_Impl {
     fn GetTitle(&self, _: Ref<IShellItemArray>) -> Result<windows_core::PWSTR> {
         let command_description =
-            retrieve_command_description().unwrap_or(HSTRING::from("Open with Wu"));
+            retrieve_command_description().unwrap_or(HSTRING::from("Open with Cheetah"));
         unsafe { SHStrDupW(&command_description) }
     }
 
@@ -128,8 +128,8 @@ impl IClassFactory_Impl for ExplorerCommandInjectorFactory_Impl {
 }
 
 const MODULE_ID: GUID = cfg_select! {
-    feature = "stable" => { GUID::from_u128(0x1e6daf2f_4a3b_4d29_9ea7_ed82888c16a2) },
-    _ => { GUID::from_u128(0x13e28046_5ef0_4561_91a0_4a0e6296e211) },
+    feature = "stable" => { GUID::from_u128(0x7bcbf114_ce4a_40ec_b837_e7222d2982a5) },
+    _ => { GUID::from_u128(0x725375e7_03e0_44d9_9f55_cca25bab04b1) },
 };
 
 #[unsafe(no_mangle)]
@@ -172,14 +172,14 @@ fn get_zed_install_folder() -> Option<PathBuf> {
 
 #[inline]
 fn get_zed_exe_path() -> Option<String> {
-    get_zed_install_folder().map(|path| path.join("Wu.exe").to_string_lossy().into_owned())
+    get_zed_install_folder().map(|path| path.join("Cheetah.exe").to_string_lossy().into_owned())
 }
 
 #[inline]
 fn retrieve_command_description() -> Result<HSTRING> {
     const REG_PATH: &str = cfg_select! {
-        feature = "stable" => { r#"Software\Classes\WuContextMenu"# },
-        _ => { r#"Software\Classes\WuDevContextMenu"# },
+        feature = "stable" => { r#"Software\Classes\CheetahContextMenu"# },
+        _ => { r#"Software\Classes\CheetahDevContextMenu"# },
     };
 
     let key = windows_registry::CURRENT_USER.open(REG_PATH)?;

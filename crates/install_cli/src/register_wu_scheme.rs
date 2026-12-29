@@ -4,7 +4,7 @@ use gpui::{AsyncApp, actions};
 actions!(
     cli,
     [
-        /// Registers the wu:// URL scheme handler.
+        /// Registers the cheetah:// URL scheme handler.
         RegisterWuScheme
     ]
 );

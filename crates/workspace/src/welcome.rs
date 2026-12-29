@@ -28,9 +28,9 @@ pub struct OpenRecentProject {
 }
 
 actions!(
-    wu,
+    cheetah,
     [
-        /// Show the Wu welcome screen
+        /// Show the Cheetah welcome screen
         ShowWelcome
     ]
 );
@@ -395,9 +395,9 @@ impl Render for WelcomePage {
         };
 
         let welcome_label = if self.fallback_to_recent_projects {
-            t!("Welcome back to Wu")
+            t!("Welcome back to Cheetah")
         } else {
-            t!("Welcome to Wu")
+            t!("Welcome to Cheetah")
         };
 
         h_flex()

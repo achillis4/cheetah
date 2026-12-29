@@ -26,7 +26,7 @@ fi
 
 RUNS=${RUNS:-3}
 SETTLE_SECONDS=${SETTLE_SECONDS:-20}
-WU_BIN=${WU_BIN:-/Applications/Wu.app/Contents/MacOS/wu}
+WU_BIN=${WU_BIN:-/Applications/Cheetah.app/Contents/MacOS/wu}
 ZED_BIN=${ZED_BIN:-/Applications/Zed.app/Contents/MacOS/zed}
 
 for binary in "$WU_BIN" "$ZED_BIN"; do
@@ -96,7 +96,7 @@ median() {
 wu_samples=()
 zed_samples=()
 for ((run = 1; run <= RUNS; run++)); do
-  echo "Run $run/$RUNS: Wu..." >&2
+  echo "Run $run/$RUNS: Cheetah..." >&2
   wu_samples+=("$(measure_once "$WU_BIN")")
   echo "Run $run/$RUNS: Zed..." >&2
   zed_samples+=("$(measure_once "$ZED_BIN")")
@@ -111,15 +111,15 @@ to_mb() {
 
 echo
 echo "Samples (KB):"
-echo "  Wu:  ${wu_samples[*]}"
+echo "  Cheetah:  ${wu_samples[*]}"
 echo "  Zed: ${zed_samples[*]}"
 echo
 echo "Median base memory footprint:"
-echo "  Wu:  $(to_mb "$wu_median") MB"
+echo "  Cheetah:  $(to_mb "$wu_median") MB"
 echo "  Zed: $(to_mb "$zed_median") MB"
 
 if [[ "$zed_median" -gt 0 ]]; then
-  awk -v wu="$wu_median" -v zed="$zed_median" 'BEGIN {
-    printf "  Wu uses %.0f%% less memory than Zed\n", (1 - wu / zed) * 100
+  awk -v cheetah="$wu_median" -v zed="$zed_median" 'BEGIN {
+    printf "  Cheetah uses %.0f%% less memory than Zed\n", (1 - cheetah / zed) * 100
   }'
 fi

@@ -265,7 +265,7 @@ impl ClaudeHarness {
             shutdown_child(&mut child, self.kill_grace).await;
             return Err(HarnessError::Protocol("claude child has no stdio".into()));
         };
-        const PROBE_ID: &str = "wu-initialize-probe";
+        const PROBE_ID: &str = "cheetah-initialize-probe";
         let discovery = async {
             let request = serde_json::json!({
                 "type": "control_request",
@@ -1075,7 +1075,7 @@ async fn run_session(session: Session) {
                         Err(e) => {
                             if let Some(request_id) = wire::unreadable_control_request_id(line) {
                                 log::warn!("couldn't read a claude request ({e}); answering with an error");
-                                let line = control_error_line(&request_id, "Wu couldn't read this request.");
+                                let line = control_error_line(&request_id, "Cheetah couldn't read this request.");
                                 stdin_tx.send(StdinMsg::Line(line)).ok();
                             } else {
                                 log::debug!("unparseable frame (skipped): {e}");
@@ -1330,11 +1330,11 @@ type RequestInputFn = Box<
         + Sync,
 >;
 
-const SET_MODE_REQUEST_PREFIX: &str = "wu-set-mode-";
-const SET_MODEL_REQUEST_PREFIX: &str = "wu-set-model-";
-const RUN_INITIALIZE_REQUEST: &str = "wu-run-initialize";
+const SET_MODE_REQUEST_PREFIX: &str = "cheetah-set-mode-";
+const SET_MODEL_REQUEST_PREFIX: &str = "cheetah-set-model-";
+const RUN_INITIALIZE_REQUEST: &str = "cheetah-run-initialize";
 
-/// Claude refuses `bypassPermissions` unless launched in it, so it asks instead and Wu approves.
+/// Claude refuses `bypassPermissions` unless launched in it, so it asks instead and Cheetah approves.
 fn live_permission_mode_name(permission: PermissionMode, launched_bypass: bool) -> &'static str {
     match permission_mode_name(permission) {
         "bypassPermissions" if !launched_bypass => "default",
@@ -1380,7 +1380,7 @@ fn handle_control_request(
         "elicitation" => return answer_elicitation(req, request_input, stdin_tx),
         subtype => {
             log::warn!("claude sent an unsupported {subtype} request; answering with an error");
-            let error = format!("Wu can't answer {subtype} requests.");
+            let error = format!("Cheetah can't answer {subtype} requests.");
             let line = control_error_line(&req.request_id, &error);
             stdin_tx.send(StdinMsg::Line(line)).ok();
             return None;
@@ -1473,7 +1473,7 @@ fn answer_elicitation(
     let request_id = req.request_id;
     let Some(question) = elicitation_question(&req.request) else {
         log::warn!(
-            "declining a {} question from {} that Wu can't show",
+            "declining a {} question from {} that Cheetah can't show",
             req.request.text("mode").unwrap_or("form"),
             req.request
                 .text("mcp_server_name")

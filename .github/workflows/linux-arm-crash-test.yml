@@ -62,7 +62,7 @@ jobs:
         run: echo stable > crates/wu/RELEASE_CHANNEL
       - name: Generate licenses
         run: script/generate-licenses
-      - name: Build wu like script/bundle-linux does
+      - name: Build cheetah like script/bundle-linux does
         run: |
           set -euxo pipefail
           "$CC" --version
@@ -83,7 +83,7 @@ jobs:
           cargo --config "$config" rustc --release --target aarch64-unknown-linux-gnu --package wu --bin wu -- \
             -C linker="$CC" -C llvm-args=-addrsig -C link-arg=-fuse-ld=lld "${icf_args[@]}"
           readelf -p .comment target/aarch64-unknown-linux-gnu/release/wu
-      - name: Run wu and check for a crash
+      - name: Run cheetah and check for a crash
         run: |
           set +e -uo pipefail
           binary="$PWD/target/aarch64-unknown-linux-gnu/release/wu"

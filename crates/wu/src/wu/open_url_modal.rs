@@ -28,7 +28,7 @@ impl OpenUrlModal {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("wu://...", window, cx);
+            editor.set_placeholder_text("cheetah://...", window, cx);
             editor
         });
 
@@ -55,7 +55,7 @@ impl OpenUrlModal {
         }
 
         // Handle wu:// URLs internally.
-        if url.starts_with("wu://") || url.starts_with("wu-cli://") {
+        if url.starts_with("cheetah://") || url.starts_with("cheetah-cli://") {
             OpenListener::global(cx).open(RawOpenRequest {
                 urls: vec![url],
                 ..Default::default()

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # Checks that every translated string and command has its Simplified Chinese text.
-# Usage: script/check-translations [--binary path/to/wu] [--strings-only]
+# Usage: script/check-translations [--binary path/to/cheetah] [--strings-only]
 
 set -euo pipefail
 

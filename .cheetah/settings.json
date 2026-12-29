@@ -21,7 +21,7 @@
     "Rust": {
       "tasks": {
         "variables": {
-          "RUST_DEFAULT_PACKAGE_RUN": "wu",
+          "RUST_DEFAULT_PACKAGE_RUN": "cheetah",
         },
       },
     },

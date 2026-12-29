@@ -44,7 +44,7 @@ const COMMAND_CACHE_TTL: Duration = Duration::from_secs(120);
 const LOOKUP_SERVER_IDLE: Duration = Duration::from_secs(180);
 // opencode reads a folder's config once per process, so an old server answers with old commands.
 const LOOKUP_SERVER_MAX_AGE: Duration = Duration::from_secs(600);
-const UNSUPPORTED_FORM_MESSAGE: &str = "Wu can't show this kind of form, so it was skipped.";
+const UNSUPPORTED_FORM_MESSAGE: &str = "Cheetah can't show this kind of form, so it was skipped.";
 pub const UNTITLED_CHAT: &str = n!("Untitled chat");
 
 fn stall_hint() -> i18n::SharedString {

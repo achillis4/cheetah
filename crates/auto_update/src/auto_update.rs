@@ -58,9 +58,9 @@ struct UpdateLock {
 impl UpdateLock {
     fn path() -> PathBuf {
         #[cfg(test)]
-        let file_name = format!("wu-auto-update-{}.lock", std::process::id());
+        let file_name = format!("cheetah-auto-update-{}.lock", std::process::id());
         #[cfg(not(test))]
-        let file_name = "wu-auto-update.lock".to_string();
+        let file_name = "cheetah-auto-update.lock".to_string();
         paths::temp_dir().join(file_name)
     }
 
@@ -75,7 +75,7 @@ impl UpdateLock {
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => {
-                anyhow::bail!("another Wu instance is already checking for updates")
+                anyhow::bail!("another Cheetah instance is already checking for updates")
             }
             Err(std::fs::TryLockError::Error(error)) => {
                 Err(error).with_context(|| format!("locking update lock at {path:?}"))
@@ -231,8 +231,8 @@ pub struct ReleaseAsset {
     pub digest: Option<String>,
 }
 
-const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/dstrml/wu/releases";
-const GITHUB_RELEASES_DOWNLOAD_URL: &str = "https://github.com/dstrml/wu/releases/download";
+const GITHUB_RELEASES_API_URL: &str = "https://api.github.com/repos/achillis4/cheetah/releases";
+const GITHUB_RELEASES_DOWNLOAD_URL: &str = "https://github.com/achillis4/cheetah/releases/download";
 
 #[derive(Deserialize)]
 struct GitHubRelease {
@@ -267,10 +267,10 @@ fn direct_release_asset(
 
 fn github_asset_name(asset: &str, os: &str, arch: &str) -> Result<String> {
     match (asset, os) {
-        ("zed", "macos") => Ok(format!("Wu-{arch}.dmg")),
-        ("zed", "linux") => Ok(format!("wu-linux-{arch}.tar.gz")),
-        ("zed", "windows") => Ok(format!("Wu-{arch}.exe")),
-        ("wu-remote-server", _) => Ok(format!("wu-remote-server-{os}-{arch}.gz")),
+        ("zed", "macos") => Ok(format!("Cheetah-{arch}.dmg")),
+        ("zed", "linux") => Ok(format!("cheetah-linux-{arch}.tar.gz")),
+        ("zed", "windows") => Ok(format!("Cheetah-{arch}.exe")),
+        ("cheetah-remote-server", _) => Ok(format!("cheetah-remote-server-{os}-{arch}.gz")),
         _ => anyhow::bail!("no release asset for {asset} on {os}"),
     }
 }
@@ -394,7 +394,7 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
     {
         drop(window.prompt(
             gpui::PromptLevel::Info,
-            &t!("Wu was installed via a package manager."),
+            &t!("Cheetah was installed via a package manager."),
             Some(&message),
             &[PromptButton::ok(t!("OK"))],
             cx,
@@ -431,9 +431,9 @@ pub fn release_notes_url(cx: &mut App) -> Option<String> {
             let mut current_version = auto_updater.current_version.clone();
             current_version.pre = semver::Prerelease::EMPTY;
             current_version.build = semver::BuildMetadata::EMPTY;
-            format!("https://github.com/dstrml/wu/releases/tag/v{current_version}")
+            format!("https://github.com/achillis4/cheetah/releases/tag/v{current_version}")
         }
-        ReleaseChannel::Dev => "https://github.com/dstrml/wu/commits/main/".to_string(),
+        ReleaseChannel::Dev => "https://github.com/achillis4/cheetah/commits/main/".to_string(),
     };
     Some(url)
 }
@@ -445,7 +445,7 @@ pub fn view_release_notes(_: &ViewReleaseNotes, cx: &mut App) -> Option<()> {
 }
 
 #[cfg(not(target_os = "windows"))]
-const INSTALLER_DIR_PREFIX: &str = "wu-auto-update";
+const INSTALLER_DIR_PREFIX: &str = "cheetah-auto-update";
 
 #[cfg(not(target_os = "windows"))]
 struct InstallerDir(tempfile::TempDir);
@@ -473,7 +473,7 @@ impl InstallerDir {
     async fn new() -> Result<Self> {
         let installer_dir = std::env::current_exe()?
             .parent()
-            .context("No parent dir for Wu.exe")?
+            .context("No parent dir for Cheetah.exe")?
             .join("updates");
         if smol::fs::metadata(&installer_dir).await.is_ok() {
             smol::fs::remove_dir_all(&installer_dir).await?;
@@ -710,7 +710,7 @@ impl AutoUpdater {
 
         let direct_release = version
             .clone()
-            .map(|version| direct_release_asset(version, "wu-remote-server", os, arch))
+            .map(|version| direct_release_asset(version, "cheetah-remote-server", os, arch))
             .transpose()?;
         let cached_release = match direct_release.clone() {
             Some(release) => {
@@ -731,7 +731,7 @@ impl AutoUpdater {
                     this,
                     release_channel,
                     version,
-                    "wu-remote-server",
+                    "cheetah-remote-server",
                     os,
                     arch,
                     cx,
@@ -756,7 +756,7 @@ impl AutoUpdater {
 
         if smol::fs::metadata(&version_path).await.is_err() {
             log::info!(
-                "downloading wu-remote-server {os} {arch} version {}",
+                "downloading cheetah-remote-server {os} {arch} version {}",
                 release.version
             );
             set_status(&t!("Downloading remote server"), cx);
@@ -790,14 +790,21 @@ impl AutoUpdater {
                     .clone()
                     .context("auto-update not initialized")
             })?;
-            let release =
-                Self::get_release_asset(&this, channel, None, "wu-remote-server", os, arch, cx)
-                    .await?;
+            let release = Self::get_release_asset(
+                &this,
+                channel,
+                None,
+                "cheetah-remote-server",
+                os,
+                arch,
+                cx,
+            )
+            .await?;
             return Ok(Some(release.url));
         };
 
         Ok(Some(
-            direct_release_asset(version, "wu-remote-server", os, arch)?.url,
+            direct_release_asset(version, "cheetah-remote-server", os, arch)?.url,
         ))
     }
 
@@ -1035,9 +1042,9 @@ impl AutoUpdater {
 
     async fn target_path(installer_dir: &InstallerDir) -> Result<PathBuf> {
         let filename = match OS {
-            "macos" => anyhow::Ok("Wu.dmg"),
-            "linux" => Ok("wu.tar.gz"),
-            "windows" => Ok("Wu.exe"),
+            "macos" => anyhow::Ok("Cheetah.dmg"),
+            "linux" => Ok("cheetah.tar.gz"),
+            "windows" => Ok("Cheetah.exe"),
             unsupported_os => anyhow::bail!("not supported: {unsupported_os}"),
         }?;
 
@@ -1293,7 +1300,7 @@ async fn install_release_linux(
 ) -> Result<Option<PathBuf>> {
     let home_dir = PathBuf::from(env::var("HOME").context("no HOME env var set")?);
 
-    let extracted = temp_dir.path().join("wu");
+    let extracted = temp_dir.path().join("cheetah");
     fs::create_dir_all(&extracted)
         .await
         .context("failed to create directory into which to extract update")?;
@@ -1321,12 +1328,12 @@ async fn install_release_linux(
     } else {
         String::default()
     };
-    let app_folder_name = format!("wu{}.app", suffix);
+    let app_folder_name = format!("cheetah{}.app", suffix);
 
     let from = extracted.join(&app_folder_name);
     let mut to = home_dir.join(".local");
 
-    let expected_suffix = format!("{}/libexec/wu-editor", app_folder_name);
+    let expected_suffix = format!("{}/libexec/cheetah-editor", app_folder_name);
 
     if let Some(prefix) = running_app_path
         .to_str()
@@ -1344,7 +1351,7 @@ async fn install_release_linux(
 
     anyhow::ensure!(
         output.status.success(),
-        "failed to copy Wu update from {:?} to {:?}: {:?}",
+        "failed to copy Cheetah update from {:?} to {:?}: {:?}",
         from,
         to,
         String::from_utf8_lossy(&output.stderr)
@@ -1363,7 +1370,7 @@ async fn install_release_macos(
         .file_name()
         .with_context(|| format!("invalid running app path {running_app_path:?}"))?;
 
-    let mount_path = temp_dir.path().join("Wu");
+    let mount_path = temp_dir.path().join("Cheetah");
     let mut mounted_app_path: OsString = mount_path.join(running_app_filename).into();
 
     mounted_app_path.push("/");
@@ -1458,7 +1465,7 @@ async fn cleanup_stale_installer_dirs() {
 async fn cleanup_windows() -> Result<()> {
     let parent = std::env::current_exe()?
         .parent()
-        .context("No parent dir for Wu.exe")?
+        .context("No parent dir for Cheetah.exe")?
         .to_owned();
 
     // keep in sync with crates/auto_update_helper/src/updater.rs. `updates` and
@@ -1501,7 +1508,7 @@ async fn install_release_windows(downloaded_installer: &Path) -> Result<Option<P
     // deleting the old one, and launching the new binary.
     let helper_path = std::env::current_exe()?
         .parent()
-        .context("No parent dir for Wu.exe")?
+        .context("No parent dir for Cheetah.exe")?
         .join("tools")
         .join("auto_update_helper.exe");
     Ok(Some(helper_path))
@@ -1616,7 +1623,7 @@ mod tests {
                 async move {
                     let response = Response::builder();
                     Ok(match req.uri().path() {
-                        "/repos/dstrml/wu/releases/latest" => {
+                        "/repos/achillis4/cheetah/releases/latest" => {
                             let (version, download) = if release_available {
                                 ("0.100.1", "new-download")
                             } else {
@@ -1723,7 +1730,7 @@ mod tests {
         assert_eq!(
             url.as_deref(),
             Some(
-                "https://github.com/dstrml/wu/releases/download/v1.5.0/wu-remote-server-linux-x86_64.gz"
+                "https://github.com/achillis4/cheetah/releases/download/v1.5.0/cheetah-remote-server-linux-x86_64.gz"
             ),
             "no updater is set up here, so a release lookup would have failed"
         );
@@ -1746,7 +1753,7 @@ mod tests {
                 async move {
                     let response = Response::builder();
                     Ok(match path.as_str() {
-                        "/dstrml/wu/releases/download/v1.5.0/wu-remote-server-linux-x86_64.gz" => {
+                        "/achillis4/cheetah/releases/download/v1.5.0/cheetah-remote-server-linux-x86_64.gz" => {
                             response.status(200).body("<remote server>".into())
                         }
                         _ => response
@@ -1789,8 +1796,8 @@ mod tests {
         assert_eq!(
             *requested_paths.lock(),
             [
-                "/repos/dstrml/wu/releases/tags/v1.5.0",
-                "/dstrml/wu/releases/download/v1.5.0/wu-remote-server-linux-x86_64.gz",
+                "/repos/achillis4/cheetah/releases/tags/v1.5.0",
+                "/achillis4/cheetah/releases/download/v1.5.0/cheetah-remote-server-linux-x86_64.gz",
             ]
         );
 

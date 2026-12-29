@@ -1,1 +1,1 @@
-See [README](https://github.com/dstrml/wu#download) for installation instructions.
+See [README](https://github.com/achillis4/cheetah#download) for installation instructions.

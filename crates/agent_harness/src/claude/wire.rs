@@ -230,7 +230,7 @@ pub(crate) fn unreadable_control_request_id(line: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The error Claude answered one of Wu's own control requests with.
+/// The error Claude answered one of Cheetah's own control requests with.
 pub(crate) fn control_error(line: &str, request_id_prefix: &str) -> Option<String> {
     if !line.contains(request_id_prefix) {
         return None;
@@ -411,25 +411,25 @@ mod tests {
 
     #[test]
     fn control_errors_are_read_only_for_wu_requests() {
-        let rejected = r#"{"type":"control_response","response":{"subtype":"error","request_id":"wu-set-mode-1","error":"auto mode unavailable for this model"}}"#;
+        let rejected = r#"{"type":"control_response","response":{"subtype":"error","request_id":"cheetah-set-mode-1","error":"auto mode unavailable for this model"}}"#;
         assert_eq!(
-            control_error(rejected, "wu-set-mode-").as_deref(),
+            control_error(rejected, "cheetah-set-mode-").as_deref(),
             Some("auto mode unavailable for this model")
         );
-        let accepted = r#"{"type":"control_response","response":{"subtype":"success","request_id":"wu-set-mode-1"}}"#;
-        assert_eq!(control_error(accepted, "wu-set-mode-"), None);
+        let accepted = r#"{"type":"control_response","response":{"subtype":"success","request_id":"cheetah-set-mode-1"}}"#;
+        assert_eq!(control_error(accepted, "cheetah-set-mode-"), None);
         let other = r#"{"type":"control_response","response":{"subtype":"error","request_id":"int_1","error":"x"}}"#;
-        assert_eq!(control_error(other, "wu-set-mode-"), None);
+        assert_eq!(control_error(other, "cheetah-set-mode-"), None);
     }
 
     #[test]
     fn control_responses_are_matched_by_request_id() {
-        let answer = r#"{"type":"control_response","response":{"subtype":"success","request_id":"wu-run-initialize","response":{"commands":[]}}}"#;
-        let response = control_response_to(answer, "wu-run-initialize").expect("matched");
+        let answer = r#"{"type":"control_response","response":{"subtype":"success","request_id":"cheetah-run-initialize","response":{"commands":[]}}}"#;
+        let response = control_response_to(answer, "cheetah-run-initialize").expect("matched");
         assert_eq!(response["response"]["commands"], json!([]));
-        assert_eq!(control_response_to(answer, "wu-other"), None);
-        let echoed = r#"{"type":"user","message":{"content":"wu-run-initialize"}}"#;
-        assert_eq!(control_response_to(echoed, "wu-run-initialize"), None);
+        assert_eq!(control_response_to(answer, "cheetah-other"), None);
+        let echoed = r#"{"type":"user","message":{"content":"cheetah-run-initialize"}}"#;
+        assert_eq!(control_response_to(echoed, "cheetah-run-initialize"), None);
     }
 
     #[test]

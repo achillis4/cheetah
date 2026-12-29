@@ -13,7 +13,7 @@ can_code_sign=false
 self_signed=false
 
 # Common name of the signing certificate in MACOS_CERTIFICATE.
-IDENTITY="${MACOS_SIGNING_IDENTITY:-Farshed}"
+IDENTITY="${MACOS_SIGNING_IDENTITY:-Cheetah}"
 APPLE_NOTARIZATION_TEAM="${APPLE_NOTARIZATION_TEAM:-}"
 # Optional path to a provisioning profile to embed in the app bundle.
 MACOS_PROVISIONING_PROFILE="${MACOS_PROVISIONING_PROFILE:-}"
@@ -93,7 +93,7 @@ script/generate-licenses
 
 rustup target add $target_triple
 
-echo "Compiling wu binaries"
+echo "Compiling cheetah binaries"
 if [[ "$target_dir" = "release" ]]; then
     cargo --config .cargo/bundle-config.toml rustc ${build_flag} --package wu --bin wu --target $target_triple -- -C 'link-arg=-Wl,-unexported_symbol,__R*'
     cargo --config .cargo/bundle-config.toml build ${build_flag} --package cli --target $target_triple
@@ -278,7 +278,7 @@ function sign_app_binaries() {
     else
         dmg_target_directory="target/${target_triple}/${target_dir}"
         dmg_source_directory="${dmg_target_directory}/dmg"
-        dmg_file_path="${dmg_target_directory}/Wu-${arch_suffix}.dmg"
+        dmg_file_path="${dmg_target_directory}/Cheetah-${arch_suffix}.dmg"
         xcode_bin_dir_path="$(xcode-select -p)/usr/bin"
 
         rm -rf ${dmg_source_directory}
@@ -290,7 +290,7 @@ function sign_app_binaries() {
         ln -s /Applications ${dmg_source_directory}
 
         echo "Creating final DMG at ${dmg_file_path} using ${dmg_source_directory}"
-        hdiutil create -volname Wu -srcfolder "${dmg_source_directory}" -ov -format UDZO "${dmg_file_path}"
+        hdiutil create -volname Cheetah -srcfolder "${dmg_source_directory}" -ov -format UDZO "${dmg_file_path}"
 
         # If someone runs this bundle script locally, a symlink will be placed in `dmg_source_directory`.
         # This symlink causes CPU issues with Zed if the Zed codebase is the project being worked on, so we simply remove it for now.
@@ -325,17 +325,17 @@ function sign_binary() {
 }
 
 
-cp target/${target_triple}/${target_dir}/wu "${app_path}/Contents/MacOS/wu"
+cp target/${target_triple}/${target_dir}/cheetah "${app_path}/Contents/MacOS/wu"
 cp target/${target_triple}/${target_dir}/cli "${app_path}/Contents/MacOS/cli"
 
 if [[ "$target_dir" = "release" && -n "${CI:-}${BUNDLE_DSYM:-}" ]]; then
-    dsym_path="target/${target_triple}/${target_dir}/Wu.dSYM"
+    dsym_path="target/${target_triple}/${target_dir}/Cheetah.dSYM"
     rm -rf "$dsym_path" "${dsym_path}.zip"
     # Use rustc's dSYM when split-debuginfo produced one, otherwise build it.
     if [[ -d "target/${target_triple}/${target_dir}/wu.dSYM" ]]; then
         cp -R "target/${target_triple}/${target_dir}/wu.dSYM" "$dsym_path"
     else
-        dsymutil "target/${target_triple}/${target_dir}/wu" -o "$dsym_path"
+        dsymutil "target/${target_triple}/${target_dir}/cheetah" -o "$dsym_path"
     fi
     ditto -c -k --keepParent "$dsym_path" "${dsym_path}.zip"
     echo "Created debug symbols at ${dsym_path}.zip"
@@ -349,4 +349,4 @@ fi
 sign_app_binaries
 
 sign_binary "target/$target_triple/release/remote_server"
-gzip -f --stdout --best target/$target_triple/release/remote_server > target/wu-remote-server-macos-$arch_suffix.gz
+gzip -f --stdout --best target/$target_triple/release/remote_server > target/cheetah-remote-server-macos-$arch_suffix.gz

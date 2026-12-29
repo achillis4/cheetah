@@ -2,10 +2,10 @@
 AppId={#AppId}
 AppName={#AppName}
 AppVerName={#AppDisplayName}
-AppPublisher=Farshed
-AppPublisherURL=https://github.com/dstrml/wu
-AppSupportURL=https://github.com/dstrml/wu/issues
-AppUpdatesURL=https://github.com/dstrml/wu/releases
+AppPublisher=achillis4
+AppPublisherURL=https://github.com/achillis4/cheetah
+AppSupportURL=https://github.com/achillis4/cheetah/issues
+AppUpdatesURL=https://github.com/achillis4/cheetah/releases
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
@@ -70,7 +70,7 @@ Name: "addtopath"; Description: "{cm:AddToPath}"; GroupDescription: "{cm:Other}"
 Name: "{app}"; AfterInstall: DisableAppDirInheritance
 
 [Files]
-Source: "{#ResourcesDir}\Wu.exe"; DestDir: "{code:GetInstallDir}"; Flags: ignoreversion
+Source: "{#ResourcesDir}\Cheetah.exe"; DestDir: "{code:GetInstallDir}"; Flags: ignoreversion
 Source: "{#ResourcesDir}\bin\*"; DestDir: "{code:GetInstallDir}\bin"; Flags: ignoreversion
 Source: "{#ResourcesDir}\tools\*"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "{#ResourcesDir}\file_icons\*"; DestDir: "{app}\resources\file_icons"; Flags: ignoreversion
@@ -1411,10 +1411,10 @@ Root: HKCU; Subkey: "Software\{#RegValueName}\Capabilities\FileAssociations"; Va
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{code:AddToPath|{app}\bin}"; Tasks: addtopath; Check: NeedsAddToPath(ExpandConstant('{app}\bin'))
 
 ; URI Scheme
-Root: HKCU; Subkey: "Software\Classes\wu"; ValueType: "string"; ValueData: "URL:wu Protocol"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\wu"; ValueType: "string"; ValueName: "URL Protocol"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\wu\DefaultIcon"; ValueType: "string"; ValueData: "{app}\Wu.exe,1"
-Root: HKCU; Subkey: "Software\Classes\wu\shell\open\command"; ValueType: "string"; ValueData: """{app}\Wu.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\cheetah"; ValueType: "string"; ValueData: "URL:cheetah Protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\cheetah"; ValueType: "string"; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\cheetah\DefaultIcon"; ValueType: "string"; ValueData: "{app}\Cheetah.exe,1"
+Root: HKCU; Subkey: "Software\Classes\cheetah\shell\open\command"; ValueType: "string"; ValueData: """{app}\Cheetah.exe"" ""%1"""
 
 [Code]
 function WizardNotSilent(): Boolean;
@@ -1586,7 +1586,7 @@ var
   InstallerName: String;
 begin
   InstallerName := ExtractFileName(ExpandConstant('{srcexe}'));
-  // Wu saves this installer in its own updates folder, so it is missing from any other install folder.
+  // Cheetah saves this installer in its own updates folder, so it is missing from any other install folder.
   Result := IsUpdating() and RunsFromAppUpdatesDir()
     and not FileExists(WizardDirValue + '\updates\' + InstallerName);
 end;
@@ -1599,7 +1599,7 @@ begin
     exit;
   RegWriteStringValue(HKCU, 'Software\{#RegValueName}', StaleInstallDirValue, ExtractFileDir(ExpandConstant('{src}')));
   if MsgBox(CustomMessage('UpdateNeedsReinstall'), mbInformation, MB_YESNO) = IDYES then
-    ShellExec('open', 'https://github.com/dstrml/wu/releases/latest', '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
+    ShellExec('open', 'https://github.com/achillis4/cheetah/releases/latest', '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
   Abort;
 end;
 
@@ -1611,7 +1611,7 @@ begin
     exit;
   DeleteFile(StaleDir + '\{#AppExeName}.exe');
   DeleteFile(StaleDir + '\bin\{#AppExeName}.exe');
-  DeleteFile(StaleDir + '\bin\wu');
+  DeleteFile(StaleDir + '\bin\cheetah');
   if not FileExists(StaleDir + '\{#AppExeName}.exe') then
     RegDeleteValue(HKCU, 'Software\{#RegValueName}', StaleInstallDirValue);
 end;
@@ -1621,8 +1621,8 @@ var
   Key, Publisher, OldUninstaller: String;
 begin
   Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + '{' + '{#OldAppId}' + '}_is1';
-  // The old AppId is also Zed's, so only remove entries that Wu wrote.
-  if not RegQueryStringValue(HKCU, Key, 'Publisher', Publisher) or (Publisher <> 'Farshed') then
+  // The old AppId is also Zed's, so only remove entries that Cheetah wrote.
+  if not RegQueryStringValue(HKCU, Key, 'Publisher', Publisher) or (Publisher <> 'achillis4') then
     exit;
   if RegQueryStringValue(HKCU, Key, 'UninstallString', OldUninstaller) then
   begin

@@ -1615,7 +1615,7 @@ async fn questions_answered_elsewhere_stop_waiting_for_wu() {
                 .unwrap()
                 .iter()
                 .any(|(path, _)| path.contains("que_1")),
-            "Wu answered a question that was already settled"
+            "Cheetah answered a question that was already settled"
         );
     }
 }
@@ -1652,7 +1652,7 @@ async fn v2_forms_wu_cannot_show_are_cancelled_with_a_reason() {
     })
     .await
     .expect("expected the form to be cancelled");
-    assert!(cancelled.contains("message=Wu+can"), "{cancelled}");
+    assert!(cancelled.contains("message=Cheetah+can"), "{cancelled}");
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
         !wire
@@ -3285,7 +3285,7 @@ async fn spawned_server_gets_password_username_and_client() {
         std::env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
         "inherited config content passes through untouched"
     );
-    assert_eq!(probe["client"], "wu");
+    assert_eq!(probe["client"], "cheetah");
     assert_eq!(probe["username"], "opencode");
     let password = probe["password"].as_str().unwrap();
     assert_eq!(probe["legacy"], password);
@@ -3401,7 +3401,7 @@ async fn a_missing_project_folder_is_reported_as_such() {
     let harness = OpencodeHarness::new().with_base_url("http://127.0.0.1:9");
     let (_steer, steering) = mpsc::channel(4);
     let request: RunRequest = serde_json::from_value(
-        json!({"prompt": "hi", "cwd": "/definitely/not/a/wu/folder", "permission": "auto"}),
+        json!({"prompt": "hi", "cwd": "/definitely/not/a/cheetah/folder", "permission": "auto"}),
     )
     .unwrap();
     let error = harness
@@ -3419,7 +3419,7 @@ async fn a_missing_project_folder_is_reported_as_such() {
         .unwrap()
         .to_string();
     assert!(
-        error.contains("project folder not found: /definitely/not/a/wu/folder"),
+        error.contains("project folder not found: /definitely/not/a/cheetah/folder"),
         "{error}"
     );
 }

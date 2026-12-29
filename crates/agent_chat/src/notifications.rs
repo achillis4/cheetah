@@ -33,7 +33,7 @@ fn play(sound: Sound, cx: &mut App) {
     let bytes = bytes.into_owned();
     cx.background_spawn(async move {
         let path = std::env::temp_dir().join(format!(
-            "wu-agent-sound-{}-{:?}.wav",
+            "cheetah-agent-sound-{}-{:?}.wav",
             std::process::id(),
             sound
         ));

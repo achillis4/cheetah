@@ -203,7 +203,7 @@ impl Server {
             .env("OPENCODE_PASSWORD", &password)
             .env("OPENCODE_SERVER_PASSWORD", &password)
             .env("OPENCODE_SERVER_USERNAME", SERVER_USERNAME)
-            .env("OPENCODE_CLIENT", "wu");
+            .env("OPENCODE_CLIENT", "cheetah");
         crate::compose_child_path(&mut command, executable);
         match cwd {
             Some(cwd) => command.current_dir(cwd),

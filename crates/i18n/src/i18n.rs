@@ -807,7 +807,7 @@ mod tests {
         documentation: Option<String>,
     }
 
-    /// Runs only with `WU_ACTIONS_DUMP` set to the output of `wu --dump-all-actions`.
+    /// Runs only with `WU_ACTIONS_DUMP` set to the output of `cheetah --dump-all-actions`.
     #[test]
     fn simplified_chinese_commands_are_complete() {
         let Some(dump_path) = std::env::var_os("WU_ACTIONS_DUMP") else {

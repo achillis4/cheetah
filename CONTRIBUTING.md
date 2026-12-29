@@ -1,6 +1,6 @@
-# Contributing to Wu
+# Contributing to Cheetah
 
-Thank you for helping with Wu. Every pull request must follow these rules. If a pull request does not follow them, we will ask you to fix it or we will close it.
+Thank you for helping with Cheetah. Every pull request must follow these rules. If a pull request does not follow them, we will ask you to fix it or we will close it.
 
 ## No spam
 

@@ -6,12 +6,12 @@
 
     <name>$APP_NAME</name>
     <summary>The fast, native code editor that doesn't get in your way</summary>
-    <developer id="me.farshed">
-        <name translate="no">Farshed</name>
+    <developer id="io.github.achillis4">
+        <name translate="no">achillis4</name>
     </developer>
     <description>
         <p>
-            Wu is a code editor for people who want the speed of a native app and the familiarity of VS Code. Built on the Zed engine, it keeps the editor core, GPU rendering, and language tooling, then strips out everything that isn't editing.
+            Cheetah is a code editor for people who want the speed of a native app and the familiarity of VS Code. Built on the Zed engine, it keeps the editor core, GPU rendering, and language tooling, then strips out everything that isn't editing.
         </p>
         <p>Features:</p>
         <ul>
@@ -31,11 +31,11 @@
 
     <content_rating type="oars-1.1" />
 
-    <url type="homepage">https://wu.dstrml.org</url>
-    <url type="bugtracker">https://github.com/dstrml/wu/issues</url>
+    <url type="homepage">https://github.com/achillis4/cheetah</url>
+    <url type="bugtracker">https://github.com/achillis4/cheetah/issues</url>
     <url type="help">https://wu.dstrml.org/docs</url>
-    <url type="contact">https://github.com/dstrml/wu/issues</url>
-    <url type="vcs-browser">https://github.com/dstrml/wu</url>
+    <url type="contact">https://github.com/achillis4/cheetah/issues</url>
+    <url type="vcs-browser">https://github.com/achillis4/cheetah</url>
 
     <supports>
         <internet>offline-only</internet>
@@ -48,7 +48,7 @@
 
     <screenshots>
         <screenshot type="default">
-            <caption>Wu with a project open</caption>
+            <caption>Cheetah with a project open</caption>
             <image>https://wu.dstrml.org/screenshot.png</image>
         </screenshot>
     </screenshots>

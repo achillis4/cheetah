@@ -836,7 +836,7 @@ fn open_settings_editor_with(
         cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some(t!("Wu \u{2014} Settings")),
+                    title: Some(t!("Cheetah \u{2014} Settings")),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(12.0), px(12.0))),
                 }),
@@ -1622,7 +1622,7 @@ fn render_settings_item_link(
                 .tooltip(Tooltip::text(t!("Copy Link")))
                 .when_some(json_path, |this, path| {
                     this.on_click(cx.listener(move |this, _, _, cx| {
-                        let link = format!("wu://settings/{}", path);
+                        let link = format!("cheetah://settings/{}", path);
                         cx.write_to_clipboard(ClipboardItem::new_string(link));
                         this.last_copied_link_path = Some(path);
                         cx.notify();
@@ -1771,7 +1771,7 @@ fn all_language_names(cx: &App) -> Vec<SharedString> {
         .languages
         .language_names()
         .into_iter()
-        .filter(|name| name.as_ref() != "Wu Keybind Context")
+        .filter(|name| name.as_ref() != "Cheetah Keybind Context")
         .map(Into::into)
         .collect()
 }
@@ -4622,7 +4622,7 @@ impl ProjectSettingsUpdateQueue {
     }
 }
 
-/// Uses `.wu/settings.json`, falling back to an existing `.zed/settings.json`.
+/// Uses `.cheetah/settings.json`, falling back to an existing `.zed/settings.json`.
 fn project_settings_file_path(
     worktree_id: WorktreeId,
     project_dir: &RelPath,
@@ -7020,7 +7020,7 @@ mod translation_tests {
         "Sublime Text",
         "TextMate",
         "VSCode",
-        "Wu",
+        "Cheetah",
         "简体中文",
     ];
 

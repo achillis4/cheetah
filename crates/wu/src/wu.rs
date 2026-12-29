@@ -103,7 +103,7 @@ use wu_actions::{
 const DOCS_URL: &str = "https://wu.dstrml.org/docs";
 
 actions!(
-    wu,
+    cheetah,
     [
         /// Opens the element inspector for debugging UI.
         DebugElements,
@@ -373,7 +373,7 @@ pub fn build_window_options(display_uuid: Option<Uuid>, cx: &mut App) -> WindowO
             height: px(240.0),
         }),
         tabbing_identifier: if use_system_window_tabs {
-            Some(String::from("wu"))
+            Some(String::from("cheetah"))
         } else {
             None
         },
@@ -598,7 +598,7 @@ fn show_software_emulation_warning_if_needed(
             )
         };
         let message = t!(
-            "Wu uses {graphics_api} for rendering and requires a compatible GPU.\n\nCurrently you are using a software emulated GPU ({device_name}) which\nwill result in awful performance.\n\nFor troubleshooting see: {docs_url}\nSet ZED_ALLOW_EMULATED_GPU=1 env var to permanently override.",
+            "Cheetah uses {graphics_api} for rendering and requires a compatible GPU.\n\nCurrently you are using a software emulated GPU ({device_name}) which\nwill result in awful performance.\n\nFor troubleshooting see: {docs_url}\nSet ZED_ALLOW_EMULATED_GPU=1 env var to permanently override.",
             graphics_api = graphics_api,
             device_name = specs.device_name,
             docs_url = docs_url
@@ -943,7 +943,7 @@ fn register_actions(
                         Toast::new(
                             NotificationId::unique::<RegisterWuScheme>(),
                             t!(
-                                "wu:// links will now open in {app_name}.",
+                                "cheetah:// links will now open in {app_name}.",
                                 app_name = ReleaseChannel::global(cx).display_name()
                             )
                             .to_string(),
@@ -954,7 +954,7 @@ fn register_actions(
                 Ok(())
             })
             .detach_and_prompt_err(
-                &t!("Error registering wu:// scheme"),
+                &t!("Error registering cheetah:// scheme"),
                 window,
                 cx,
                 |_, _, _| None,
@@ -1372,7 +1372,7 @@ fn open_about_window(cx: &mut App) {
     cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some(t!("About Wu")),
+                title: Some(t!("About Cheetah")),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(12.), px(12.))),
             }),
@@ -5476,7 +5476,7 @@ mod tests {
                 "window",
                 "workspace",
                 "worktree_picker",
-                "wu",
+                "cheetah",
                 "wu_actions",
             ];
             assert_eq!(

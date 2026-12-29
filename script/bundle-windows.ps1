@@ -90,9 +90,9 @@ function GenerateLicenses {
 }
 
 function BuildWuAndItsFriends {
-    Write-Output "Building Wu and its friends, for channel: $channel"
+    Write-Output "Building Cheetah and its friends, for channel: $channel"
     cargo --config .cargo/bundle-config.toml build --release --package wu --package cli --package auto_update_helper --target $target
-    Copy-Item -Path ".\$CargoOutDir\wu.exe" -Destination "$innoDir\Wu.exe" -Force
+    Copy-Item -Path ".\$CargoOutDir\wu.exe" -Destination "$innoDir\Cheetah.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\cli.exe" -Destination "$innoDir\cli.exe" -Force
     Copy-Item -Path ".\$CargoOutDir\auto_update_helper.exe" -Destination "$innoDir\auto_update_helper.exe" -Force
     switch ($channel) {
@@ -111,7 +111,7 @@ function BuildRemoteServer {
     cargo --config .cargo/bundle-config.toml build --release --package remote_server --target $target
 
     $remoteServerSrc = (Resolve-Path ".\$CargoOutDir\remote_server.exe").Path
-    $remoteServerDst = "$workspace\target\wu-remote-server-windows-$Architecture.gz"
+    $remoteServerDst = "$workspace\target\cheetah-remote-server-windows-$Architecture.gz"
     Write-Output "Compressing remote_server to $remoteServerDst"
 
     $input = [System.IO.File]::OpenRead($remoteServerSrc)
@@ -155,8 +155,8 @@ function DownloadConpty {
 function CollectFiles {
     Move-Item -Path "$innoDir\zed_explorer_command_injector.appx" -Destination "$innoDir\appx\zed_explorer_command_injector.appx" -Force
     Move-Item -Path "$innoDir\zed_explorer_command_injector.dll" -Destination "$innoDir\appx\zed_explorer_command_injector.dll" -Force
-    Move-Item -Path "$innoDir\cli.exe" -Destination "$innoDir\bin\wu.exe" -Force
-    Move-Item -Path "$innoDir\zed.sh" -Destination "$innoDir\bin\wu" -Force
+    Move-Item -Path "$innoDir\cli.exe" -Destination "$innoDir\bin\cheetah.exe" -Force
+    Move-Item -Path "$innoDir\zed.sh" -Destination "$innoDir\bin\cheetah" -Force
     Move-Item -Path "$innoDir\auto_update_helper.exe" -Destination "$innoDir\tools\auto_update_helper.exe" -Force
     if($Architecture -eq "aarch64") {
         New-Item -Type Directory -Path "$innoDir\arm64" -Force
@@ -177,35 +177,35 @@ function BuildInstaller {
     $issFilePath = "$innoDir\wu.iss"
     switch ($channel) {
         "stable" {
-            $appId = "{{9BDBDF5C-B3B7-4F80-B831-98CFF7361C8A}"
-            # Wu used Zed's AppId before it got its own, so installs from then are registered under it.
+            $appId = "{{E6A80008-B004-4A85-BF51-BB01A9A33F2A}"
+            # Cheetah used Zed's AppId before it got its own, so installs from then are registered under it.
             $oldAppId = "2DB0DA96-CA55-49BB-AF4F-64AF36A86712"
             $appIconName = "app-icon"
-            $appName = "Wu"
-            $appDisplayName = "Wu"
-            $appSetupName = "Wu-$Architecture"
+            $appName = "Cheetah"
+            $appDisplayName = "Cheetah"
+            $appSetupName = "Cheetah-$Architecture"
             # Must match `app_identifier()` in crates/release_channel/src/lib.rs plus the "-Instance-Mutex" suffix
             # used by crates/wu/src/wu/windows_only_instance.rs.
-            $appMutex = "Wu-Editor-Stable-Instance-Mutex"
-            $appExeName = "Wu"
-            $regValueName = "Wu"
-            $appUserId = "Farshed.Wu"
-            $appShellNameShort = "W&u"
-            $appAppxFullName = "Farshed.Wu_1.0.0.0_neutral__japxn1gcva8rg"
+            $appMutex = "Cheetah-Editor-Stable-Instance-Mutex"
+            $appExeName = "Cheetah"
+            $regValueName = "Cheetah"
+            $appUserId = "achillis4.Cheetah"
+            $appShellNameShort = "&Cheetah"
+            $appAppxFullName = "achillis4.Cheetah_1.0.0.0_neutral__jqqr431hg59y2"
         }
         "dev" {
-            $appId = "{{3EF9FC05-FE00-4BD0-941C-21F3BA4E6952}"
+            $appId = "{{984BBB02-F93C-4B57-B386-72F584A7BCCA}"
             $oldAppId = "8357632E-24A4-4F32-BA97-E575B4D1FE5D"
             $appIconName = "app-icon-dev"
-            $appName = "Wu Dev"
-            $appDisplayName = "Wu Dev"
-            $appSetupName = "Wu-$Architecture"
-            $appMutex = "Wu-Editor-Dev-Instance-Mutex"
-            $appExeName = "Wu"
-            $regValueName = "WuDev"
-            $appUserId = "Farshed.Wu.Dev"
-            $appShellNameShort = "W&u Dev"
-            $appAppxFullName = "Farshed.Wu_1.0.0.0_neutral__japxn1gcva8rg"
+            $appName = "Cheetah Dev"
+            $appDisplayName = "Cheetah Dev"
+            $appSetupName = "Cheetah-$Architecture"
+            $appMutex = "Cheetah-Editor-Dev-Instance-Mutex"
+            $appExeName = "Cheetah"
+            $regValueName = "CheetahDev"
+            $appUserId = "achillis4.Cheetah.Dev"
+            $appShellNameShort = "&Cheetah Dev"
+            $appAppxFullName = "achillis4.Cheetah_1.0.0.0_neutral__jqqr431hg59y2"
         }
         default {
             Write-Error "can't bundle installer for $channel."
@@ -273,8 +273,8 @@ Pop-Location
 if ($buildSuccess) {
     Write-Output "Build successful"
     if ($Install) {
-        Write-Output "Installing Wu..."
-        Start-Process -FilePath "$workspace/target/Wu-$Architecture.exe"
+        Write-Output "Installing Cheetah..."
+        Start-Process -FilePath "$workspace/target/Cheetah-$Architecture.exe"
     }
     exit 0
 }

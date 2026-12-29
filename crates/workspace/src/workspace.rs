@@ -8967,11 +8967,11 @@ fn restore_native_window_state(
 }
 
 actions!(
-    wu,
+    cheetah,
     [
-        /// Opens the Wu log file.
+        /// Opens the Cheetah log file.
         OpenLog,
-        /// Reveals the Wu log file in the system file manager.
+        /// Reveals the Cheetah log file in the system file manager.
         RevealLogInFileManager
     ]
 );
@@ -9945,7 +9945,7 @@ pub async fn restart_and_restore_workspaces(
     Ok(true)
 }
 
-/// Names work that closing Wu would stop, so quitting and restarting ask first.
+/// Names work that closing Cheetah would stop, so quitting and restarting ask first.
 pub struct QuitWarning(pub fn(&App) -> Option<String>);
 
 impl Global for QuitWarning {}
@@ -9999,10 +9999,10 @@ async fn confirm_quit_warning(
             window.prompt(
                 PromptLevel::Warning,
                 &warning,
-                Some(&t!("Closing Wu now stops it.")),
+                Some(&t!("Closing Cheetah now stops it.")),
                 &[
                     PromptButton::cancel(t!("Cancel")),
-                    PromptButton::new(t!("Close Wu")),
+                    PromptButton::new(t!("Close Cheetah")),
                 ],
                 cx,
             )
@@ -11212,7 +11212,7 @@ mod tests {
             });
         });
         cx.executor().run_until_parked();
-        assert_eq!(cx.window_title().as_deref(), Some("Wu — root1, root2"));
+        assert_eq!(cx.window_title().as_deref(), Some("Cheetah — root1, root2"));
 
         let item = cx.new(|cx| {
             TestItem::new(cx).with_project_items(&[TestProjectItem::new_in_worktree(
@@ -11229,7 +11229,7 @@ mod tests {
         let expected_file_path = path!("/root1/src/one.txt");
         assert_eq!(
             cx.window_title().as_deref(),
-            Some(format!("Wu — root1, root2 — one — {expected_file_path}").as_str())
+            Some(format!("Cheetah — root1, root2 — one — {expected_file_path}").as_str())
         );
     }
 

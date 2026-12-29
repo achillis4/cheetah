@@ -49,7 +49,7 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: off
     pub autosave: Option<AutosaveSetting>,
-    /// Controls previous session restoration in freshly launched Wu instance.
+    /// Controls previous session restoration in freshly launched Cheetah instance.
     /// Values: empty_tab, last_workspace, last_session, launchpad
     /// Default: last_session
     pub restore_on_startup: Option<RestoreOnStartupBehavior>,
@@ -85,19 +85,19 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: auto ("on" on macOS, "off" otherwise)
     pub when_closing_with_no_tabs: Option<CloseWindowWhenNoItems>,
-    /// Whether to optimize Wu's interface for assistive technology such as
+    /// Whether to optimize Cheetah's interface for assistive technology such as
     /// screen readers.
     ///
     /// Default: false
     pub accessible_mode: Option<bool>,
     /// Whether to use the system provided dialogs for Open and Save As.
-    /// When set to false, Wu will use the built-in keyboard-first pickers.
+    /// When set to false, Cheetah will use the built-in keyboard-first pickers.
     ///
     /// Default: true
     pub use_system_path_prompts: Option<bool>,
     /// Whether to use the system provided prompts.
-    /// When set to false, Wu will use the built-in prompts.
-    /// Note that this setting has no effect on Linux, where Wu will always
+    /// When set to false, Cheetah will use the built-in prompts.
+    /// Note that this setting has no effect on Linux, where Cheetah will always
     /// use the built-in prompts.
     ///
     /// Default: true
@@ -129,7 +129,7 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: false
     pub use_system_window_tabs: Option<bool>,
-    /// Which fullscreen mode the `wu::ToggleFullScreen` action enters (macOS only).
+    /// Which fullscreen mode the `cheetah::ToggleFullScreen` action enters (macOS only).
     ///
     /// Default: native
     pub fullscreen_mode: Option<FullscreenMode>,
@@ -163,7 +163,7 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: ` — `
     pub window_title_separator: Option<String>,
-    /// Controls whether Wu or the window manager or compositor draws window decorations on Linux.
+    /// Controls whether Cheetah or the window manager or compositor draws window decorations on Linux.
     ///
     /// Default: client
     pub window_decorations: Option<WindowDecorations>,
@@ -392,7 +392,7 @@ pub enum FullscreenMode {
     Simple,
 }
 
-/// Configures what draws Wu's window decorations on Linux.
+/// Configures what draws Cheetah's window decorations on Linux.
 /// This setting has no effect on other platforms.
 #[derive(
     Copy,
@@ -409,7 +409,7 @@ pub enum FullscreenMode {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum WindowDecorations {
-    /// Wu draws its own window decorations/titlebar (client-side decoration).
+    /// Cheetah draws its own window decorations/titlebar (client-side decoration).
     #[default]
     Client,
     /// The window manager or compositor draws the server-side window
@@ -467,7 +467,7 @@ impl CloseWindowWhenNoItems {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum CliDefaultOpenBehavior {
-    /// Open directories as a new workspace in the current Wu window's sidebar.
+    /// Open directories as a new workspace in the current Cheetah window's sidebar.
     #[default]
     #[strum(serialize = "Add to Existing Window")]
     ExistingWindow,
@@ -492,7 +492,7 @@ pub enum CliDefaultOpenBehavior {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum DefaultOpenBehavior {
-    /// Open projects in the current Wu window.
+    /// Open projects in the current Cheetah window.
     #[default]
     #[strum(serialize = "Add to Existing Window")]
     ExistingWindow,
@@ -522,7 +522,7 @@ pub enum RestoreOnStartupBehavior {
     EmptyTab,
     /// Restore the workspace that was closed last.
     LastWorkspace,
-    /// Restore all workspaces that were open when quitting Wu.
+    /// Restore all workspaces that were open when quitting Cheetah.
     #[default]
     LastSession,
     /// Show the launchpad with recent projects (no tabs).

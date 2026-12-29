@@ -1,8 +1,8 @@
 <p align="center">English | <a href="README.zh-CN.md">中文</a></p>
 
 <div align="center">
-  <img src="crates/wu/resources/app-icon.png" alt="Wu" width="128">
-  <h1>Wu</h1>
+  <img src="crates/wu/resources/app-icon.png" alt="Cheetah" width="128">
+  <h1>Cheetah</h1>
   <p>The fast, native code editor and agent workspace.</p>
   <p>Written in Rust. Batteries included.</p>
   <p><a href="#download"><strong>Download</strong></a></p>
@@ -10,60 +10,32 @@
 
 ---
 
-Wu is a fast, native code editor written in Rust, with a clean, modern design and coding agents built in. The name comes from [wu wei](https://en.wikipedia.org/wiki/Wu_wei): effortless action. Wu is a fork of [Zed](https://github.com/zed-industries/zed) but diverges heavily from it.
+Cheetah is a fast, native code editor written in Rust, with coding agents built in. It is a modified version of [Wu](https://github.com/dstrml/wu), which is a fork of [Zed](https://github.com/zed-industries/zed). The main change so far is a Git panel that works like VS Code's. Cheetah is not affiliated with either project.
 
 ## Features
 
 - ⚡ **Native and fast.** No Electron or webviews. Renders on the GPU.
-- 🍃 **Lightweight.** Lower memory footprint than VS Code and Zed. See [benchmarks](https://github.com/dstrml/wu/blob/main/docs/memory-benchmark.md).
+- 🍃 **Lightweight.** Lower memory footprint than VS Code and Zed. See [Wu's benchmarks](docs/memory-benchmark.md).
 - 👾 **Coding agents included.** Built-in support for Claude Code, Codex, OpenCode, and Antigravity.
 - ✨ **Beautiful by default.** Clean, modern look with a delightful UX.
-- 🤫 **Completely private.** No account or telemetry. Wu never sends your usage data anywhere.
+- 🤫 **Completely private.** No account or telemetry. Cheetah never sends your usage data anywhere.
 
 ## Download
 
-On macOS and Linux, run:
-
-```sh
-curl -fsSL https://wu.dstrml.org/install.sh | sh
-```
-
-Or with [Homebrew](https://brew.sh) on macOS:
-
-```sh
-brew install dstrml/wu/wu
-```
-
-For Windows, download the [installer](https://github.com/dstrml/wu/releases/latest/download/Wu-x86_64.exe).
-
-<details>
-<summary>Or install manually</summary>
-
-- [macOS (Apple Silicon)](https://github.com/dstrml/wu/releases/latest/download/Wu-aarch64.dmg)
-- [macOS (Intel)](https://github.com/dstrml/wu/releases/latest/download/Wu-x86_64.dmg)
-- [Windows x86-64](https://github.com/dstrml/wu/releases/latest/download/Wu-x86_64.exe)
-- [Linux x86-64](https://github.com/dstrml/wu/releases/latest/download/wu-linux-x86_64.tar.gz)
-- [Linux AArch64](https://github.com/dstrml/wu/releases/latest/download/wu-linux-aarch64.tar.gz)
-
-See [INSTALL.md](https://github.com/dstrml/wu/blob/main/docs/INSTALL.md) for more.
-</details>
-
----
-
-![Wu screenshot](https://wu.dstrml.org/screenshot.png)
+There are no releases yet, so build it from source. See [INSTALL.md](docs/INSTALL.md) for how installing will work once there are.
 
 ## Docs
 
-See [docs](https://wu.dstrml.org).
+Most of [Wu's docs](https://wu.dstrml.org) apply to Cheetah too.
 
 ## Building
 
-Wu builds the same way Zed does. See the [Zed development docs](https://zed.dev/docs/development).
+Cheetah builds the same way Zed does. See the [Zed development docs](https://zed.dev/docs/development).
 
 ## Licensing
 
-Wu is licensed under GPL-3.0-or-later with Apache-2.0 components where marked. See [LICENSE-GPL](./LICENSE-GPL) and [LICENSE-APACHE](./LICENSE-APACHE).
+Cheetah is licensed under GPL-3.0-or-later with Apache-2.0 components where marked. See [LICENSE-GPL](./LICENSE-GPL) and [LICENSE-APACHE](./LICENSE-APACHE).
 
 ## Acknowledgements
 
-Thanks to the Zed team for building an excellent editor and releasing it as open source. Wu would not exist without their work.
+Thanks to the Wu and Zed teams for building excellent editors and releasing them as open source. Cheetah would not exist without their work.

@@ -1144,7 +1144,7 @@ mod tests {
     #[test]
     fn project_tab_names_use_folder_names() {
         let key = |paths: &[&str]| ProjectGroupKey::new(None, PathList::new(paths));
-        assert_eq!(project_group_name(&key(&["/code/wu"])), "wu");
+        assert_eq!(project_group_name(&key(&["/code/cheetah"])), "cheetah");
         assert_eq!(
             project_group_name(&key(&["/code/api", "/code/web"])),
             "api, web"

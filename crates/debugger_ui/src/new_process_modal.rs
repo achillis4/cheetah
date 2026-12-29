@@ -835,7 +835,7 @@ pub(super) struct ConfigureMode {
 impl ConfigureMode {
     pub(super) fn new(window: &mut Window, cx: &mut App) -> Entity<Self> {
         let program = cx.new(|cx| {
-            InputField::new(window, cx, "ENV=Wu ~/bin/program --option")
+            InputField::new(window, cx, "ENV=Cheetah ~/bin/program --option")
                 .label(t!("Program"))
                 .tab_stop(true)
                 .tab_index(1)
@@ -1075,7 +1075,7 @@ impl DebugDelegate {
                     };
 
                     match path.components().next_back() {
-                        Some(".wu") | Some(".zed") => {
+                        Some(".cheetah") | Some(".zed") => {
                             path.push(RelPath::from_unix_str("debug.json").unwrap());
                         }
                         Some(".vscode") => {
@@ -1177,7 +1177,7 @@ impl DebugDelegate {
                         directory_in_worktree: dir,
                         id_base: _,
                     } => {
-                        dir.ends_with(RelPath::from_unix_str(".wu").unwrap())
+                        dir.ends_with(RelPath::from_unix_str(".cheetah").unwrap())
                             || dir.ends_with(RelPath::from_unix_str(".zed").unwrap())
                     }
                     _ => false,

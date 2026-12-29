@@ -1,9 +1,10 @@
 # Changelog
 
-All notable user-facing changes to Wu are listed here, newest first.
+All notable user-facing changes to Cheetah are listed here, newest first. Versions up to 1.8.1 were released as Wu.
 
 ## Unreleased
 
+- Rename the app to Cheetah, with its own icon, settings folder and `cheetah` command.
 - Fix reversed Arabic text on Windows.
 - Show the picker for Codex's async questions.
 - Add a setting to disable extension auto-updates.
