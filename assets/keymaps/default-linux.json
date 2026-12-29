@@ -125,6 +125,15 @@
     },
   },
   {
+    "context": "PeekView",
+    "bindings": {
+      "up": "menu::SelectPrevious",
+      "down": "menu::SelectNext",
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
+    },
+  },
+  {
     "context": "Editor && mode == full",
     "bindings": {
       "shift-enter": "editor::Newline",

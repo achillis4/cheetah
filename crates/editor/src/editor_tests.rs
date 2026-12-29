@@ -32876,6 +32876,106 @@ async fn test_find_all_references_editor_reuse(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_peek(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    cx.update(|cx| {
+        cx.bind_keys([
+            gpui::KeyBinding::new("escape", Cancel, Some("Editor")),
+            gpui::KeyBinding::new("enter", Newline, Some("Editor")),
+            gpui::KeyBinding::new("escape", menu::Cancel, Some("PeekView")),
+            gpui::KeyBinding::new("enter", menu::Confirm, Some("PeekView")),
+            gpui::KeyBinding::new("down", menu::SelectNext, Some("PeekView")),
+            gpui::KeyBinding::new("up", menu::SelectPrevious, Some("PeekView")),
+        ]);
+    });
+    let mut cx = EditorLspTestContext::new_rust(
+        lsp::ServerCapabilities {
+            definition_provider: Some(lsp::OneOf::Left(true)),
+            references_provider: Some(lsp::OneOf::Left(true)),
+            ..lsp::ServerCapabilities::default()
+        },
+        cx,
+    )
+    .await;
+    let text = r#"
+        fn one() {
+            let mut a = ˇtwo();
+        }
+
+        fn two() {}
+
+        fn three() {
+            two();
+        }
+    "#
+    .unindent();
+    cx.set_state(&text);
+    cx.lsp
+        .set_request_handler::<lsp::request::GotoDefinition, _, _>(move |params, _| async move {
+            Ok(Some(lsp::GotoDefinitionResponse::Scalar(lsp::Location {
+                uri: params.text_document_position_params.text_document.uri,
+                range: lsp::Range::new(lsp::Position::new(4, 3), lsp::Position::new(4, 6)),
+            })))
+        });
+    cx.lsp
+        .set_request_handler::<lsp::request::References, _, _>(move |params, _| async move {
+            let uri = params.text_document_position.text_document.uri;
+            Ok(Some(
+                [(7, 4, 7, 7), (1, 16, 1, 19), (4, 6, 4, 3)]
+                    .map(|(start_row, start, end_row, end)| lsp::Location {
+                        uri: uri.clone(),
+                        range: lsp::Range::new(
+                            lsp::Position::new(start_row, start),
+                            lsp::Position::new(end_row, end),
+                        ),
+                    })
+                    .to_vec(),
+            ))
+        });
+    let peek_rows = |cx: &mut EditorLspTestContext| {
+        cx.update_editor(|editor, _, cx| editor.peek_state_for_test(cx))
+    };
+
+    cx.dispatch_action(PeekDefinition);
+    cx.run_until_parked();
+    assert_eq!(peek_rows(&mut cx), Some((1, Point::new(4, 3))));
+    let line_height = cx.update_editor(|editor, window, cx| {
+        editor
+            .style(cx)
+            .text
+            .line_height_in_pixels(window.rem_size())
+    });
+    let peek_bounds = cx.debug_bounds("peek-view").expect("peek view is drawn");
+    assert_eq!(peek_bounds.size.height, 18. * line_height);
+    cx.update_editor(|editor, window, _| assert!(!editor.focus_handle.is_focused(window)));
+
+    cx.simulate_keystroke("escape");
+    cx.run_until_parked();
+    assert_eq!(peek_rows(&mut cx), None);
+    cx.update_editor(|editor, window, _| assert!(editor.focus_handle.is_focused(window)));
+    cx.assert_editor_state(&text);
+
+    cx.dispatch_action(PeekReferences);
+    cx.run_until_parked();
+    assert_eq!(peek_rows(&mut cx), Some((3, Point::new(1, 16))));
+    cx.simulate_keystroke("down");
+    assert_eq!(peek_rows(&mut cx), Some((3, Point::new(4, 3))));
+    cx.simulate_keystroke("up");
+    cx.simulate_keystroke("up");
+    assert_eq!(peek_rows(&mut cx), Some((3, Point::new(7, 4))));
+    cx.assert_editor_state(&text);
+
+    cx.simulate_keystroke("enter");
+    cx.run_until_parked();
+    assert_eq!(peek_rows(&mut cx), None);
+    cx.assert_editor_state(
+        &text
+            .replace('ˇ', "")
+            .replace("    two();\n}", "    «twoˇ»();\n}"),
+    );
+}
+
+#[gpui::test]
 async fn test_find_all_references_preserves_preview_tab(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     cx.update(|cx| {

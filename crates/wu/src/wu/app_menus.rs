@@ -277,6 +277,8 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     t!("Find All References"),
                     editor::actions::FindAllReferences::default(),
                 ),
+                MenuItem::action(t!("Peek Definition"), editor::actions::PeekDefinition),
+                MenuItem::action(t!("Peek References"), editor::actions::PeekReferences),
                 MenuItem::action(t!("Show Incoming Calls"), call_hierarchy::ShowIncomingCalls),
                 MenuItem::action(t!("Show Outgoing Calls"), call_hierarchy::ShowOutgoingCalls),
                 MenuItem::separator(),

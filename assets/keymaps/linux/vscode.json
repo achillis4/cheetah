@@ -16,6 +16,10 @@
       "ctrl-k ctrl-c": ["editor::ToggleComments", { "advance_downwards": false, "comment_empty_lines": false }], // Add Line Comment
       "ctrl-/": ["editor::ToggleComments", { "advance_downwards": false, "comment_empty_lines": false }],
       "ctrl-k f12": "editor::GoToDefinitionSplit", // Open Definition to the Side
+      "alt-f12": "editor::PeekDefinition", // Peek Definition on Windows
+      "ctrl-shift-f10": "editor::PeekDefinition", // Peek Definition on Linux
+      "shift-f12": "editor::PeekReferences", // Go to References, which opens in a peek view
+      "ctrl-f12": "editor::GoToImplementation", // Go to Implementation
     },
   },
   {

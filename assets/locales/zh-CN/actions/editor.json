@@ -707,6 +707,14 @@
     "name": "粘贴",
     "description": "从剪贴板粘贴。"
   },
+  "editor::PeekDefinition": {
+    "name": "速览定义",
+    "description": "在当前编辑器内显示光标处符号的定义。"
+  },
+  "editor::PeekReferences": {
+    "name": "速览引用",
+    "description": "在当前编辑器内显示光标处符号的引用。"
+  },
   "editor::PreviousSnippetTabstop": {
     "name": "上一个代码片段制表位",
     "description": "如果有上一个代码片段制表位，就转到那里。"

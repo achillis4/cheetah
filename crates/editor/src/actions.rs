@@ -740,6 +740,10 @@ actions!(
         PageUp,
         /// Pastes from clipboard.
         Paste,
+        /// Shows the definition of the symbol at cursor inside the current editor.
+        PeekDefinition,
+        /// Shows the references to the symbol at cursor inside the current editor.
+        PeekReferences,
         /// Goes to the previous snippet tabstop if one exists.
         PreviousSnippetTabstop,
         /// Redoes the last undone edit.
