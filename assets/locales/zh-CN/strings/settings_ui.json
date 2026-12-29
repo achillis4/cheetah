@@ -321,7 +321,7 @@
   "How `cheetah <path>` opens directories when no flag is specified.": "未指定参数时 `cheetah <path>` 打开文件夹的方式。",
   "How and when the scrollbar should be displayed.": "滚动条的显示方式和时机。",
   "How commit dates are shown in the Git Graph.": "提交日期在 Git 图谱中的显示方式。",
-  "How commits are shown in the Git panel's History tab.": "Git 面板“历史记录”标签页中提交的显示方式。",
+  "How commits are shown in the Git panel's Graph section.": "Git 面板“图谱”区域中提交的显示方式。",
   "How entry statuses are displayed.": "条目状态的显示方式。",
   "How line endings should be handled for new files and during format and save operations.": "新文件以及格式化和保存时如何处理行尾符。",
   "How many characters has to be in the completions query to automatically show the words-based completions.": "补全查询中至少要有多少个字符，才会自动显示基于单词的补全。",

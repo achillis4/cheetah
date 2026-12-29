@@ -1170,11 +1170,11 @@
     // Choices: project_diff, file_diff, view_file
     // Default: file_diff
     "entry_primary_click_action": "file_diff",
-    // How commits are shown in the Git panel's History tab.
+    // How commits are shown in the Git panel's Graph section.
     //
     // Choices: detailed, graph
-    // Default: detailed
-    "history_style": "detailed",
+    // Default: graph
+    "history_style": "graph",
   },
   // Whether the screen sharing icon is shown in the os status bar.
   "show_call_status_icon": true,

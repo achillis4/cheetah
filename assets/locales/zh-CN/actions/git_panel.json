@@ -1,11 +1,11 @@
 {
   "git_panel::ActivateChangesTab": {
-    "name": "切换到“更改”标签页",
-    "description": "切换到“更改”标签页。"
+    "name": "切换到“更改”区域",
+    "description": "聚焦“更改”区域。"
   },
   "git_panel::ActivateHistoryTab": {
-    "name": "切换到“历史记录”标签页",
-    "description": "切换到“历史记录”标签页。"
+    "name": "切换到“图谱”区域",
+    "description": "聚焦“图谱”区域，如已折叠则将其展开。"
   },
   "git_panel::Close": {
     "name": "关闭",
@@ -81,7 +81,7 @@
   },
   "git_panel::ToggleHistoryGraph": {
     "name": "切换历史图谱",
-    "description": "在“历史记录”标签页中切换详细列表和分支图谱。"
+    "description": "在“图谱”区域中切换详细列表和分支图谱。"
   },
   "git_panel::ToggleTreeView": {
     "name": "切换树状视图",

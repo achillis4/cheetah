@@ -685,9 +685,9 @@ pub struct GitPanelSettingsContent {
     /// Default: file_diff
     pub entry_primary_click_action: Option<GitPanelClickBehavior>,
 
-    /// How commits are shown in the Git panel's History tab.
+    /// How commits are shown in the Git panel's Graph section.
     ///
-    /// Default: detailed
+    /// Default: graph
     pub history_style: Option<GitPanelHistoryStyle>,
 }
 
@@ -708,9 +708,9 @@ pub struct GitPanelSettingsContent {
 #[serde(rename_all = "snake_case")]
 pub enum GitPanelHistoryStyle {
     /// Two lines per commit, with the author's avatar, the date and the SHA.
-    #[default]
     Detailed,
     /// One line per commit, with a branch graph.
+    #[default]
     Graph,
 }
 

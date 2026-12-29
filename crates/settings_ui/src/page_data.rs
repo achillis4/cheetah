@@ -6115,7 +6115,7 @@ fn panels_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: n!("History Style"),
-                description: n!("How commits are shown in the Git panel's History tab."),
+                description: n!("How commits are shown in the Git panel's Graph section."),
                 field: Box::new(SettingField {
                     json_path: Some("git_panel.history_style"),
                     pick: |settings_content| {

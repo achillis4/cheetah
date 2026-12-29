@@ -47,11 +47,12 @@ use git::{
     ToggleFillCommitEditor, TrashUntrackedFiles, UnstageAll, ViewFile, parse_git_remote_url,
 };
 use gpui::{
-    AbsoluteLength, Action, Anchor, AnyElement, AsyncWindowContext, ClickEvent, ClipboardItem,
-    DismissEvent, Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext, ListAlignment,
-    ListOffset, ListState, MouseButton, MouseDownEvent, Pixels, Point, PromptButton, PromptLevel,
-    ScrollStrategy, Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity,
-    actions, anchored, deferred, list, uniform_list,
+    AbsoluteLength, Action, Anchor, AnyElement, AsyncWindowContext, Bounds, ClickEvent,
+    ClipboardItem, DismissEvent, DragMoveEvent, Empty, Entity, EventEmitter, FocusHandle,
+    Focusable, KeyContext, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    Pixels, Point, PromptButton, PromptLevel, ScrollStrategy, Subscription, Task, TaskExt,
+    TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored, deferred, list, relative,
+    uniform_list,
 };
 use i18n::{n, t};
 use itertools::Itertools;
@@ -86,8 +87,8 @@ use strum::IntoEnumIterator;
 use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{
-    ButtonLike, Checkbox, Chip, ContextMenu, ContextMenuEntry, Divider, DocumentationSide,
-    ElevationIndex, IndentGuideColors, KeyBinding, PopoverMenu, PopoverMenuHandle, PopoverTrigger,
+    ButtonLike, Checkbox, Chip, ContextMenu, ContextMenuEntry, DocumentationSide, ElevationIndex,
+    IndentGuideColors, KeyBinding, PopoverMenu, PopoverMenuHandle, PopoverTrigger,
     ProjectEmptyState, ScrollAxes, Scrollbars, SplitButton, Tab, Tooltip, WithScrollbar,
     prelude::*,
 };
@@ -150,7 +151,7 @@ actions!(
         SetGroupByStaging,
         /// Toggles showing entries in tree vs flat view.
         ToggleTreeView,
-        /// Toggles the History tab between the detailed list and the branch graph.
+        /// Toggles the Graph section between the detailed list and the branch graph.
         ToggleHistoryGraph,
         /// Expands the selected entry to show its children.
         ExpandSelectedEntry,
@@ -160,9 +161,9 @@ actions!(
         ViewUnstagedChanges,
         /// View staged changes
         ViewStagedChanges,
-        /// Activates the Changes tab.
+        /// Focuses the Changes section.
         ActivateChangesTab,
-        /// Activates the History tab.
+        /// Focuses the Graph section, expanding it if it is collapsed.
         ActivateHistoryTab,
     ]
 );
@@ -694,6 +695,10 @@ struct SerializedGitPanel {
     signoff_enabled: bool,
     #[serde(default)]
     commit_messages: BTreeMap<String, SerializedCommitMessage>,
+    #[serde(default)]
+    graph_collapsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    graph_height_fraction: Option<f32>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -706,10 +711,27 @@ struct SerializedCommitMessage {
     amend_pending: bool,
 }
 
+/// The list that keyboard navigation applies to.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
-enum GitPanelTab {
+enum GitPanelList {
     Changes,
-    History,
+    Graph,
+}
+
+struct DraggedGraphEdge;
+
+const DEFAULT_GRAPH_HEIGHT_FRACTION: f32 = 0.5;
+const MIN_SECTION_HEIGHT: Pixels = px(100.);
+const GRAPH_RESIZE_HANDLE_HEIGHT: Pixels = px(6.);
+
+fn graph_height_fraction(pointer: Pixels, bounds: Bounds<Pixels>) -> f32 {
+    let height = bounds.size.height;
+    if height <= MIN_SECTION_HEIGHT * 2. {
+        return DEFAULT_GRAPH_HEIGHT_FRACTION;
+    }
+    let graph_height =
+        (bounds.bottom() - pointer).clamp(MIN_SECTION_HEIGHT, height - MIN_SECTION_HEIGHT);
+    graph_height / height
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -1585,7 +1607,10 @@ pub struct GitPanel {
     commit_template: Option<GitCommitTemplate>,
     bulk_staging: Option<BulkStaging>,
     stash_entries: GitStash,
-    active_tab: GitPanelTab,
+    active_list: GitPanelList,
+    is_open: bool,
+    graph_collapsed: bool,
+    graph_height_fraction: f32,
     commit_history_list: ListState,
     history_rows: Rc<[HistoryRow]>,
     history_graph: Rc<HistoryGraph>,
@@ -1698,6 +1723,14 @@ impl GitPanel {
         let fs = app_state.fs.clone();
         let git_store = project.read(cx).git_store().clone();
         let active_repository = project.read(cx).active_repository(cx);
+        let graph_collapsed = serialized_panel
+            .as_ref()
+            .is_some_and(|panel| panel.graph_collapsed);
+        let graph_height_fraction = serialized_panel
+            .as_ref()
+            .and_then(|panel| panel.graph_height_fraction)
+            .filter(|fraction| (0.0..=1.0).contains(fraction))
+            .unwrap_or(DEFAULT_GRAPH_HEIGHT_FRACTION);
         let signoff_enabled = serialized_panel
             .as_ref()
             .is_some_and(|panel| panel.signoff_enabled);
@@ -1781,7 +1814,7 @@ impl GitPanel {
                 if history_style != was_history_style {
                     this.history_graph = Rc::new(HistoryGraph::empty());
                     this.commit_history_list.remeasure();
-                    if this.active_tab == GitPanelTab::History {
+                    if this.shows_graph() {
                         this.fetch_commit_history_entries(cx);
                     }
                     cx.notify();
@@ -1897,7 +1930,10 @@ impl GitPanel {
                 entry_count: 0,
                 bulk_staging: None,
                 stash_entries: Default::default(),
-                active_tab: GitPanelTab::Changes,
+                active_list: GitPanelList::Changes,
+                is_open: false,
+                graph_collapsed,
+                graph_height_fraction,
                 commit_history_list: ListState::new(0, ListAlignment::Top, px(1000.)),
                 history_rows: Rc::from([]),
                 history_graph: Rc::new(HistoryGraph::empty()),
@@ -2155,7 +2191,7 @@ impl GitPanel {
     }
 
     fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab == GitPanelTab::Changes && self.has_marks() {
+        if self.active_list == GitPanelList::Changes && self.has_marks() {
             self.clear_marks();
             cx.notify();
         } else {
@@ -2276,6 +2312,8 @@ impl GitPanel {
     fn serialize(&mut self, cx: &mut Context<Self>) {
         let signoff_enabled = self.signoff_enabled;
         let commit_messages = self.serialized_commit_messages(cx);
+        let graph_collapsed = self.graph_collapsed;
+        let graph_height_fraction = Some(self.graph_height_fraction);
         let kvp = KeyValueStore::global(cx);
 
         self.pending_serialization = cx.spawn(async move |git_panel, cx| {
@@ -2302,6 +2340,8 @@ impl GitPanel {
                         serde_json::to_string(&SerializedGitPanel {
                             signoff_enabled,
                             commit_messages,
+                            graph_collapsed,
+                            graph_height_fraction,
                         })?,
                     )
                     .await?;
@@ -2392,9 +2432,9 @@ impl GitPanel {
             // until the next frame, so `FocusHandle::contains_focused` would
             // return `false`.
             dispatch_context.add("menu");
-            match self.active_tab {
-                GitPanelTab::Changes => dispatch_context.add("ChangesList"),
-                GitPanelTab::History => dispatch_context.add("HistoryList"),
+            match self.active_list {
+                GitPanelList::Changes => dispatch_context.add("ChangesList"),
+                GitPanelList::Graph => dispatch_context.add("HistoryList"),
             }
         }
 
@@ -2409,7 +2449,7 @@ impl GitPanel {
         if !self.focus_handle.contains_focused(window, cx) {
             cx.emit(Event::Focus);
         }
-        if self.active_tab == GitPanelTab::History && self.focused_history_entry.is_some() {
+        if self.active_list == GitPanelList::Graph && self.focused_history_entry.is_some() {
             self.history_keyboard_nav = true;
             cx.notify();
         }
@@ -2443,7 +2483,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_tab == GitPanelTab::History {
+        if self.active_list == GitPanelList::Graph {
             self.expand_history_row(cx);
             return;
         }
@@ -2498,7 +2538,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_tab == GitPanelTab::History {
+        if self.active_list == GitPanelList::Graph {
             self.collapse_history_row(cx);
             return;
         }
@@ -2567,7 +2607,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_tab == GitPanelTab::History {
+        if self.active_list == GitPanelList::Graph {
             self.select_previous_history_entry(cx);
             return;
         }
@@ -2646,7 +2686,7 @@ impl GitPanel {
     }
 
     fn select_next(&mut self, _: &menu::SelectNext, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab == GitPanelTab::History {
+        if self.active_list == GitPanelList::Graph {
             self.select_next_history_entry(cx);
             return;
         }
@@ -2841,6 +2881,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.active_list = GitPanelList::Changes;
         self.focus_handle.focus(window, cx);
         self.select_first_entry_if_none(window, cx);
     }
@@ -2902,7 +2943,7 @@ impl GitPanel {
     }
 
     fn open_diff(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab == GitPanelTab::History {
+        if self.active_list == GitPanelList::Graph {
             self.confirm_history_row(window, cx);
             return;
         }
@@ -5752,14 +5793,14 @@ impl GitPanel {
             if self.generate_commit_message_task.is_some() {
                 self.set_generate_commit_message_task(None, cx);
             }
-            if self.active_tab == GitPanelTab::History {
+            if self.shows_graph() {
                 self.set_commit_history(CommitHistory::Loading, cx);
             }
         }
         self.active_repository = new_active_repository;
         self.reopen_commit_buffer(window, cx);
         self.preload_commit_history(cx);
-        if self.active_tab == GitPanelTab::History {
+        if self.shows_graph() {
             self.load_commit_history(cx);
         }
         self.update_visible_entries_task = cx.spawn_in(window, async move |_, cx| {
@@ -7691,93 +7732,43 @@ impl GitPanel {
         )
     }
 
-    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_tab = self.active_tab;
-
+    fn render_graph_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let collapsed = self.graph_collapsed;
         let focus_handle = self.focus_handle.clone();
-        let tab = |id: ElementId,
-                   active: bool,
-                   show_changes: bool,
-                   label: SharedString,
-                   tooltip: SharedString,
-                   set_active_tab: GitPanelTab,
-                   tooltip_action: Box<dyn Action>| {
-            let focus_handle = focus_handle.clone();
-
-            h_flex()
-                .cursor_pointer()
-                .id(id)
-                .h_full()
-                .py_1()
-                .gap_1()
-                .flex_1()
-                .justify_center()
-                .hover(|s| s.bg(cx.theme().colors().element_hover))
-                .border_b_1()
-                .when(!active, |s| {
-                    s.bg(cx.theme().colors().editor_background.opacity(0.6))
-                        .border_color(cx.theme().colors().border.opacity(0.6))
-                })
-                .child(Label::new(label).when(!active, |this| this.color(Color::Muted)))
-                .when(show_changes && self.changes_count > 0, |this| {
-                    this.child(
-                        Label::new(format!("({})", self.changes_count))
-                            .size(LabelSize::Small)
-                            .color(Color::Muted),
-                    )
-                })
-                .tooltip(Tooltip::for_action_title_in(
-                    tooltip,
-                    tooltip_action.as_ref(),
-                    &focus_handle,
-                ))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_active_tab(set_active_tab, window, cx)
-                }))
-        };
-
         h_flex()
-            .relative()
-            .h(Tab::container_height(cx))
+            .id("graph-header")
+            .debug_selector(|| "graph-header".into())
+            .min_h(self.list_item_height())
             .w_full()
-            .child(tab(
-                ElementId::Name("changes-tab".into()),
-                active_tab == GitPanelTab::Changes,
-                true,
-                t!("Changes"),
-                t!("Toggle Changes Tab"),
-                GitPanelTab::Changes,
-                ActivateChangesTab.boxed_clone(),
-            ))
+            .pl_2p5()
+            .pr_2()
+            .flex_none()
+            .justify_between()
+            .cursor_pointer()
+            .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.set_graph_collapsed(!this.graph_collapsed, cx);
+            }))
             .child(
-                Divider::vertical()
-                    .color(ui::DividerColor::BorderFaded)
-                    .h_full(),
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Icon::new(if collapsed {
+                            IconName::ChevronRight
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new(t!("Graph"))
+                            .color(Color::Muted)
+                            .size(LabelSize::Small),
+                    ),
             )
-            .child(tab(
-                ElementId::Name("history-tab".into()),
-                active_tab != GitPanelTab::Changes,
-                false,
-                t!("History"),
-                t!("Toggle History Tab"),
-                GitPanelTab::History,
-                ActivateHistoryTab.boxed_clone(),
-            ))
-    }
-
-    fn render_history_header(&self, cx: &App) -> Option<impl IntoElement> {
-        self.active_repository.as_ref()?;
-        let focus_handle = self.focus_handle.clone();
-        Some(
-            h_flex()
-                .min_h(Tab::container_height(cx))
-                .w_full()
-                .px_2()
-                .flex_none()
-                .justify_end()
-                .border_b_1()
-                .border_color(cx.theme().colors().border_variant)
-                .child(
+            .when(!collapsed, |this| {
+                this.child(
                     PopoverMenu::new("history-view-options-menu")
                         .trigger_with_tooltip(
                             IconButton::new("history-view-options-trigger", IconName::Filter)
@@ -7808,38 +7799,82 @@ impl GitPanel {
                             }))
                         })
                         .anchor(Anchor::TopRight),
-                ),
+                )
+            })
+    }
+
+    fn render_graph_resize_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("graph-resize-handle")
+            .debug_selector(|| "graph-resize-handle".into())
+            .absolute()
+            .top(-GRAPH_RESIZE_HANDLE_HEIGHT / 2.)
+            .left_0()
+            .w_full()
+            .h(GRAPH_RESIZE_HANDLE_HEIGHT)
+            .cursor_row_resize()
+            .block_mouse_except_scroll()
+            .on_drag(DraggedGraphEdge, |_, _, _, cx| cx.new(|_| Empty))
+            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                if event.click_count() >= 2 {
+                    this.set_graph_height_fraction(DEFAULT_GRAPH_HEIGHT_FRACTION, cx);
+                }
+                cx.stop_propagation();
+            }))
+    }
+
+    fn render_graph_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if matches!(self.git_access, Some(GitAccess::No)) {
+            return None;
+        }
+        self.active_repository.as_ref()?;
+
+        Some(
+            v_flex()
+                .debug_selector(|| "graph-section".into())
+                .relative()
+                .flex_none()
+                .w_full()
+                .border_t_1()
+                .border_color(cx.theme().colors().border)
+                .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                    this.active_list = GitPanelList::Graph;
+                }))
+                .child(self.render_graph_header(cx))
+                .when(!self.graph_collapsed, |this| {
+                    this.h(relative(self.graph_height_fraction))
+                        .child(self.render_graph_body(window, cx))
+                        .child(self.render_graph_resize_handle(cx))
+                }),
         )
     }
 
-    fn render_history_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_graph_body(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .flex_1()
-            .size_full()
+            .min_h_0()
+            .w_full()
             .overflow_hidden()
-            .children(self.render_history_header(cx))
-            .map(|this| {
-                let has_repo = self.active_repository.is_some();
-                match &self.commit_history {
-                    _ if !has_repo => {
-                        this.child(Self::render_history_placeholder(t!("No repository found")))
-                    }
-                    CommitHistory::Error(_) => this.child(Self::render_history_placeholder(t!(
-                        "Failed to load commit history"
-                    ))),
-                    CommitHistory::Loading => this.child(Self::render_history_placeholder(t!(
-                        "Loading Commit History…"
-                    ))),
-                    CommitHistory::Loaded(entries) if entries.is_empty() => {
-                        this.child(Self::render_history_placeholder(t!("No commits yet")))
-                    }
-                    CommitHistory::Loaded(_) => match self.render_commit_history(window, cx) {
-                        Some(history) => this.child(history),
-                        None => this.child(Self::render_history_placeholder(t!(
-                            "Failed to load commits"
-                        ))),
-                    },
+            .map(|this| match &self.commit_history {
+                CommitHistory::Error(_) => this.child(Self::render_history_placeholder(t!(
+                    "Failed to load commit history"
+                ))),
+                CommitHistory::Loading => this.child(Self::render_history_placeholder(t!(
+                    "Loading Commit History…"
+                ))),
+                CommitHistory::Loaded(entries) if entries.is_empty() => {
+                    this.child(Self::render_history_placeholder(t!("No commits yet")))
                 }
+                CommitHistory::Loaded(_) => match self.render_commit_history(window, cx) {
+                    Some(history) => this.child(history),
+                    None => this.child(Self::render_history_placeholder(t!(
+                        "Failed to load commits"
+                    ))),
+                },
             })
     }
 
@@ -8380,7 +8415,7 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_active_tab(GitPanelTab::Changes, window, cx);
+        self.focus_list(GitPanelList::Changes, window, cx);
     }
 
     fn activate_history_tab(
@@ -8389,24 +8424,54 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_active_tab(GitPanelTab::History, window, cx);
+        self.focus_list(GitPanelList::Graph, window, cx);
     }
 
-    fn set_active_tab(&mut self, tab: GitPanelTab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_tab == tab {
+    fn focus_list(&mut self, list: GitPanelList, window: &mut Window, cx: &mut Context<Self>) {
+        if self.commit_editor_expanded {
+            self.toggle_fill_commit_editor(&ToggleFillCommitEditor, window, cx);
+        }
+        if list == GitPanelList::Graph {
+            self.set_graph_collapsed(false, cx);
+        }
+        self.active_list = list;
+        self.activation_focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Loading a long history takes a while, so it waits until the graph can be seen.
+    fn shows_graph(&self) -> bool {
+        self.is_open && !self.graph_collapsed
+    }
+
+    fn graph_visibility_changed(&mut self, cx: &mut Context<Self>) {
+        if self.shows_graph() {
+            self.load_commit_history(cx);
+        } else {
+            self.set_commit_history(CommitHistory::Loading, cx);
+            self._repo_subscriptions.clear();
+        }
+        cx.notify();
+    }
+
+    fn set_graph_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.graph_collapsed == collapsed {
             return;
         }
-        self.active_tab = tab;
-        self.activation_focus_handle(cx).focus(window, cx);
-        match tab {
-            GitPanelTab::History => {
-                self.load_commit_history(cx);
-            }
-            GitPanelTab::Changes => {
-                self.set_commit_history(CommitHistory::Loading, cx);
-                self._repo_subscriptions.clear();
-            }
+        self.graph_collapsed = collapsed;
+        if collapsed {
+            self.active_list = GitPanelList::Changes;
         }
+        self.graph_visibility_changed(cx);
+        self.serialize(cx);
+    }
+
+    fn set_graph_height_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        if self.graph_height_fraction == fraction {
+            return;
+        }
+        self.graph_height_fraction = fraction;
+        self.serialize(cx);
         cx.notify();
     }
 
@@ -8420,7 +8485,7 @@ impl GitPanel {
         };
         let log_order = LogOrder::DateOrder;
 
-        // Kick off the git log fetch so data is ready when the user switches to History.
+        // Kick off the git log fetch so data is ready when the user expands the graph.
         // graph_data() is idempotent — if already loading/loaded, this is a no-op.
         active_repository.update(cx, |repository, cx| {
             repository.graph_data(log_source, log_order, 0..0, cx);
@@ -8445,7 +8510,7 @@ impl GitPanel {
                         }
                         _ => false,
                     };
-                    if is_history_event && this.active_tab == GitPanelTab::History {
+                    if is_history_event && this.shows_graph() {
                         this.fetch_commit_history_entries(cx);
                     }
                 },
@@ -8603,8 +8668,13 @@ impl GitPanel {
         }
     }
 
+    fn changes_list_is_focused(&self, window: &Window) -> bool {
+        self.active_list == GitPanelList::Changes && self.focus_handle.is_focused(window)
+    }
+
     fn history_row_is_focused(&self, row_index: usize, window: &Window) -> bool {
-        self.focused_history_entry == Some(row_index)
+        self.active_list == GitPanelList::Graph
+            && self.focused_history_entry == Some(row_index)
             && self.focus_handle.is_focused(window)
             && self.history_keyboard_nav
     }
@@ -10342,7 +10412,7 @@ impl GitPanel {
             .gap_1p5()
             .border_1()
             .border_r_2()
-            .when(selected && self.focus_handle.is_focused(window), |el| {
+            .when(selected && self.changes_list_is_focused(window), |el| {
                 el.border_color(cx.theme().colors().panel_focused_border)
             })
             .bg(base_bg)
@@ -10601,7 +10671,7 @@ impl GitPanel {
             .justify_between()
             .border_1()
             .border_r_2()
-            .when(selected && self.focus_handle.is_focused(window), |el| {
+            .when(selected && self.changes_list_is_focused(window), |el| {
                 el.border_color(cx.theme().colors().panel_focused_border)
             })
             .bg(base_bg)
@@ -10992,11 +11062,22 @@ impl Render for GitPanel {
             .child(
                 v_flex()
                     .size_full()
-                    .when(!self.commit_editor_expanded, |this| {
-                        this.child(self.render_tab_bar(cx))
-                    })
-                    .map(|this| match self.active_tab {
-                        GitPanelTab::Changes => this
+                    .on_drag_move::<DraggedGraphEdge>(cx.listener(
+                        |this, event: &DragMoveEvent<DraggedGraphEdge>, _, cx| {
+                            let fraction =
+                                graph_height_fraction(event.event.position.y, event.bounds);
+                            this.set_graph_height_fraction(fraction, cx);
+                        },
+                    ))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                                this.active_list = GitPanelList::Changes;
+                            }))
                             .when(!self.commit_editor_expanded, |this| {
                                 this.children(self.render_repositories_section(cx))
                             })
@@ -11026,7 +11107,9 @@ impl Render for GitPanel {
                             .when(!self.amend_pending, |this| {
                                 this.children(self.render_previous_commit(window, cx))
                             }),
-                        GitPanelTab::History => this.child(self.render_history_tab(window, cx)),
+                    )
+                    .when(!self.commit_editor_expanded, |this| {
+                        this.children(self.render_graph_section(window, cx))
                     })
                     .into_any_element(),
             )
@@ -11083,8 +11166,15 @@ impl editor::Addon for GitPanelAddon {
 }
 
 impl Panel for GitPanel {
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_open != active {
+            self.is_open = active;
+            self.graph_visibility_changed(cx);
+        }
+    }
+
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
-        if self.active_tab == GitPanelTab::Changes
+        if self.active_list == GitPanelList::Changes
             && (self.entries.is_empty() || self.commit_editor_expanded)
         {
             self.commit_editor.focus_handle(cx)
@@ -12674,6 +12764,7 @@ mod tests {
 
         let panel = workspace.update_in(cx, GitPanel::new);
         panel.update_in(cx, |panel, window, cx| {
+            panel.set_active(true, window, cx);
             panel.activate_history_tab(&ActivateHistoryTab, window, cx);
         });
         cx.run_until_parked();
@@ -12707,6 +12798,40 @@ mod tests {
         wait_for_commit_history_to_settle(&panel, cx).await;
         panel.read_with(cx, |panel, _| {
             assert_eq!(panel.commit_history, CommitHistory::Loaded(Rc::from([])));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_history_loads_only_while_the_graph_is_visible(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree("/root", json!({ "project": { ".git": {} } }))
+            .await;
+        let panel = history_panel_for_project(fs, cx).await;
+        wait_for_commit_history_to_settle(&panel, cx).await;
+
+        let window = cx.windows()[0];
+        let set_active = |active, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                panel.update(cx, |panel, cx| panel.set_active(active, window, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+
+        set_active(false, cx);
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.commit_history, CommitHistory::Loading);
+            assert!(panel._repo_subscriptions.is_empty());
+        });
+
+        set_active(true, cx);
+        wait_for_commit_history_to_settle(&panel, cx).await;
+
+        panel.update(cx, |panel, cx| panel.set_graph_collapsed(true, cx));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.commit_history, CommitHistory::Loading);
         });
     }
 
@@ -12899,8 +13024,8 @@ mod tests {
             cx.run_until_parked();
             cx.read(|cx| GitPanelSettings::get_global(cx).history_style)
         };
-        assert_eq!(toggle(cx), GitPanelHistoryStyle::Graph);
         assert_eq!(toggle(cx), GitPanelHistoryStyle::Detailed);
+        assert_eq!(toggle(cx), GitPanelHistoryStyle::Graph);
     }
 
     #[gpui::test]
@@ -12934,9 +13059,6 @@ mod tests {
 
         let panel = history_panel_for_project(fs.clone(), cx).await;
         wait_for_commit_history_to_settle(&panel, cx).await;
-        panel.read_with(cx, |panel, _| {
-            assert!(panel.history_graph.entry(0).is_none());
-        });
 
         let set_style = |style, cx: &mut TestAppContext| {
             cx.update(|cx| {
@@ -12949,17 +13071,17 @@ mod tests {
             cx.run_until_parked();
         };
 
+        set_style(GitPanelHistoryStyle::Detailed, cx);
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.history_graph.entry(0).is_none());
+        });
+
         set_style(GitPanelHistoryStyle::Graph, cx);
         panel.read_with(cx, |panel, _| {
             let lanes: Vec<_> = (0..2)
                 .map(|row| panel.history_graph.entry(row).map(|entry| entry.lane))
                 .collect();
             assert_eq!(lanes, [Some(0), Some(0)]);
-        });
-
-        set_style(GitPanelHistoryStyle::Detailed, cx);
-        panel.read_with(cx, |panel, _| {
-            assert!(panel.history_graph.entry(0).is_none());
         });
     }
 
@@ -12990,6 +13112,81 @@ mod tests {
         wait_for_commit_history_to_settle(&panel, cx).await;
         panel.read_with(cx, |panel, _| {
             assert!(matches!(panel.commit_history, CommitHistory::Error(_)));
+        });
+    }
+
+    #[test]
+    fn test_graph_height_fraction_keeps_both_sections_visible() {
+        let bounds =
+            |height| Bounds::new(gpui::point(px(0.), px(50.)), gpui::size(px(300.), height));
+        assert_eq!(graph_height_fraction(px(650.), bounds(px(800.))), 0.25);
+        assert_eq!(graph_height_fraction(px(0.), bounds(px(800.))), 0.875);
+        assert_eq!(graph_height_fraction(px(2000.), bounds(px(800.))), 0.125);
+        assert_eq!(
+            graph_height_fraction(px(60.), bounds(px(150.))),
+            DEFAULT_GRAPH_HEIGHT_FRACTION
+        );
+    }
+
+    #[gpui::test]
+    async fn test_graph_section_resizes_collapses_and_takes_focus(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_fs, _project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({ ".git": {}, "a.txt": "new" }),
+            &[("a.txt", StatusCode::Modified)],
+        )
+        .await;
+        let cx = &mut cx;
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        cx.run_until_parked();
+
+        let height = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("graph-section")
+                .expect("the graph should be shown with the changes")
+                .size
+                .height
+        };
+        let initial_height = height(cx);
+
+        let handle = cx
+            .debug_bounds("graph-resize-handle")
+            .expect("an expanded graph should be resizable")
+            .center();
+        let target = gpui::point(handle.x, handle.y + px(60.));
+        cx.simulate_mouse_down(handle, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(
+            gpui::point(handle.x, handle.y + px(10.)),
+            MouseButton::Left,
+            gpui::Modifiers::none(),
+        );
+        cx.simulate_mouse_move(target, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(target, MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        let shrunk_by = initial_height - height(cx);
+        assert!(
+            (shrunk_by - px(60.)).abs() <= px(2.),
+            "dragging the edge down 60px should shrink the graph by that much, got {shrunk_by:?}"
+        );
+
+        let header = cx.debug_bounds("graph-header").unwrap().origin + gpui::point(px(20.), px(8.));
+        cx.simulate_click(header, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("graph-resize-handle").is_none());
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.graph_collapsed);
+            assert_eq!(panel.active_list, GitPanelList::Changes);
+        });
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.activate_history_tab(&ActivateHistoryTab, window, cx);
+            assert!(!panel.graph_collapsed);
+            assert_eq!(panel.active_list, GitPanelList::Graph);
+            panel.focus_changes_list(&FocusChanges, window, cx);
+            assert_eq!(panel.active_list, GitPanelList::Changes);
         });
     }
 
@@ -15028,6 +15225,7 @@ mod tests {
             SerializedGitPanel {
                 signoff_enabled: false,
                 commit_messages: panel.serialized_commit_messages(cx),
+                ..Default::default()
             }
         });
 
@@ -15079,6 +15277,7 @@ mod tests {
                     ..Default::default()
                 },
             )]),
+            ..Default::default()
         };
         let mismatched_panel = workspace.update_in(cx, |workspace, window, cx| {
             GitPanel::new_with_serialized_panel(
@@ -15169,6 +15368,7 @@ mod tests {
         let serialized_panel = panel.update(cx, |panel, cx| SerializedGitPanel {
             signoff_enabled: false,
             commit_messages: panel.serialized_commit_messages(cx),
+            ..Default::default()
         });
         let buffer = repository.read_with(cx, |repository, _| {
             repository.commit_message_buffer().unwrap().clone()
@@ -15264,6 +15464,7 @@ mod tests {
         let serialized_panel = panel.update(cx, |panel, cx| SerializedGitPanel {
             signoff_enabled: false,
             commit_messages: panel.serialized_commit_messages(cx),
+            ..Default::default()
         });
 
         // Simulate a restart and restore from the serialized state.
@@ -16422,9 +16623,9 @@ mod tests {
             );
         });
 
-        // Case 3: Switch to the History tab and verify its list context.
+        // Case 3: Switch to the graph and verify its list context.
         panel.update_in(cx, |panel, window, cx| {
-            panel.active_tab = GitPanelTab::History;
+            panel.active_list = GitPanelList::Graph;
             let context = panel.dispatch_context(window, cx);
             assert!(
                 context.contains("menu"),
@@ -16438,7 +16639,7 @@ mod tests {
                 !context.contains("ChangesList"),
                 "should not have ChangesList context when history list is focused"
             );
-            panel.active_tab = GitPanelTab::Changes;
+            panel.active_list = GitPanelList::Changes;
         });
 
         // Case 4: Switch back to commit editor and verify context switches correctly
@@ -16751,7 +16952,7 @@ mod tests {
         });
         assert!(
             history_panel_was_focused && center_item_is_focused,
-            "pane navigation should focus the History panel after moving left and restore the center item after moving right; History panel focused after moving left: {history_panel_was_focused}, center item focused after moving right: {center_item_is_focused}"
+            "pane navigation should focus the Git panel after moving left and restore the center item after moving right; History panel focused after moving left: {history_panel_was_focused}, center item focused after moving right: {center_item_is_focused}"
         );
     }
 
@@ -18342,7 +18543,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_cancel_clears_marks_only_on_changes_tab(cx: &mut TestAppContext) {
+    async fn test_cancel_clears_marks_only_in_changes_list(cx: &mut TestAppContext) {
         init_test(cx);
         let (_fs, _project, panel, mut cx) = setup_flat_marks_fixture(cx).await;
 
@@ -18353,16 +18554,16 @@ mod tests {
             panel.cancel(&menu::Cancel, window, cx);
             assert!(
                 panel.marked_entries.is_empty(),
-                "cancel on the changes tab should clear the marks",
+                "cancel in the changes list should clear the marks",
             );
 
-            panel.active_tab = GitPanelTab::History;
+            panel.active_list = GitPanelList::Graph;
             mark_file(panel, "a.txt");
             panel.cancel(&menu::Cancel, window, cx);
             assert_eq!(
                 marked_paths(panel),
                 HashSet::from_iter([repo_path("a.txt")]),
-                "cancel on the history tab should leave changes-tab marks alone",
+                "cancel in the graph should leave the changes list's marks alone",
             );
         });
     }

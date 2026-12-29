@@ -281,7 +281,7 @@
   "Hollow border color for deleted diff hunk row highlights in the editor.": "编辑器中删除差异块行高亮的空心边框色。",
   "How and when the scrollbar should be displayed.\n\nDefault: inherits editor scrollbar settings": "滚动条的显示方式和时机。\n\n默认值：继承编辑器的滚动条设置",
   "How commit dates are shown in the Git Graph.\n\nDefault: default": "提交日期在 Git 图谱中的显示方式。\n\n默认值：default",
-  "How commits are shown in the Git panel's History tab.\n\nDefault: detailed": "Git 面板“历史记录”标签页中提交的显示方式。\n\n默认值：detailed",
+  "How commits are shown in the Git panel's Graph section.\n\nDefault: graph": "Git 面板“图谱”区域中提交的显示方式。\n\n默认值：graph",
   "How entry statuses are displayed.\n\nDefault: letter": "条目状态的显示方式。\n\n默认值：letter",
   "How file paths are displayed in the git gutter.\n\nDefault: file_name_first": "文件路径在 Git 装订线中的显示方式。\n\n默认值：file_name_first",
   "How hunks are displayed visually in the editor.\n\nDefault: staged_hollow": "差异块在编辑器中的显示方式。\n\n默认值：staged_hollow",
