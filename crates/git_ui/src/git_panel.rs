@@ -8,7 +8,7 @@ use crate::commit_modal::CommitModal;
 use crate::commit_tooltip::{CommitAvatar, CommitTooltip};
 use crate::commit_view::{CommitView, open_file_at_commit};
 use crate::git_panel_settings::GitPanelScrollbarAccessor;
-use crate::history_graph::{GraphPalette, HistoryGraph};
+use crate::history_graph::{GraphPalette, HistoryGraph, HistorySync};
 use crate::project_diff::{DeployBranchDiff, Diff, ProjectDiff};
 use crate::remote_output::{self, RemoteAction, SuccessMessage};
 use crate::solo_diff_view::{SoloDiffBase, SoloDiffView};
@@ -814,7 +814,7 @@ struct HistoryGraphRow {
     subject: SharedString,
     author_name: SharedString,
     tags: Option<AnyElement>,
-    unpushed: Option<AnyElement>,
+    sync_marker: Option<AnyElement>,
     is_context_menu_target: bool,
     is_selected: bool,
 }
@@ -1614,6 +1614,7 @@ pub struct GitPanel {
     commit_history_list: ListState,
     history_rows: Rc<[HistoryRow]>,
     history_graph: Rc<HistoryGraph>,
+    history_sync: Rc<HistorySync>,
     expanded_history_commits: HashMap<Oid, HistoryCommitFiles>,
     collapsed_history_files: HashMap<Oid, Rc<[HistoryFile]>>,
     history_context_menu_commit: Option<Oid>,
@@ -1813,6 +1814,7 @@ impl GitPanel {
                 }
                 if history_style != was_history_style {
                     this.history_graph = Rc::new(HistoryGraph::empty());
+                    this.history_sync = Rc::default();
                     this.commit_history_list.remeasure();
                     if this.shows_graph() {
                         this.fetch_commit_history_entries(cx);
@@ -1937,6 +1939,7 @@ impl GitPanel {
                 commit_history_list: ListState::new(0, ListAlignment::Top, px(1000.)),
                 history_rows: Rc::from([]),
                 history_graph: Rc::new(HistoryGraph::empty()),
+                history_sync: Rc::default(),
                 expanded_history_commits: HashMap::default(),
                 collapsed_history_files: HashMap::default(),
                 history_context_menu_commit: None,
@@ -7734,7 +7737,6 @@ impl GitPanel {
 
     fn render_graph_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let collapsed = self.graph_collapsed;
-        let focus_handle = self.focus_handle.clone();
         h_flex()
             .id("graph-header")
             .debug_selector(|| "graph-header".into())
@@ -8475,10 +8477,12 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(selection) = self
-            .history_selection_range()
-            .filter(|selection| selection.contains(&commit))
-        {
+        if let Some(selection) = self.history_selection_range().filter(|selection| {
+            selection.contains(&commit)
+                && !selection
+                    .clone()
+                    .any(|commit| self.history_sync.is_incoming(commit))
+        }) {
             self.deploy_squash_context_menu(position, selection, window, cx);
             return;
         }
@@ -8602,11 +8606,9 @@ impl GitPanel {
                 |this, _repo, event, cx| {
                     let is_history_event = match event {
                         RepositoryEvent::GraphEvent(_, _) | RepositoryEvent::TagsChanged => true,
-                        // Branch badges and colors come from the branch list.
-                        RepositoryEvent::BranchListChanged => {
-                            GitPanelSettings::get_global(cx).history_style
-                                == GitPanelHistoryStyle::Graph
-                        }
+                        // Branch badges and colors come from the branch list, and so does
+                        // whether the upstream has commits to show.
+                        RepositoryEvent::BranchListChanged => true,
                         _ => false,
                     };
                     if is_history_event && this.shows_graph() {
@@ -8635,7 +8637,9 @@ impl GitPanel {
         };
         let log_order = LogOrder::DateOrder;
         let current_branch = match &log_source {
-            LogSource::Branch(name) => Some(name.to_string()),
+            LogSource::Branch(name) | LogSource::BranchWithUpstream { branch: name, .. } => {
+                Some(name.to_string())
+            }
             _ => None,
         };
         let current_entry_count = self.commit_history_entries().len();
@@ -8645,21 +8649,42 @@ impl GitPanel {
 
         let (update, graph) = active_repository.update(cx, |repository, cx| {
             let branch_list = repository.branch_list.clone();
+            let head = repository
+                .head_commit
+                .as_ref()
+                .and_then(|commit| commit.sha.parse().ok());
+            let upstream = Self::tracked_upstream(repository).map(|(ref_name, _)| {
+                ref_name
+                    .strip_prefix("refs/remotes/")
+                    .or_else(|| ref_name.strip_prefix("refs/heads/"))
+                    .map_or_else(|| ref_name.clone(), |name| name.to_string().into())
+            });
             let response = repository.graph_data(log_source, log_order, 0..usize::MAX, cx);
             // A reload can briefly report fewer commits than are shown; keep the shown ones.
             let shrunk = response.is_loading
                 && response.error.is_none()
                 && response.commits.len() < current_entry_count;
+            let sync = Rc::new(HistorySync::new(
+                response.commits,
+                head,
+                upstream.as_deref(),
+            ));
             let rebuild_graph = graph_style
                 && !shrunk
                 && history_graph.needs_rebuild(
                     response.commits,
                     current_branch.as_deref(),
+                    &sync,
                     &branch_list,
                     response.is_loading,
                 );
             let graph = rebuild_graph.then(|| {
-                HistoryGraph::new(response.commits, current_branch.as_deref(), branch_list)
+                HistoryGraph::new(
+                    response.commits,
+                    current_branch.as_deref(),
+                    sync.clone(),
+                    branch_list,
+                )
             });
             let update = (!shrunk).then(|| {
                 let entries: Rc<[CommitHistoryEntry]> = response
@@ -8667,7 +8692,7 @@ impl GitPanel {
                     .iter()
                     .map(CommitHistoryEntry::from)
                     .collect();
-                (entries, response.is_loading, response.error)
+                (entries, sync, response.is_loading, response.error)
             });
             (update, graph)
         });
@@ -8675,9 +8700,13 @@ impl GitPanel {
             self.history_graph = Rc::new(graph);
             cx.notify();
         }
-        let Some((entries, is_loading, error)) = update else {
+        let Some((entries, sync, is_loading, error)) = update else {
             return;
         };
+        if self.history_sync != sync {
+            self.history_sync = sync;
+            cx.notify();
+        }
         self.set_commit_history(commit_history_from_response(entries, is_loading, error), cx);
     }
 
@@ -8701,10 +8730,21 @@ impl GitPanel {
         let repository = active_repository.read(cx);
         let head_commit = repository.head_commit.as_ref()?;
         if let Some(branch) = repository.branch.as_ref() {
-            Some(LogSource::Branch(branch.name().to_string().into()))
+            let branch: SharedString = branch.name().to_string().into();
+            Some(match Self::tracked_upstream(repository) {
+                Some((upstream, status)) if status.behind > 0 => {
+                    LogSource::BranchWithUpstream { branch, upstream }
+                }
+                _ => LogSource::Branch(branch),
+            })
         } else {
             Some(LogSource::Sha(head_commit.sha.as_ref().parse().ok()?))
         }
+    }
+
+    fn tracked_upstream(repository: &Repository) -> Option<(SharedString, UpstreamTrackingStatus)> {
+        let upstream = repository.branch.as_ref()?.upstream.as_ref()?;
+        Some((upstream.ref_name.clone(), upstream.tracking.status()?))
     }
 
     fn git_remote(&self, cx: &mut App) -> Option<GitRemote> {
@@ -8797,14 +8837,6 @@ impl GitPanel {
                 CommitDataState::Loading(_) => None,
             }
         });
-        let ahead_count = repository
-            .read(cx)
-            .branch
-            .as_ref()
-            .and_then(|b| b.upstream.as_ref())
-            .and_then(|u| u.tracking.status())
-            .map(|s| s.ahead as usize)
-            .unwrap_or(0);
         let remote = self.git_remote(cx);
         let has_context_menu = self.context_menu.is_some();
         let is_context_menu_target =
@@ -8850,7 +8882,8 @@ impl GitPanel {
             })
             .unwrap_or_else(|| "".into());
 
-        let is_unpushed = commit < ahead_count;
+        let is_unpushed = self.history_sync.is_outgoing(commit);
+        let is_incoming = self.history_sync.is_incoming(commit);
         let tags = (!tag_names.is_empty()).then(|| {
             let hidden_tag_count = tag_names.len().saturating_sub(MAX_HISTORY_TAG_CHIPS);
             h_flex()
@@ -8880,7 +8913,7 @@ impl GitPanel {
                     )
                 })
         });
-        let unpushed = is_unpushed.then(|| {
+        let sync_marker = (is_unpushed || is_incoming).then(|| {
             h_flex()
                 .size_4()
                 .flex_none()
@@ -8889,7 +8922,14 @@ impl GitPanel {
                 .border_1()
                 .border_color(cx.theme().colors().border)
                 .bg(cx.theme().colors().element_background)
-                .child(Icon::new(IconName::ArrowUp).size(IconSize::XSmall))
+                .child(
+                    Icon::new(if is_incoming {
+                        IconName::ArrowDown
+                    } else {
+                        IconName::ArrowUp
+                    })
+                    .size(IconSize::XSmall),
+                )
         });
 
         let graph_style =
@@ -8916,7 +8956,7 @@ impl GitPanel {
                     subject,
                     author_name,
                     tags: tags.map(IntoElement::into_any_element),
-                    unpushed: unpushed.map(IntoElement::into_any_element),
+                    sync_marker: sync_marker.map(IntoElement::into_any_element),
                     is_context_menu_target,
                     is_selected,
                 },
@@ -8960,7 +9000,7 @@ impl GitPanel {
                         .min_w_0()
                         .child(Label::new(subject).truncate())
                         .children(tags)
-                        .children(unpushed),
+                        .children(sync_marker),
                 )
                 .child(
                     h_flex()
@@ -9003,6 +9043,8 @@ impl GitPanel {
                         t!("Contains Unpushed Changes"),
                         tooltip_sha.clone(),
                     ))
+                } else if is_incoming {
+                    SharedString::from(format!("{} – {tooltip_sha}", t!("Not Pulled Yet")))
                 } else {
                     tooltip_sha.clone()
                 };
@@ -9106,14 +9148,14 @@ impl GitPanel {
             subject,
             author_name,
             tags,
-            unpushed,
+            sync_marker,
             is_context_menu_target,
             is_selected,
         } = row;
         let graph = self.history_graph.clone();
         let palette = GraphPalette::new(cx);
         let entry = graph.entry(commit);
-        let is_head = commit == 0;
+        let is_head = self.history_sync.is_head(commit);
         let is_merge = entry.is_some_and(|entry| entry.data.parents.len() > 1);
         let color = graph
             .commit_color(commit, &palette)
@@ -9229,7 +9271,7 @@ impl GitPanel {
                         ),
                     )
                     .children(tags)
-                    .children(unpushed)
+                    .children(sync_marker)
                     .when(branch.is_none() && !author_name.is_empty(), |this| {
                         this.child(
                             div().flex_1().min_w(px(30.)).child(

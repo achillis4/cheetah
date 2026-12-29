@@ -1,7 +1,10 @@
 use std::{ops::Range, rc::Rc, sync::Arc};
 
 use collections::{HashMap, HashSet};
-use git::repository::{Branch, InitialGraphCommitData};
+use git::{
+    Oid,
+    repository::{Branch, InitialGraphCommitData},
+};
 use gpui::{App, Hsla, IntoElement, PathBuilder, Pixels, SharedString, Styled, point, px};
 use smallvec::SmallVec;
 use theme::ActiveTheme as _;
@@ -16,8 +19,101 @@ const MAX_LANES: usize = 6;
 /// Used when no `<remote>/HEAD` ref is found.
 const DEFAULT_BRANCH_NAMES: [&str; 2] = ["main", "master"];
 
+/// Which commits the checked-out branch and its upstream don't share, by row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HistorySync {
+    head_row: Option<usize>,
+    /// The newest commit that is on both sides, once it has loaded.
+    shared_row: Option<usize>,
+    incoming: HashSet<usize>,
+    outgoing: HashSet<usize>,
+}
+
+impl HistorySync {
+    /// `upstream` is the short name git decorates commits with, such as `origin/main`.
+    pub(crate) fn new(
+        commits: &[Arc<InitialGraphCommitData>],
+        head: Option<Oid>,
+        upstream: Option<&str>,
+    ) -> Self {
+        const HEAD: u8 = 1;
+        const UPSTREAM: u8 = 2;
+        const BOTH: u8 = HEAD | UPSTREAM;
+
+        let head_row = head.and_then(|head| commits.iter().position(|commit| commit.sha == head));
+        let mut this = Self {
+            head_row,
+            ..Self::default()
+        };
+        let Some(head_row) = head_row else {
+            return this;
+        };
+        let Some(upstream_row) = upstream.and_then(|upstream| {
+            commits
+                .iter()
+                .position(|commit| commit.ref_names.iter().any(|name| name == upstream))
+        }) else {
+            return this;
+        };
+
+        let mut reached: HashMap<Oid, u8> = HashMap::default();
+        *reached.entry(commits[head_row].sha).or_default() |= HEAD;
+        *reached.entry(commits[upstream_row].sha).or_default() |= UPSTREAM;
+        // Children always come before their parents, so by the time a commit is visited it is
+        // known which sides reach it, and once no commit is left on one side only, none follow.
+        let mut one_sided = reached.values().filter(|sides| **sides != BOTH).count();
+        for (row, commit) in commits.iter().enumerate() {
+            let Some(sides) = reached.remove(&commit.sha) else {
+                continue;
+            };
+            match sides {
+                HEAD => {
+                    this.outgoing.insert(row);
+                    one_sided -= 1;
+                }
+                UPSTREAM => {
+                    this.incoming.insert(row);
+                    one_sided -= 1;
+                }
+                _ => {
+                    this.shared_row.get_or_insert(row);
+                }
+            }
+            for parent in &commit.parents {
+                let reached = reached.entry(*parent).or_default();
+                let was_one_sided = *reached == HEAD || *reached == UPSTREAM;
+                *reached |= sides;
+                let is_one_sided = *reached != BOTH;
+                match (was_one_sided, is_one_sided) {
+                    (false, true) => one_sided += 1,
+                    (true, false) => one_sided -= 1,
+                    _ => {}
+                }
+            }
+            if one_sided == 0 && this.shared_row.is_some() {
+                break;
+            }
+        }
+        this
+    }
+
+    pub(crate) fn is_head(&self, row: usize) -> bool {
+        self.head_row.unwrap_or(0) == row
+    }
+
+    pub(crate) fn is_incoming(&self, row: usize) -> bool {
+        self.incoming.contains(&row)
+    }
+
+    pub(crate) fn is_outgoing(&self, row: usize) -> bool {
+        self.outgoing.contains(&row)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColorRole {
+    /// Commits the upstream has and the checked-out branch doesn't.
+    Incoming,
     Head,
     /// The default branch the checked-out branch grew from.
     Base,
@@ -27,6 +123,7 @@ enum ColorRole {
 
 #[derive(Clone)]
 pub(crate) struct GraphPalette {
+    incoming: Hsla,
     head: Hsla,
     base: Hsla,
     merged: SmallVec<[Hsla; 8]>,
@@ -47,11 +144,19 @@ impl GraphPalette {
         if merged.is_empty() {
             merged.push(theme.status().created);
         }
-        Self { head, base, merged }
+        let incoming =
+            if merged.len() > 1 { merged.pop() } else { None }.unwrap_or(theme.status().created);
+        Self {
+            incoming,
+            head,
+            base,
+            merged,
+        }
     }
 
     fn color(&self, role: ColorRole) -> Hsla {
         match role {
+            ColorRole::Incoming => self.incoming,
             ColorRole::Head => self.head,
             ColorRole::Base => self.base,
             ColorRole::Merged(ix) => self.merged[ix % self.merged.len()],
@@ -69,6 +174,7 @@ pub(crate) struct HistoryBranch {
 pub(crate) struct HistoryGraph {
     graph: GraphData,
     current_branch: Option<String>,
+    sync: Rc<HistorySync>,
     branch_list: Arc<[Branch]>,
     width: Pixels,
     commit_roles: Vec<ColorRole>,
@@ -80,12 +186,13 @@ pub(crate) struct HistoryGraph {
 
 impl HistoryGraph {
     pub(crate) fn empty() -> Self {
-        Self::new(&[], None, Arc::from([]))
+        Self::new(&[], None, Rc::default(), Arc::from([]))
     }
 
     pub(crate) fn new(
         commits: &[Arc<InitialGraphCommitData>],
         current_branch: Option<&str>,
+        sync: Rc<HistorySync>,
         branch_list: Arc<[Branch]>,
     ) -> Self {
         // Colors come from `roles` below, so the Git Graph's own color index is not needed.
@@ -108,6 +215,7 @@ impl HistoryGraph {
             &branches_by_row,
             &first_parent_rows,
             current_branch,
+            &sync,
         );
 
         let lanes = graph
@@ -119,7 +227,7 @@ impl HistoryGraph {
             .min(MAX_LANES);
         let width = GUTTER + LANE_WIDTH * lanes as f32;
 
-        let (commit_roles, line_roles) = roles(&graph, base_row);
+        let (commit_roles, line_roles) = roles(&graph, base_row, &sync);
 
         let mut lines_by_row: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); commits.len()];
         for (ix, line) in graph.lines.iter().enumerate() {
@@ -132,6 +240,7 @@ impl HistoryGraph {
         Self {
             graph,
             current_branch: current_branch.map(str::to_string),
+            sync,
             branch_list,
             width,
             commit_roles,
@@ -146,6 +255,7 @@ impl HistoryGraph {
         &self,
         commits: &[Arc<InitialGraphCommitData>],
         current_branch: Option<&str>,
+        sync: &HistorySync,
         branch_list: &Arc<[Branch]>,
         is_loading: bool,
     ) -> bool {
@@ -159,6 +269,7 @@ impl HistoryGraph {
             }
         };
         let same_inputs = self.current_branch.as_deref() == current_branch
+            && *self.sync == *sync
             && (Arc::ptr_eq(&self.branch_list, branch_list) || self.branch_list == *branch_list)
             && same_commit(shown.first(), commits.first());
         if !same_inputs || shown.len() > commits.len() {
@@ -292,8 +403,12 @@ fn base_row(
     branches_by_row: &[Vec<HistoryBranch>],
     first_parent_rows: &[bool],
     current_branch: Option<&str>,
+    sync: &HistorySync,
 ) -> usize {
-    let on_first_parent_line = |row: &usize| first_parent_rows.get(*row).copied().unwrap_or(false);
+    // Commits that are not pulled yet stand in for the shared commit they grew from.
+    let is_candidate = |row: &usize| {
+        first_parent_rows.get(*row).copied().unwrap_or(false) || sync.is_incoming(*row)
+    };
     let remote_head = commits
         .iter()
         .position(|commit| commit.ref_names.iter().any(|name| name.ends_with("/HEAD")));
@@ -303,14 +418,20 @@ fn base_row(
             .any(|branch| DEFAULT_BRANCH_NAMES.contains(&branch.short_name.as_ref()))
     });
     let default_row = match remote_head {
-        Some(row) => Some(row).filter(on_first_parent_line),
-        None => named_default.filter(on_first_parent_line),
+        Some(row) => Some(row).filter(is_candidate),
+        None => named_default.filter(is_candidate),
     };
     let on_default_branch = match (default_row, current_branch) {
-        (Some(row), Some(current)) => branches_by_row[row]
-            .iter()
-            .any(|branch| branch.name.as_ref() == current),
+        (Some(row), Some(current)) => branches_by_row[row].iter().any(|branch| {
+            branch.name.as_ref() == current
+                || (sync.is_incoming(row) && branch.short_name.as_ref() == current)
+        }),
         _ => false,
+    };
+    // The branch grew from the newest commit it shares with a default branch that moved on.
+    let default_row = match default_row {
+        Some(row) if sync.is_incoming(row) => sync.shared_row,
+        row => row,
     };
     match default_row {
         Some(row) if !on_default_branch => row,
@@ -319,9 +440,15 @@ fn base_row(
 }
 
 /// Lane 0 is the checked-out branch above `base_row` and the default branch below it.
-fn roles(graph: &GraphData, base_row: usize) -> (Vec<ColorRole>, Vec<ColorRole>) {
+fn roles(
+    graph: &GraphData,
+    base_row: usize,
+    sync: &HistorySync,
+) -> (Vec<ColorRole>, Vec<ColorRole>) {
     let main_role = |row: usize| {
-        if row < base_row {
+        if sync.is_incoming(row) {
+            ColorRole::Incoming
+        } else if row < base_row {
             ColorRole::Head
         } else {
             ColorRole::Base
@@ -370,7 +497,6 @@ fn roles(graph: &GraphData, base_row: usize) -> (Vec<ColorRole>, Vec<ColorRole>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use git::Oid;
 
     fn oid(n: u8) -> Oid {
         Oid::from_bytes(&[n; 20]).unwrap()
@@ -433,7 +559,16 @@ mod tests {
             .map(|commit| branches(&commit.ref_names, &HashSet::default()))
             .collect();
 
-        assert_eq!(base_row(&commits, &by_row, &[true; 3], Some("topic")), 2);
+        assert_eq!(
+            base_row(
+                &commits,
+                &by_row,
+                &[true; 3],
+                Some("topic"),
+                &HistorySync::default()
+            ),
+            2
+        );
     }
 
     #[test]
@@ -445,7 +580,13 @@ mod tests {
             .collect();
 
         assert_eq!(
-            base_row(&commits, &by_row, &[true; 2], Some("main")),
+            base_row(
+                &commits,
+                &by_row,
+                &[true; 2],
+                Some("main"),
+                &HistorySync::default()
+            ),
             commits.len()
         );
     }
@@ -458,7 +599,7 @@ mod tests {
             (3, &[4], &["main"]),
             (4, &[], &[]),
         ]);
-        let graph = HistoryGraph::new(&commits, Some("topic"), Arc::from([]));
+        let graph = HistoryGraph::new(&commits, Some("topic"), Rc::default(), Arc::from([]));
 
         assert!(
             graph
@@ -477,7 +618,7 @@ mod tests {
             (4, &[5], &[]),
             (5, &[], &[]),
         ]);
-        let graph = HistoryGraph::new(&commits, None, Arc::from([]));
+        let graph = HistoryGraph::new(&commits, None, Rc::default(), Arc::from([]));
 
         assert_ne!(graph.commit_roles[2], graph.commit_roles[3]);
     }
@@ -493,7 +634,7 @@ mod tests {
             (5, &[6], &[]),
             (6, &[], &[]),
         ]);
-        let graph = HistoryGraph::new(&commits, None, Arc::from([]));
+        let graph = HistoryGraph::new(&commits, None, Rc::default(), Arc::from([]));
 
         assert_eq!(graph.commit_roles[3], ColorRole::Merged(0));
         assert_eq!(graph.commit_roles[4], ColorRole::Merged(1));
@@ -509,9 +650,15 @@ mod tests {
             (5, &[], &[]),
         ]);
         let branch_list: Arc<[Branch]> = Arc::from([]);
-        let graph = HistoryGraph::new(&all[..2], Some("topic"), branch_list.clone());
+        let graph = HistoryGraph::new(&all[..2], Some("topic"), Rc::default(), branch_list.clone());
         let needs_rebuild = |commits: &[Arc<InitialGraphCommitData>], branch, is_loading| {
-            graph.needs_rebuild(commits, branch, &branch_list, is_loading)
+            graph.needs_rebuild(
+                commits,
+                branch,
+                &HistorySync::default(),
+                &branch_list,
+                is_loading,
+            )
         };
 
         assert!(!needs_rebuild(&all[..2], Some("topic"), true));
@@ -523,6 +670,82 @@ mod tests {
         assert!(needs_rebuild(&reloaded, Some("topic"), true));
     }
 
+    fn rows(rows: &HashSet<usize>) -> Vec<usize> {
+        let mut rows: Vec<usize> = rows.iter().copied().collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    #[test]
+    fn test_diverged_branch_and_upstream_are_told_apart() {
+        // Upstream's 1 and 3 interleave with the local 2 and 4; both sides grew from 5.
+        let commits = commits(&[
+            (1, &[3], &["origin/main", "origin/HEAD"]),
+            (2, &[4], &["HEAD -> main"]),
+            (3, &[5], &[]),
+            (4, &[5], &[]),
+            (5, &[6], &[]),
+            (6, &[], &[]),
+        ]);
+        let sync = HistorySync::new(&commits, Some(oid(2)), Some("origin/main"));
+        assert_eq!(rows(&sync.incoming), [0, 2]);
+        assert_eq!(rows(&sync.outgoing), [1, 3]);
+        assert_eq!(sync.shared_row, Some(4));
+        assert!(sync.is_head(1));
+
+        let graph = HistoryGraph::new(
+            &commits,
+            Some("main"),
+            Rc::new(sync),
+            Arc::from([Branch {
+                is_head: false,
+                ref_name: "refs/remotes/origin/main".into(),
+                upstream: None,
+                most_recent_commit: None,
+            }]),
+        );
+        assert_eq!(
+            graph.commit_roles,
+            [
+                ColorRole::Incoming,
+                ColorRole::Head,
+                ColorRole::Incoming,
+                ColorRole::Head,
+                ColorRole::Head,
+                ColorRole::Head,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_branch_behind_the_default_branch_keeps_its_base() {
+        let commits = commits(&[
+            (1, &[3], &["origin/main", "origin/HEAD"]),
+            (2, &[3], &["HEAD -> topic"]),
+            (3, &[], &[]),
+        ]);
+        let sync = HistorySync::new(&commits, Some(oid(2)), Some("origin/main"));
+        let graph = HistoryGraph::new(&commits, Some("topic"), Rc::new(sync), Arc::from([]));
+        assert_eq!(
+            graph.commit_roles,
+            [ColorRole::Incoming, ColorRole::Head, ColorRole::Base]
+        );
+    }
+
+    #[test]
+    fn test_commits_merged_from_upstream_are_not_outgoing() {
+        let commits = commits(&[
+            (1, &[2, 3], &["HEAD -> main"]),
+            (2, &[4], &[]),
+            (3, &[4], &["origin/main"]),
+            (4, &[], &[]),
+        ]);
+        let sync = HistorySync::new(&commits, Some(oid(1)), Some("origin/main"));
+        assert_eq!(rows(&sync.outgoing), [0, 1]);
+        assert!(sync.incoming.is_empty());
+        assert_eq!(sync.shared_row, Some(2));
+    }
+
     #[test]
     fn test_lines_by_row_lists_each_line_on_every_row_it_spans() {
         let commits = commits(&[
@@ -531,7 +754,7 @@ mod tests {
             (3, &[4], &[]),
             (4, &[], &[]),
         ]);
-        let graph = HistoryGraph::new(&commits, None, Arc::from([]));
+        let graph = HistoryGraph::new(&commits, None, Rc::default(), Arc::from([]));
 
         for (ix, line) in graph.graph.lines.iter().enumerate() {
             for (row, lines) in graph.lines_by_row.iter().enumerate() {

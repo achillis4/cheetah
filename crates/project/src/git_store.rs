@@ -11469,6 +11469,14 @@ fn log_source_to_proto(log_source: &LogSource) -> proto::GitLogSource {
         source: Some(match log_source {
             LogSource::All => proto::git_log_source::Source::All(proto::GitLogSourceAll {}),
             LogSource::Branch(branch) => proto::git_log_source::Source::Branch(branch.to_string()),
+            LogSource::BranchWithUpstream { branch, upstream } => {
+                proto::git_log_source::Source::BranchWithUpstream(
+                    proto::GitLogSourceBranchWithUpstream {
+                        branch: branch.to_string(),
+                        upstream: upstream.to_string(),
+                    },
+                )
+            }
             LogSource::Sha(sha) => proto::git_log_source::Source::Sha(sha.to_string()),
             LogSource::Path(path) => {
                 proto::git_log_source::Source::Path(path.as_unix_str().to_owned())
@@ -11484,6 +11492,12 @@ fn log_source_from_proto(log_source: proto::GitLogSource) -> Result<LogSource> {
     {
         proto::git_log_source::Source::All(_) => Ok(LogSource::All),
         proto::git_log_source::Source::Branch(branch) => Ok(LogSource::Branch(branch.into())),
+        proto::git_log_source::Source::BranchWithUpstream(source) => {
+            Ok(LogSource::BranchWithUpstream {
+                branch: source.branch.into(),
+                upstream: source.upstream.into(),
+            })
+        }
         proto::git_log_source::Source::Sha(sha) => Ok(LogSource::Sha(Oid::from_str(&sha)?)),
         proto::git_log_source::Source::Path(path) => {
             Ok(LogSource::Path(RepoPath::from_proto(&path)?))

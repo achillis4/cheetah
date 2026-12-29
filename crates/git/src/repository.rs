@@ -742,6 +742,11 @@ pub enum LogSource {
     #[default]
     All,
     Branch(SharedString),
+    /// A branch along with the commits its upstream has and it doesn't.
+    BranchWithUpstream {
+        branch: SharedString,
+        upstream: SharedString,
+    },
     Sha(Oid),
     Path(RepoPath),
 }
@@ -757,6 +762,10 @@ impl LogSource {
                 Cow::Borrowed("HEAD"),
             ],
             LogSource::Branch(branch) => vec![Cow::Borrowed(branch.as_str())],
+            LogSource::BranchWithUpstream { branch, upstream } => vec![
+                Cow::Borrowed(branch.as_str()),
+                Cow::Borrowed(upstream.as_str()),
+            ],
             LogSource::Sha(oid) => vec![Cow::Owned(oid.to_string())],
             LogSource::Path(path) => vec![
                 Cow::Borrowed("--follow"),
@@ -6431,6 +6440,10 @@ mod tests {
         for source in [
             LogSource::All,
             LogSource::Branch("docs/rewrite".into()),
+            LogSource::BranchWithUpstream {
+                branch: "docs/rewrite".into(),
+                upstream: "refs/remotes/origin/docs/rewrite".into(),
+            },
             LogSource::Sha(Oid::from_str("0000000000000000000000000000000000000000").unwrap()),
         ] {
             let args = source.get_args();

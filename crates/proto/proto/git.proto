@@ -825,12 +825,18 @@ message GetCommitDataResponse {
 
 message GitLogSourceAll {}
 
+message GitLogSourceBranchWithUpstream {
+  string branch = 1;
+  string upstream = 2;
+}
+
 message GitLogSource {
   oneof source {
     GitLogSourceAll all = 1;
     string branch = 2;
     string sha = 3;
     string path = 4;
+    GitLogSourceBranchWithUpstream branch_with_upstream = 5;
   }
 }
 

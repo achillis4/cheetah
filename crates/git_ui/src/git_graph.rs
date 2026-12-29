@@ -4511,7 +4511,8 @@ mod persistence {
     pub fn serialize_log_source_type(log_source: &LogSource) -> i32 {
         match log_source {
             LogSource::All => LOG_SOURCE_ALL,
-            LogSource::Branch(_) => LOG_SOURCE_BRANCH,
+            // The upstream is left out: only the Git panel shows it, and it isn't saved.
+            LogSource::Branch(_) | LogSource::BranchWithUpstream { .. } => LOG_SOURCE_BRANCH,
             LogSource::Sha(_) => LOG_SOURCE_SHA,
             LogSource::Path(_) => LOG_SOURCE_PATH,
         }
@@ -4520,7 +4521,9 @@ mod persistence {
     pub fn serialize_log_source_value(log_source: &LogSource) -> Option<String> {
         match log_source {
             LogSource::All => None,
-            LogSource::Branch(branch) => Some(branch.to_string()),
+            LogSource::Branch(branch) | LogSource::BranchWithUpstream { branch, .. } => {
+                Some(branch.to_string())
+            }
             LogSource::Sha(oid) => Some(oid.to_string()),
             LogSource::Path(path) => Some(path.as_unix_str().to_string()),
         }
