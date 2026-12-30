@@ -9116,7 +9116,7 @@ impl GitPanel {
                 .child(
                     div()
                         .flex_none()
-                        .w(self.history_graph.width())
+                        .w(self.history_graph.width(commit))
                         .h(Self::history_row_height(window))
                         .overflow_hidden()
                         .child(self.history_graph.render_lines(
@@ -9236,7 +9236,7 @@ impl GitPanel {
                 div()
                     .relative()
                     .flex_none()
-                    .w(graph.width())
+                    .w(graph.width(commit))
                     .h_full()
                     .overflow_hidden()
                     .child(graph.render_lines(commit, false, palette))

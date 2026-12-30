@@ -176,7 +176,9 @@ pub(crate) struct HistoryGraph {
     current_branch: Option<String>,
     sync: Rc<HistorySync>,
     branch_list: Arc<[Branch]>,
-    width: Pixels,
+    /// Like VS Code, each row's graph is only as wide as the lanes crossing that row, so
+    /// side branches further down don't push every commit message away from the graph.
+    row_widths: Vec<Pixels>,
     commit_roles: Vec<ColorRole>,
     line_roles: Vec<ColorRole>,
     /// Per row, the lines crossing it, including those that start or end there.
@@ -218,15 +220,6 @@ impl HistoryGraph {
             &sync,
         );
 
-        let lanes = graph
-            .commits
-            .iter()
-            .map(|entry| entry.lane + 1)
-            .max()
-            .unwrap_or(1)
-            .min(MAX_LANES);
-        let width = GUTTER + LANE_WIDTH * lanes as f32;
-
         let (commit_roles, line_roles) = roles(&graph, base_row, &sync);
 
         let mut lines_by_row: Vec<SmallVec<[u32; 4]>> = vec![SmallVec::new(); commits.len()];
@@ -237,12 +230,34 @@ impl HistoryGraph {
             }
         }
 
+        let row_widths = graph
+            .commits
+            .iter()
+            .zip(&lines_by_row)
+            .enumerate()
+            .map(|(row, (entry, line_indices))| {
+                let highest_lane = line_indices
+                    .iter()
+                    .filter_map(|&ix| graph.lines.get(ix as usize))
+                    .flat_map(|line| {
+                        let above = row
+                            .checked_sub(1)
+                            .map_or(line.column_below_row(row), |previous| {
+                                line.column_below_row(previous)
+                            });
+                        [above, line.column_below_row(row)]
+                    })
+                    .fold(entry.lane, usize::max);
+                Self::lanes_width((highest_lane + 1).min(MAX_LANES))
+            })
+            .collect();
+
         Self {
             graph,
             current_branch: current_branch.map(str::to_string),
             sync,
             branch_list,
-            width,
+            row_widths,
             commit_roles,
             line_roles,
             lines_by_row,
@@ -281,8 +296,15 @@ impl HistoryGraph {
         !is_loading || commits.len() >= shown.len() * 2
     }
 
-    pub(crate) fn width(&self) -> Pixels {
-        self.width
+    pub(crate) fn width(&self, row: usize) -> Pixels {
+        self.row_widths
+            .get(row)
+            .copied()
+            .unwrap_or(Self::lanes_width(1))
+    }
+
+    fn lanes_width(lanes: usize) -> Pixels {
+        GUTTER + LANE_WIDTH * lanes as f32
     }
 
     pub(crate) fn entry(&self, row: usize) -> Option<&Rc<CommitEntry>> {
@@ -607,6 +629,27 @@ mod tests {
                 .iter()
                 .all(|role| *role != ColorRole::Base)
         );
+    }
+
+    #[test]
+    fn test_rows_above_a_side_branch_only_take_one_lane() {
+        let commits = commits(&[
+            (1, &[2], &[]),
+            (2, &[3], &[]),
+            (3, &[4, 5], &[]),
+            (4, &[6], &[]),
+            (5, &[6], &[]),
+            (6, &[], &[]),
+        ]);
+        let graph = HistoryGraph::new(&commits, None, Rc::default(), Arc::from([]));
+        let one_lane = HistoryGraph::lanes_width(1);
+        let two_lanes = HistoryGraph::lanes_width(2);
+
+        assert_eq!(graph.width(0), one_lane);
+        assert_eq!(graph.width(1), one_lane);
+        assert_eq!(graph.width(3), two_lanes);
+        assert_eq!(graph.width(4), two_lanes);
+        assert_eq!(graph.width(5), two_lanes);
     }
 
     #[test]
