@@ -61,6 +61,8 @@ actions!(
         Blame,
         /// Shows the git history for the selected file, folder, or project.
         FileHistory,
+        /// Shows the commits that changed the selected lines.
+        LineHistory,
         /// Opens the previous version of the file.
         PreviousFileVersion,
         /// Opens the next version of the file.

@@ -11497,6 +11497,13 @@ fn log_source_to_proto(log_source: &LogSource) -> proto::GitLogSource {
             LogSource::Path(path) => {
                 proto::git_log_source::Source::Path(path.as_unix_str().to_owned())
             }
+            LogSource::Lines { path, start, end } => {
+                proto::git_log_source::Source::Lines(proto::GitLogSourceLines {
+                    path: path.as_unix_str().to_owned(),
+                    start: *start,
+                    end: *end,
+                })
+            }
         }),
     }
 }
@@ -11518,6 +11525,11 @@ fn log_source_from_proto(log_source: proto::GitLogSource) -> Result<LogSource> {
         proto::git_log_source::Source::Path(path) => {
             Ok(LogSource::Path(RepoPath::from_proto(&path)?))
         }
+        proto::git_log_source::Source::Lines(lines) => Ok(LogSource::Lines {
+            path: RepoPath::from_proto(&lines.path)?,
+            start: lines.start,
+            end: lines.end,
+        }),
     }
 }
 

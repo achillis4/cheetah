@@ -753,9 +753,26 @@ pub enum LogSource {
     },
     Sha(Oid),
     Path(RepoPath),
+    /// Lines of a file, numbered from 1 as they are in `HEAD`, both ends included.
+    Lines {
+        path: RepoPath,
+        start: u32,
+        end: u32,
+    },
 }
 
 impl LogSource {
+    /// The file whose history this is, if it is the history of one file or a part of it.
+    pub fn file_path(&self) -> Option<&RepoPath> {
+        match self {
+            LogSource::Path(path) | LogSource::Lines { path, .. } => Some(path),
+            LogSource::All
+            | LogSource::Branch(_)
+            | LogSource::BranchWithUpstream { .. }
+            | LogSource::Sha(_) => None,
+        }
+    }
+
     fn get_args(&self) -> Vec<Cow<'_, str>> {
         let mut args = match self {
             LogSource::All => vec![
@@ -775,6 +792,10 @@ impl LogSource {
                 Cow::Borrowed("--follow"),
                 Cow::Borrowed("--"),
                 Cow::Borrowed(path.as_unix_str()),
+            ],
+            LogSource::Lines { path, start, end } => vec![
+                Cow::Owned(format!("-L{start},{end}:{}", path.as_unix_str())),
+                Cow::Borrowed("--no-patch"),
             ],
         };
         // Without a terminator git cannot tell a branch named `docs/rewrite` from a
@@ -6496,6 +6517,68 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_history_of_lines(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        git_init_repo(directory.path());
+        let file_path = directory.path().join("a file.txt");
+        let commit = |changed_line: Option<usize>| {
+            let contents = (1..=20)
+                .map(|line| {
+                    if Some(line) == changed_line {
+                        "changed\n".to_string()
+                    } else {
+                        format!("{line}\n")
+                    }
+                })
+                .collect::<String>();
+            fs::write(&file_path, contents).unwrap();
+            git_command(directory.path(), ["add", "."]);
+            git_command(directory.path(), ["commit", "-m", "commit"]);
+            let sha = git_command_output(directory.path(), ["rev-parse", "HEAD"]);
+            Oid::from_str(sha.trim()).unwrap()
+        };
+        let created = commit(None);
+        let changed = commit(Some(5));
+        commit(Some(5 + 10));
+
+        let repository = RealGitRepository::new(
+            &directory.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        let history = async |start, end| {
+            let (sender, receiver) = async_channel::unbounded();
+            repository
+                .initial_graph_data(
+                    LogSource::Lines {
+                        path: RepoPath::new("a file.txt").unwrap(),
+                        start,
+                        end,
+                    },
+                    LogOrder::DateOrder,
+                    sender,
+                )
+                .await
+                .unwrap();
+            let mut commits = Vec::new();
+            while let Ok(chunk) = receiver.recv().await {
+                commits.extend(chunk.iter().map(|commit| commit.sha));
+            }
+            commits
+        };
+
+        assert_eq!(history(1, 2).await, [created]);
+        // The last commit also restores line 5, so it belongs to that line's history.
+        let history_of_changed_line = history(4, 6).await;
+        assert_eq!(history_of_changed_line.len(), 3);
+        assert_eq!(history_of_changed_line[1..], [changed, created]);
+    }
+
+    #[gpui::test]
     async fn test_path_at_commit_follows_renames(cx: &mut TestAppContext) {
         disable_git_global_config();
         cx.executor().allow_parking();
@@ -6546,6 +6629,11 @@ mod tests {
                 upstream: "refs/remotes/origin/docs/rewrite".into(),
             },
             LogSource::Sha(Oid::from_str("0000000000000000000000000000000000000000").unwrap()),
+            LogSource::Lines {
+                path: RepoPath::new("docs/rewrite").unwrap(),
+                start: 1,
+                end: 2,
+            },
         ] {
             let args = source.get_args();
             assert_eq!(

@@ -5,6 +5,8 @@ use crate::{
     commit_view::CommitView,
     git_status_icon,
 };
+use anyhow::Context as _;
+use buffer_diff::BufferDiffSnapshot;
 use collections::{BTreeMap, HashMap, IndexSet};
 use editor::Editor;
 use file_icons::FileIcons;
@@ -39,7 +41,7 @@ use settings::{GitGraphDateFormat, Settings as _};
 use smallvec::{SmallVec, smallvec};
 use std::{
     cell::Cell,
-    ops::Range,
+    ops::{Range, RangeInclusive},
     rc::Rc,
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
@@ -63,6 +65,7 @@ use util::{ResultExt, debug_panic};
 use workspace::{
     ItemNavHistory, ModalView, Workspace,
     item::{Item, ItemEvent, TabTooltipContent},
+    notifications::DetachAndPromptErr as _,
 };
 
 const COMMIT_CIRCLE_RADIUS: Pixels = px(3.5);
@@ -1099,6 +1102,9 @@ pub fn init(cx: &mut App) {
     workspace::register_serializable_item::<GitGraph>(cx);
 
     cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
+        workspace.register_action(|workspace, _: &git::LineHistory, window, cx| {
+            open_line_history(workspace, window, cx);
+        });
         workspace.register_action_renderer(|div, workspace, window, cx| {
             div.when_some(
                 resolve_file_history_target(workspace, window, cx),
@@ -1275,6 +1281,110 @@ pub fn open_or_reuse_graph(
             });
         });
     }
+}
+
+fn line_range_label(start: u32, end: u32) -> String {
+    if start == end {
+        start.to_string()
+    } else {
+        format!("{start}-{end}")
+    }
+}
+
+/// Finds lines of a buffer in `HEAD`, which may have them elsewhere, numbered from 1. Returns
+/// `None` when none of them are committed.
+fn committed_lines(
+    rows: RangeInclusive<u32>,
+    buffer: &language::TextBufferSnapshot,
+    diff: &BufferDiffSnapshot,
+) -> Option<(u32, u32)> {
+    if !diff.base_text_exists() {
+        return None;
+    }
+    let end = (language::Point::new(*rows.end() + 1, 0)).min(buffer.max_point());
+    let range =
+        buffer.anchor_before(language::Point::new(*rows.start(), 0))..buffer.anchor_before(end);
+    let base_range = diff.base_text_range_for_buffer_range(range, buffer);
+    if base_range.is_empty() {
+        return None;
+    }
+    let base_text = diff.base_text();
+    let start = base_text.offset_to_point(base_range.start);
+    let end = base_text.offset_to_point(base_range.end);
+    let last_row = if end.column == 0 && end.row > start.row {
+        end.row - 1
+    } else {
+        end.row
+    };
+    Some((start.row + 1, last_row + 1))
+}
+
+fn open_line_history(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
+        return;
+    };
+    let project = workspace.project().clone();
+    let git_store = project.read(cx).git_store().clone();
+    let target = editor.update(cx, |editor, cx| {
+        let selection = editor
+            .selections
+            .newest::<language::Point>(&editor.display_snapshot(cx));
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let mut end = selection.end;
+        // A selection of whole lines ends at the start of the line after them.
+        if end.column == 0 && end.row > selection.start.row {
+            end = snapshot.clip_point(
+                language::Point::new(end.row - 1, u32::MAX),
+                language::Bias::Left,
+            );
+        }
+        let (start_buffer, start) = snapshot.point_to_buffer_point(selection.start)?;
+        let (end_buffer, end) = snapshot.point_to_buffer_point(end)?;
+        if start_buffer.remote_id() != end_buffer.remote_id() {
+            return None;
+        }
+        let buffer = editor.buffer().read(cx).buffer(start_buffer.remote_id())?;
+        let file = project::File::from_dyn(buffer.read(cx).file())?;
+        let project_path = ProjectPath {
+            worktree_id: file.worktree_id(cx),
+            path: file.path.clone(),
+        };
+        let (repository, path) = git_store
+            .read(cx)
+            .repository_and_path_for_project_path(&project_path, cx)?;
+        Some((buffer, start.row..=end.row, repository.read(cx).id, path))
+    });
+    let Some((buffer, rows, repository_id, path)) = target else {
+        return;
+    };
+    let diff = project.update(cx, |project, cx| {
+        project.open_uncommitted_diff(buffer.clone(), cx)
+    });
+    cx.spawn_in(window, async move |workspace, cx| {
+        let diff = diff.await?;
+        workspace.update_in(cx, |workspace, window, cx| {
+            let buffer = buffer.read(cx).text_snapshot();
+            let diff = diff.read(cx).snapshot(cx);
+            let (start, end) = committed_lines(rows, &buffer, &diff)
+                .with_context(|| t!("The selected lines are not committed yet."))?;
+            open_or_reuse_graph(
+                workspace,
+                repository_id,
+                git_store,
+                LogSource::Lines { path, start, end },
+                None,
+                window,
+                cx,
+            );
+            anyhow::Ok(())
+        })?
+    })
+    .detach_and_prompt_err(
+        &t!("Can't show the history of these lines"),
+        window,
+        cx,
+        |_, _, _| None,
+    );
 }
 
 fn lane_center_x(bounds: Bounds<Pixels>, lane: f32) -> Pixels {
@@ -1608,7 +1718,7 @@ impl GitGraph {
             }
         };
 
-        let is_path_history = matches!(self.log_source, LogSource::Path(_));
+        let is_path_history = self.log_source.file_path().is_some();
         let graph_fraction = if is_path_history { 0.0 } else { value(0) };
         let offset = if is_path_history { 0 } else { 1 };
 
@@ -1695,7 +1805,7 @@ impl GitGraph {
             state
         });
 
-        let column_widths = if matches!(log_source, LogSource::Path(_)) {
+        let column_widths = if log_source.file_path().is_some() {
             cx.new(|_cx| {
                 RedistributableColumnsState::new(
                     4,
@@ -1736,7 +1846,7 @@ impl GitGraph {
         };
         let column_visibility = TableRow::from_element(
             false,
-            if matches!(log_source, LogSource::Path(_)) {
+            if log_source.file_path().is_some() {
                 TABLE_COLUMN_COUNT
             } else {
                 TABLE_COLUMN_COUNT + 1
@@ -2722,7 +2832,7 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_path_history = matches!(self.log_source, LogSource::Path(_));
+        let is_path_history = self.log_source.file_path().is_some();
         let columns: &[&str] = if is_path_history {
             &[n!("Description"), n!("Date"), n!("Author"), n!("Commit")]
         } else {
@@ -3817,7 +3927,7 @@ impl Render for GitGraph {
                     this.child(self.render_loading_spinner(cx))
                 })
         } else {
-            let is_path_history = matches!(self.log_source, LogSource::Path(_));
+            let is_path_history = self.log_source.file_path().is_some();
             let header_resize_info =
                 HeaderResizeInfo::from_redistributable(&self.column_widths, cx);
 
@@ -4197,20 +4307,24 @@ impl Item for GitGraph {
                 .file_name()
                 .map(|name| name.to_string_lossy().to_string())
         });
-        let path_history_path = match &self.log_source {
-            LogSource::Path(path) => Some(path.as_unix_str().to_string()),
+        let path_history = match &self.log_source {
+            LogSource::Path(path) => Some((t!("Path History"), path.as_unix_str().to_string())),
+            LogSource::Lines { path, start, end } => Some((
+                t!("Line History"),
+                format!("{}:{}", path.as_unix_str(), line_range_label(*start, *end)),
+            )),
             _ => None,
         };
 
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
             move |_, _| {
                 v_flex()
-                    .child(Label::new(if path_history_path.is_some() {
-                        t!("Path History")
-                    } else {
-                        t!("Git Graph")
-                    }))
-                    .when_some(path_history_path.clone(), |this, path| {
+                    .child(Label::new(
+                        path_history
+                            .as_ref()
+                            .map_or_else(|| t!("Git Graph"), |(title, _)| title.clone()),
+                    ))
+                    .when_some(path_history.clone(), |this, (_, path)| {
                         this.child(Label::new(path).color(Color::Muted).size(LabelSize::Small))
                     })
                     .when_some(repo_name.clone(), |this, name| {
@@ -4222,12 +4336,17 @@ impl Item for GitGraph {
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        if let LogSource::Path(path) = &self.log_source {
-            return path
+        if let Some(path) = self.log_source.file_path() {
+            let name = path
                 .as_ref()
                 .file_name()
-                .map(|name| SharedString::from(name.to_string()))
-                .unwrap_or_else(|| SharedString::from(path.as_unix_str().to_string()));
+                .unwrap_or_else(|| path.as_unix_str());
+            return match &self.log_source {
+                LogSource::Lines { start, end, .. } => {
+                    format!("{name}:{}", line_range_label(*start, *end)).into()
+                }
+                _ => name.to_string().into(),
+            };
         }
 
         self.get_repository(cx)
@@ -4502,6 +4621,7 @@ mod persistence {
     pub const LOG_SOURCE_BRANCH: i32 = 1;
     pub const LOG_SOURCE_SHA: i32 = 2;
     pub const LOG_SOURCE_PATH: i32 = 3;
+    pub const LOG_SOURCE_LINES: i32 = 4;
 
     pub const LOG_ORDER_DATE: i32 = 0;
     pub const LOG_ORDER_TOPO: i32 = 1;
@@ -4515,6 +4635,7 @@ mod persistence {
             LogSource::Branch(_) | LogSource::BranchWithUpstream { .. } => LOG_SOURCE_BRANCH,
             LogSource::Sha(_) => LOG_SOURCE_SHA,
             LogSource::Path(_) => LOG_SOURCE_PATH,
+            LogSource::Lines { .. } => LOG_SOURCE_LINES,
         }
     }
 
@@ -4526,6 +4647,9 @@ mod persistence {
             }
             LogSource::Sha(oid) => Some(oid.to_string()),
             LogSource::Path(path) => Some(path.as_unix_str().to_string()),
+            LogSource::Lines { path, start, end } => {
+                Some(format!("{start},{end}:{}", path.as_unix_str()))
+            }
         }
     }
 
@@ -4536,6 +4660,16 @@ mod persistence {
             LogOrder::AuthorDateOrder => LOG_ORDER_AUTHOR_DATE,
             LogOrder::ReverseChronological => LOG_ORDER_REVERSE,
         }
+    }
+
+    fn parse_lines(value: &str) -> Option<LogSource> {
+        let (range, path) = value.split_once(':')?;
+        let (start, end) = range.split_once(',')?;
+        Some(LogSource::Lines {
+            path: RepoPath::new(path).ok()?,
+            start: start.parse().ok()?,
+            end: end.parse().ok()?,
+        })
     }
 
     pub fn deserialize_log_source(state: &SerializedGitGraphState) -> LogSource {
@@ -4557,6 +4691,11 @@ mod persistence {
                 .as_ref()
                 .and_then(|v| RepoPath::new(v).ok())
                 .map(LogSource::Path)
+                .unwrap_or_default(),
+            Some(LOG_SOURCE_LINES) => state
+                .log_source_value
+                .as_deref()
+                .and_then(parse_lines)
                 .unwrap_or_default(),
             None | Some(_) => LogSource::default(),
         }
@@ -6104,6 +6243,19 @@ mod tests {
             persistence::deserialize_log_order(&state),
             LogOrder::TopoOrder
         ));
+        let lines = LogSource::Lines {
+            path: RepoPath::new("src/a:b.rs").unwrap(),
+            start: 3,
+            end: 12,
+        };
+        assert_eq!(
+            persistence::deserialize_log_source(&SerializedGitGraphState {
+                log_source_type: Some(persistence::serialize_log_source_type(&lines)),
+                log_source_value: persistence::serialize_log_source_value(&lines),
+                ..state.clone()
+            }),
+            lines
+        );
         assert_eq!(
             state.selected_sha.as_deref(),
             Some(sha.to_string()).as_deref()

@@ -830,6 +830,12 @@ message GitLogSourceBranchWithUpstream {
   string upstream = 2;
 }
 
+message GitLogSourceLines {
+  string path = 1;
+  uint32 start = 2;
+  uint32 end = 3;
+}
+
 message GitLogSource {
   oneof source {
     GitLogSourceAll all = 1;
@@ -837,6 +843,7 @@ message GitLogSource {
     string sha = 3;
     string path = 4;
     GitLogSourceBranchWithUpstream branch_with_upstream = 5;
+    GitLogSourceLines lines = 6;
   }
 }
 

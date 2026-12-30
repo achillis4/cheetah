@@ -500,10 +500,12 @@ impl Render for Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git_graph::GitGraph;
     use editor::Editor;
     use fs::FakeFs;
     use git::repository::InitialGraphCommitData;
     use gpui::{TestAppContext, VisualTestContext};
+    use language::Point;
     use project::project_settings::ProjectSettings;
     use serde_json::json;
     use settings::{Settings as _, SettingsStore};
@@ -624,5 +626,50 @@ mod tests {
             timeline.set_height(px(5.), cx);
             assert_eq!(timeline.height, MIN_HEIGHT);
         });
+    }
+
+    #[gpui::test]
+    async fn test_line_history_finds_the_lines_in_head(cx: &mut TestAppContext) {
+        let (workspace, editor, cx) = open_file(cx).await;
+        let select_and_open = |range: std::ops::Range<Point>, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.activate_item(&editor, true, true, window, cx);
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.change_selections(Default::default(), window, cx, |selections| {
+                    selections.select_ranges([range])
+                });
+            });
+            cx.run_until_parked();
+            cx.dispatch_action(git::LineHistory);
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_item_as::<GitGraph>(cx)
+                    .map(|graph| graph.read(cx).log_source_for_test().clone())
+            })
+        };
+        let lines = |start, end| {
+            Some(LogSource::Lines {
+                path: RepoPath::new("file.txt").expect("valid path"),
+                start,
+                end,
+            })
+        };
+
+        // The first line was added since the last commit, so the others were one line higher.
+        assert_eq!(
+            select_and_open(Point::new(1, 0)..Point::new(3, 0), cx),
+            lines(1, 2)
+        );
+        assert_eq!(
+            select_and_open(Point::new(3, 2)..Point::new(3, 2), cx),
+            lines(3, 3)
+        );
+        assert_eq!(
+            select_and_open(Point::new(0, 0)..Point::new(0, 3), cx),
+            None
+        );
+        assert!(cx.has_pending_prompt());
     }
 }

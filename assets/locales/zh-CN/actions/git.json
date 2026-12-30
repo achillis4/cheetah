@@ -124,6 +124,10 @@
   "git::LeaderAndFollower": {
     "name": "主导者与跟随者"
   },
+  "git::LineHistory": {
+    "name": "行历史记录",
+    "description": "显示更改过所选行的提交。"
+  },
   "git::NextFileVersion": {
     "name": "文件的下一个版本",
     "description": "打开文件的下一个版本。"
