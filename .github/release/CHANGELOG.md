@@ -2,6 +2,17 @@
 
 All notable user-facing changes to Cheetah are listed here, newest first. Versions up to 1.8.1 were released as Wu.
 
+## Unreleased
+
+- Draw every type of Mermaid diagram correctly, including symbols and labels that were missing.
+- Show lists, tables and headings in the Markdown preview with the spacing and lines that VS Code uses.
+- Collapse and expand `<details>` sections, and draw keys, raised and lowered text and line breaks from HTML, in the Markdown preview.
+- Draw TeX formulas between dollar signs in the Markdown preview.
+- Add a preview for HTML files that opens in your browser and reloads when the page or a file it uses is saved.
+- Keep local file history: the Timeline lists earlier versions of a file each time it is saved, even without Git, to compare or restore, and `git: restore deleted file` brings back a deleted file.
+- Add a merge editor: the incoming and current versions of a file with conflicts are shown side by side above the result. Open it from the conflict in the file or from the Git panel.
+- Review GitHub pull requests: "Review Pull Request…" in the Git panel shows the changes with their comments, where you can comment on lines, reply, resolve, and approve or request changes. It uses the account of the GitHub command line tool (`gh`).
+
 ## 1.9.1 - 2026-12-30
 
 - Fix the file tree being covered when the Outline and Timeline sections are both open.
@@ -33,14 +44,6 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Show the commits that changed the selected lines, from the right-click menu of the editor.
 - Load large diffs faster on Linux computers without a graphics card.
 - Load a long commit history in the Graph section in pages, as you scroll.
-- Draw every type of Mermaid diagram correctly, including symbols and labels that were missing.
-- Show lists, tables and headings in the Markdown preview with the spacing and lines that VS Code uses.
-- Collapse and expand `<details>` sections, and draw keys, raised and lowered text and line breaks from HTML, in the Markdown preview.
-- Draw TeX formulas between dollar signs in the Markdown preview.
-- - Added a preview for HTML files that opens in your browser and reloads when the page or a file it uses is saved.
-- - Added local file history: the Timeline lists earlier versions of a file each time it is saved, even without Git, to compare or restore, and `git: restore deleted file` brings back a deleted file.
-- - Added a merge editor: the incoming and current versions of a file with conflicts are shown side by side above the result. Open it from the conflict in the file or from the Git panel.
-- - Added reviewing GitHub pull requests: "Review Pull Request…" in the Git panel shows the changes with their comments, where you can comment on lines, reply, resolve, and approve or request changes. It uses the account of the GitHub command line tool (`gh`).
 - Free memory after closing a Git diff on Linux.
 - Keep commit messages next to the graph in the Graph section, as in VS Code, instead of leaving room for every lane in the history.
 - Show the outline as a section of the file explorer, above the Timeline, instead of as a panel of its own.
