@@ -465,7 +465,8 @@ impl DiffMultibuffer {
                         cx,
                     );
                 }
-                buffer_diff::BufferDiffEvent::BaseTextChanged => {}
+                buffer_diff::BufferDiffEvent::BaseTextChanged
+                | buffer_diff::BufferDiffEvent::BaseTextHighlightingRequested => {}
             }
         });
         let conflict_set_subscription = conflict_set.as_ref().map(|conflict_set| {

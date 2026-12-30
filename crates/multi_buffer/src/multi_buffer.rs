@@ -643,7 +643,8 @@ impl DiffState {
                     this.buffer_diff_changed(diff, range, cx);
                     cx.emit(Event::BufferDiffChanged);
                 }
-                BufferDiffEvent::BaseTextChanged => {}
+                BufferDiffEvent::BaseTextChanged
+                | BufferDiffEvent::BaseTextHighlightingRequested => {}
             }),
             diff,
             main_buffer: None,
@@ -677,7 +678,8 @@ impl DiffState {
                             );
                             cx.emit(Event::BufferDiffChanged);
                         }
-                        BufferDiffEvent::BaseTextChanged => {}
+                        BufferDiffEvent::BaseTextChanged
+                        | BufferDiffEvent::BaseTextHighlightingRequested => {}
                     }
                 }
             }),
@@ -2316,6 +2318,9 @@ impl MultiBuffer {
             return;
         }
 
+        if self.all_diff_hunks_expanded() {
+            diff.update(cx, |diff, cx| diff.request_base_text_highlighting(cx));
+        }
         self.buffer_diff_changed(
             diff.clone(),
             Some(text::Anchor::min_max_range_for_buffer(buffer_id)),
@@ -2333,6 +2338,7 @@ impl MultiBuffer {
         let snapshot = diff.read(cx).base_text(cx);
         let base_text_buffer_id = snapshot.remote_id();
         let diff_change_range = 0..snapshot.len();
+        diff.update(cx, |diff, cx| diff.request_base_text_highlighting(cx));
         self.snapshot.get_mut().has_inverted_diff = true;
         self.inverted_buffer_diff_changed(
             diff.clone(),
@@ -2360,6 +2366,14 @@ impl MultiBuffer {
 
     pub fn set_all_diff_hunks_expanded(&mut self, cx: &mut Context<Self>) {
         self.snapshot.get_mut().all_diff_hunks_expanded = true;
+        let diffs = self
+            .diffs
+            .values()
+            .map(|state| state.diff.clone())
+            .collect::<Vec<_>>();
+        for diff in diffs {
+            diff.update(cx, |diff, cx| diff.request_base_text_highlighting(cx));
+        }
         self.expand_or_collapse_diff_hunks(vec![Anchor::Min..Anchor::Max], true, cx);
     }
 
@@ -2498,8 +2512,12 @@ impl MultiBuffer {
         let mut snapshot = self.snapshot.get_mut();
         let mut excerpt_edits = Vec::new();
         let mut last_hunk_row = None;
+        let mut expanded_buffer_ids = HashSet::default();
         for (range, end_anchor) in ranges {
             for diff_hunk in snapshot.diff_hunks_in_range(range) {
+                if expand {
+                    expanded_buffer_ids.insert(diff_hunk.buffer_id);
+                }
                 if let Some(end_anchor) = &end_anchor
                     && let Some(hunk_end_anchor) =
                         snapshot.anchor_in_excerpt(diff_hunk.excerpt_range.context.end)
@@ -2534,11 +2552,17 @@ impl MultiBuffer {
             }
         }
 
-        Self::sync_diff_transforms(
+        let edits = Self::sync_diff_transforms(
             &mut snapshot,
             excerpt_edits,
             DiffChangeKind::ExpandOrCollapseHunks { expand },
-        )
+        );
+        for buffer_id in expanded_buffer_ids {
+            if let Some(diff) = self.diff_for(buffer_id) {
+                diff.update(cx, |diff, cx| diff.request_base_text_highlighting(cx));
+            }
+        }
+        edits
     }
 
     pub fn expand_or_collapse_diff_hunks(

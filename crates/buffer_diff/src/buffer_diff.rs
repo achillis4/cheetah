@@ -26,6 +26,7 @@ pub struct BufferDiff {
     secondary_diff: Option<Entity<BufferDiff>>,
     buffer_snapshot: text::BufferSnapshot,
     operations: Option<Arc<dyn DiffOperations>>,
+    language: Option<Arc<Language>>,
 }
 
 pub trait DiffOperations {
@@ -1717,6 +1718,8 @@ pub struct DiffChanged {
 pub enum BufferDiffEvent {
     BaseTextChanged,
     DiffChanged(DiffChanged),
+    /// Deleted lines are about to be shown, and the base text has no language yet.
+    BaseTextHighlightingRequested,
 }
 
 impl EventEmitter<BufferDiffEvent> for BufferDiff {}
@@ -1745,6 +1748,7 @@ impl BufferDiff {
             buffer_snapshot: buffer.clone(),
             secondary_diff: None,
             operations: None,
+            language: None,
         }
     }
 
@@ -1760,6 +1764,7 @@ impl BufferDiff {
             buffer_snapshot: buffer.clone(),
             secondary_diff: None,
             operations: None,
+            language: None,
         }
     }
 
@@ -1798,6 +1803,7 @@ impl BufferDiff {
             buffer_snapshot: buffer.clone(),
             secondary_diff: None,
             operations: None,
+            language: None,
         }
     }
 
@@ -2099,7 +2105,7 @@ impl BufferDiff {
             self.base_text_buffer.read(cx).remote_id()
         );
 
-        let language = base_text_snapshot.language();
+        let language = base_text_snapshot.language().or(self.language.as_ref());
         let diff_options = build_diff_options(
             language.map(|l| l.name()),
             language.map(|l| l.default_scope()),
@@ -2436,6 +2442,20 @@ impl BufferDiff {
 
     pub fn base_text_buffer(&self) -> &Entity<language::Buffer> {
         &self.base_text_buffer
+    }
+
+    /// Sets the language used to find word boundaries when the base text has
+    /// none, because it is only parsed once its deleted lines are shown.
+    pub fn set_language(&mut self, language: Option<Arc<Language>>) {
+        self.language = language;
+    }
+
+    /// Asks whoever owns the base text to give it a language, so that deleted
+    /// lines are highlighted.
+    pub fn request_base_text_highlighting(&mut self, cx: &mut Context<Self>) {
+        if self.base_text_buffer.read(cx).language().is_none() {
+            cx.emit(BufferDiffEvent::BaseTextHighlightingRequested);
+        }
     }
 }
 

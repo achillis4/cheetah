@@ -2,6 +2,10 @@
 
 All notable user-facing changes to Cheetah are listed here, newest first. Versions up to 1.8.1 were released as Wu.
 
+## Unreleased
+
+- Use less memory and CPU for open files in a git repository: the committed version is parsed only when its deleted lines are shown.
+
 ## 1.9.0 - 2026-12-29
 
 - Rename the app to Cheetah, with its own icon, settings folder and `cheetah` command.
