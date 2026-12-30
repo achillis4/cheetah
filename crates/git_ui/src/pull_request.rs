@@ -1,17 +1,14 @@
 //! Reads and reviews GitHub pull requests with the GitHub command line tool, which keeps the
 //! account of the user.
 
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use futures::AsyncWriteExt as _;
 use i18n::t;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
-use util::command::new_command;
+use util::command::{Stdio, new_command};
 
 const PULL_REQUESTS_QUERY: &str = "query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
