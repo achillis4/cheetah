@@ -1,5 +1,5 @@
 use super::ChatView;
-use crate::chat_style::{accent, ink, page, text_faint};
+use crate::chat_style::{accent, ink, page};
 use collections::HashSet;
 use gpui::{App, Context, ImageSource, Window};
 use mermaid_render::{Diagram, DiagramTheme};
@@ -21,10 +21,14 @@ pub(super) fn diagram_theme(cx: &App) -> DiagramTheme {
         font_family: "Inter".into(),
         background: canvas.into(),
         text: colors.text.into(),
-        line: text_faint(cx).into(),
         node_fill: node.into(),
         node_border: border_strong.into(),
         accent: accent(cx).into(),
+        warning: cx.theme().status().warning.into(),
+        error: cx.theme().status().error.into(),
+        accents: std::array::from_fn(|index| {
+            cx.theme().accents().color_for_index(index as u32).into()
+        }),
     }
 }
 
@@ -194,7 +198,10 @@ mod block_tests {
         let blocks = mermaid_blocks(markdown);
         assert_eq!(blocks.len(), 1);
         let (range, source) = &blocks[0];
-        assert_eq!(&markdown[range.clone()], "```mermaid\ngraph TD\nA-->B\n```\n");
+        assert_eq!(
+            &markdown[range.clone()],
+            "```mermaid\ngraph TD\nA-->B\n```\n"
+        );
         assert_eq!(source, "graph TD\nA-->B\n");
         assert_eq!(mermaid_sources(markdown), vec![source.clone()]);
     }

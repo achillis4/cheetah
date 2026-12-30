@@ -24,6 +24,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Show the commits that changed the selected lines, from the right-click menu of the editor.
 - Load large diffs faster on Linux computers without a graphics card.
 - Load a long commit history in the Graph section in pages, as you scroll.
+- Draw every type of Mermaid diagram correctly, including symbols and labels that were missing.
 - Free memory after closing a Git diff on Linux.
 
 ## 1.8.1 - 2026-12-22

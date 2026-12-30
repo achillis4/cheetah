@@ -6,6 +6,8 @@ use std::sync::Arc;
 use util::ResultExt as _;
 
 const MAX_DIAGRAMS: usize = 64;
+/// The font that diagram themes name, which every diagram is drawn with.
+const LABEL_FONT_PATH: &str = "fonts/inter/Inter-Regular.ttf";
 
 #[derive(Clone)]
 pub enum Diagram {
@@ -111,12 +113,13 @@ impl MermaidDiagrams {
         );
         let source = key.clone();
         let theme = theme.clone();
+        let font = cx.asset_source().load(LABEL_FONT_PATH).log_err().flatten();
         let task = cx.spawn({
             let key = key.clone();
             async move |this, cx| {
                 let diagram = cx
                     .background_executor()
-                    .spawn(async move { draw(&source, &theme) })
+                    .spawn(async move { draw(&source, &theme, font.as_deref()) })
                     .await;
                 this.update(cx, |this, cx| {
                     this.tasks.remove(&key);
@@ -162,8 +165,8 @@ fn normalize(source: &str) -> String {
         .join("\n")
 }
 
-fn draw(source: &str, theme: &DiagramTheme) -> Diagram {
-    match crate::render(source, theme) {
+fn draw(source: &str, theme: &DiagramTheme, font: Option<&[u8]>) -> Diagram {
+    match crate::render(source, theme, font) {
         Ok(rendered) => Diagram::Ready {
             image: Arc::new(Image::from_bytes(ImageFormat::Svg, rendered.svg.to_vec())),
             width: rendered.width,
@@ -192,10 +195,12 @@ mod tests {
             font_family: "Helvetica".into(),
             background: color,
             text: color,
-            line: color,
             node_fill: color,
             node_border: color,
             accent: color,
+            warning: color,
+            error: color,
+            accents: [color; 8],
         }
     }
 

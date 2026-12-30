@@ -96,13 +96,15 @@ fn diagram_theme(theme: &Theme) -> DiagramTheme {
         font_family: "Inter".into(),
         background: canvas.into(),
         text: colors.text.into(),
-        line: colors.text_muted.into(),
         node_fill: node.into(),
         node_border: colors
             .text
             .opacity(if is_light { 0.17 } else { 0.14 })
             .into(),
         accent: colors.text_accent.into(),
+        warning: theme.status().warning.into(),
+        error: theme.status().error.into(),
+        accents: std::array::from_fn(|index| theme.accents().color_for_index(index as u32).into()),
     }
 }
 

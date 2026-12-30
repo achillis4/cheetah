@@ -2,6 +2,12 @@ mod diagrams;
 
 pub use diagrams::{Diagram, MermaidDiagrams};
 
+use i18n::t;
+use merman::svg::{
+    DeterministicTextMeasurer, MeasurementProfileId, TextMeasurementPolicy, TextMeasurementProfile,
+    TextMeasurementProfileIdentity, TextStyle,
+};
+use merman::theme::{Appearance, ThemeCompiler, ThemeSelection};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -70,10 +76,13 @@ pub struct DiagramTheme {
     /// Never painted: the diagram is transparent and this only fills label backdrops and masks.
     pub background: Rgba,
     pub text: Rgba,
-    pub line: Rgba,
     pub node_fill: Rgba,
     pub node_border: Rgba,
     pub accent: Rgba,
+    pub warning: Rgba,
+    pub error: Rgba,
+    /// For charts that need several colors, such as a pie.
+    pub accents: [Rgba; 8],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -95,56 +104,21 @@ pub enum RenderError {
     Failed,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Palette {
-    dark: bool,
-    font: String,
-    canvas: String,
-    node: String,
-    group: String,
-    text: String,
-    line: String,
-    border: String,
-    grid: String,
-    accent_line: String,
-    accent_wash: String,
-}
-
-impl Palette {
-    fn new(theme: &DiagramTheme) -> Self {
-        let canvas = theme.background.opaque();
-        let node = theme.node_fill.over(canvas);
-        Self {
-            dark: canvas.luminance() < 0.5,
-            font: theme.font_family.clone(),
-            canvas: canvas.hex(),
-            node: node.hex(),
-            group: theme.text.with_alpha(0.03).over(canvas).hex(),
-            text: theme.text.over(node).hex(),
-            line: theme.line.over(canvas).hex(),
-            border: theme.node_border.over(canvas).hex(),
-            grid: theme
-                .node_border
-                .with_alpha(theme.node_border.a * 0.5)
-                .over(canvas)
-                .hex(),
-            accent_line: theme.accent.with_alpha(0.6).over(canvas).hex(),
-            accent_wash: theme.accent.with_alpha(0.12).over(node).hex(),
-        }
-    }
-}
-
-/// Blocks on CPU work; call it off the UI thread.
-pub fn render(source: &str, theme: &DiagramTheme) -> Result<RenderedDiagram, RenderError> {
+/// Blocks on CPU work; call it off the UI thread. `font` is the file of the font that the theme
+/// names, for measuring labels. Without it, their widths are estimated.
+pub fn render(
+    source: &str,
+    theme: &DiagramTheme,
+    font: Option<&[u8]>,
+) -> Result<RenderedDiagram, RenderError> {
     if exceeds_complexity_limit(source) {
         return Err(RenderError::TooComplex);
     }
-    let palette = Palette::new(theme);
     let svg = {
         let _guard = RENDER_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::panic::catch_unwind(|| render_svg(source, &palette))
+        std::panic::catch_unwind(|| render_svg(source, theme, font))
             .unwrap_or(Err(RenderError::Failed))?
     };
     if svg.len() > MAX_SVG_BYTES {
@@ -169,365 +143,167 @@ fn exceeds_complexity_limit(source: &str) -> bool {
             > MAX_SOURCE_TOKENS
 }
 
-fn render_svg(source: &str, palette: &Palette) -> Result<String, RenderError> {
-    let options = render_options(source, palette);
-    let layout = diagram_layout(source, &options)?;
-    let svg = mermaid_rs_renderer::render_svg(&layout, &options.theme, &options.layout);
-    Ok(restyle(svg, palette))
-}
-
-fn render_options(source: &str, palette: &Palette) -> mermaid_rs_renderer::RenderOptions {
-    let mut options = mermaid_rs_renderer::RenderOptions::default();
-    options.theme = if palette.dark {
-        mermaid_rs_renderer::Theme::dark()
-    } else {
-        mermaid_rs_renderer::Theme::modern()
-    };
-    options.layout.node_spacing = 36.0;
-    options.layout.rank_spacing = 40.0;
-    options.layout.node_padding_x = 18.0;
-    options.layout.node_padding_y = 10.0;
-    let theme = &mut options.theme;
-    theme.font_family = palette.font.clone();
-    theme.font_size = 14.0;
-    theme.background = palette.canvas.clone();
-    theme.primary_color = palette.node.clone();
-    theme.primary_text_color = palette.text.clone();
-    theme.primary_border_color = palette.border.clone();
-    theme.text_color = palette.text.clone();
-    theme.line_color = palette.line.clone();
-    theme.secondary_color = palette.node.clone();
-    theme.tertiary_color = palette.group.clone();
-    theme.edge_label_background = palette.canvas.clone();
-    theme.cluster_background = palette.group.clone();
-    theme.cluster_border = palette.border.clone();
-    theme.sequence_actor_fill = palette.node.clone();
-    theme.sequence_actor_border = palette.border.clone();
-    theme.sequence_actor_line = palette.border.clone();
-    theme.sequence_note_fill = palette.accent_wash.clone();
-    theme.sequence_note_border = palette.accent_line.clone();
-    theme.sequence_activation_fill = palette.accent_wash.clone();
-    theme.sequence_activation_border = palette.accent_line.clone();
-    if diagram_keyword(source) == Some("gantt") {
-        // Gantt derives its bar hues from this color; a neutral gray turns every section red.
-        theme.primary_border_color = palette.accent_line.clone();
-    }
-    options
-}
-
-fn diagram_layout(
+fn render_svg(
     source: &str,
-    options: &mermaid_rs_renderer::RenderOptions,
-) -> Result<mermaid_rs_renderer::Layout, RenderError> {
-    let parsed = mermaid_rs_renderer::parse_mermaid_strict(source)
-        .map_err(|error| RenderError::Invalid(error.to_string()))?;
-    let mut layout =
-        mermaid_rs_renderer::compute_layout(&parsed.graph, &options.theme, &options.layout);
-    if layout.kind == mermaid_rs_renderer::DiagramKind::Flowchart {
-        place_flowchart_labels(&mut layout, options.theme.font_size);
+    theme: &DiagramTheme,
+    font: Option<&[u8]>,
+) -> Result<String, RenderError> {
+    let site_config = site_config(theme).map_err(|_| RenderError::Failed)?;
+    let renderer = merman::Renderer::new()
+        .with_presentation_engine(merman::MermaidEngine::new().with_site_config(site_config));
+    let mut environment = merman::SvgEnvironment::deterministic();
+    if let Some(face) = font.and_then(|font| ttf_parser::Face::parse(font, 0).ok()) {
+        let measurer =
+            DeterministicTextMeasurer::default().with_width_callback(label_width_callback(&face));
+        let identity = MeasurementProfileId::new("cheetah.font-advances")
+            .and_then(|id| TextMeasurementProfileIdentity::new(id, "1"))
+            .map_err(|_| RenderError::Failed)?;
+        environment = environment.with_text_measurement_policy(TextMeasurementPolicy::uniform(
+            TextMeasurementProfile::new(identity, measurer),
+        ));
     }
-    Ok(layout)
+    let request = merman::SvgRequest {
+        environment,
+        options: merman::svg::SvgRenderOptions {
+            diagram_id: Some("diagram".into()),
+            ..Default::default()
+        },
+        pipeline: Some(merman::svg::SvgPipeline::resvg_safe()),
+        ..Default::default()
+    }
+    .with_native_theme(theme.selection().map_err(|_| RenderError::Failed)?);
+    renderer
+        .render_svg_data(merman::RenderRequest::svg(
+            source,
+            merman::OperationControl::new(),
+            request,
+        ))
+        .map_err(|error| RenderError::Invalid(error.to_string()))?
+        .map(without_canvas)
+        .ok_or_else(|| RenderError::Invalid(t!("No diagram found").to_string()))
 }
 
-const EDGE_LABEL_PADDING: (f32, f32) = (4.5, 2.2);
-const EDGE_LABEL_MEASURED_AT: f32 = 16.0;
-const EDGE_LABEL_CLEARANCE: f32 = 4.0;
-const EDGE_LABEL_LINE_FRACTIONS: [f32; 15] = [
-    0.5, 0.45, 0.55, 0.4, 0.6, 0.35, 0.65, 0.3, 0.7, 0.25, 0.75, 0.2, 0.8, 0.15, 0.85,
-];
-const DIAGRAM_MARGIN: f32 = 8.0;
-const EDGE_LABEL_GAPS_BESIDE_LINE: [f32; 4] = [6.0, 16.0, 28.0, 40.0];
-
-#[derive(Clone, Copy, Debug)]
-struct Area {
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-}
-
-impl Area {
-    fn around(center: (f32, f32), width: f32, height: f32) -> Self {
-        Self {
-            left: center.0 - width / 2.0,
-            top: center.1 - height / 2.0,
-            right: center.0 + width / 2.0,
-            bottom: center.1 + height / 2.0,
-        }
-    }
-
-    fn grown(self, by: f32) -> Self {
-        Self {
-            left: self.left - by,
-            top: self.top - by,
-            right: self.right + by,
-            bottom: self.bottom + by,
-        }
-    }
-
-    fn overlaps(&self, other: &Area) -> bool {
-        self.left < other.right
-            && other.left < self.right
-            && self.top < other.bottom
-            && other.top < self.bottom
-    }
-
-    fn crossed_by(&self, line: &[(f32, f32)]) -> bool {
-        line.windows(2).any(|ends| {
-            let (start, end) = (ends[0], ends[1]);
-            let (mut enters, mut leaves) = (0.0_f32, 1.0_f32);
-            for (delta, low, high) in [
-                (end.0 - start.0, self.left - start.0, self.right - start.0),
-                (end.1 - start.1, self.top - start.1, self.bottom - start.1),
-            ] {
-                if delta == 0.0 {
-                    if low > 0.0 || high < 0.0 {
-                        return false;
-                    }
-                } else {
-                    let (first, second) = (low / delta, high / delta);
-                    enters = enters.max(first.min(second));
-                    leaves = leaves.min(first.max(second));
-                }
-            }
-            enters <= leaves
-        })
-    }
-}
-
-/// The library moves a label off its own line without looking at what it lands on, often a node.
-fn place_flowchart_labels(layout: &mut mermaid_rs_renderer::Layout, font_size: f32) {
-    let text_scale = (font_size / EDGE_LABEL_MEASURED_AT).min(1.0);
-    let nodes: Vec<Area> = layout
-        .nodes
-        .values()
-        .filter(|node| !node.hidden)
-        .map(|node| {
-            Area {
-                left: node.x,
-                top: node.y,
-                right: node.x + node.width,
-                bottom: node.y + node.height,
-            }
-            .grown(EDGE_LABEL_CLEARANCE)
-        })
-        .collect();
-    let lines: Vec<Vec<(f32, f32)>> = layout
-        .edges
-        .iter()
-        .map(|edge| edge.points.clone())
-        .collect();
-    let mut placed: Vec<Area> = Vec::new();
-    for (index, edge) in layout.edges.iter_mut().enumerate() {
-        let (Some(label), Some(anchor)) = (edge.label.as_mut(), edge.label_anchor) else {
-            continue;
-        };
-        label.width *= text_scale;
-        let width = label.width + EDGE_LABEL_PADDING.0 * 2.0;
-        let height = label.height + EDGE_LABEL_PADDING.1 * 2.0;
-        let best = label_spots(&edge.points, width, height)
-            .into_iter()
-            .filter_map(|center| {
-                let area = Area::around(center, width, height);
-                // The drawing can only grow right and down, so a label may not start before it.
-                let blocked = area.left < DIAGRAM_MARGIN
-                    || area.top < DIAGRAM_MARGIN
-                    || nodes
-                        .iter()
-                        .chain(&placed)
-                        .any(|taken| area.overlaps(taken));
-                if blocked {
-                    return None;
-                }
-                let lines_covered = lines
-                    .iter()
-                    .enumerate()
-                    .filter(|(other, line)| *other != index && area.crossed_by(line))
-                    .count();
-                Some((lines_covered, center, area))
-            })
-            .min_by_key(|(lines_covered, _, _)| *lines_covered);
-        match best {
-            Some((_, center, area)) => {
-                edge.label_anchor = Some(center);
-                placed.push(area);
-            }
-            None => placed.push(Area::around(anchor, width, height)),
-        }
-    }
-    for label in &placed {
-        layout.width = layout.width.max(label.right + DIAGRAM_MARGIN);
-        layout.height = layout.height.max(label.bottom + DIAGRAM_MARGIN);
-    }
-}
-
-/// Spots for a label, best first: on its line near the middle, then beside the line.
-fn label_spots(line: &[(f32, f32)], width: f32, height: f32) -> Vec<(f32, f32)> {
-    let length: f32 = line.windows(2).map(|ends| distance(ends[0], ends[1])).sum();
-    if length <= 0.0 {
-        return Vec::new();
-    }
-    let on_line: Vec<((f32, f32), (f32, f32))> = EDGE_LABEL_LINE_FRACTIONS
-        .iter()
-        .filter_map(|fraction| point_along(line, length * fraction))
-        .collect();
-    let mut spots: Vec<(f32, f32)> = on_line.iter().map(|(point, _)| *point).collect();
-    for gap in EDGE_LABEL_GAPS_BESIDE_LINE {
-        for (point, direction) in &on_line {
-            let normal = (-direction.1, direction.0);
-            let reach = normal.0.abs() * width / 2.0 + normal.1.abs() * height / 2.0 + gap;
-            for side in [1.0, -1.0] {
-                spots.push((
-                    point.0 + normal.0 * reach * side,
-                    point.1 + normal.1 * reach * side,
-                ));
-            }
-        }
-    }
-    spots
-}
-
-fn point_along(line: &[(f32, f32)], mut travel: f32) -> Option<((f32, f32), (f32, f32))> {
-    for ends in line.windows(2) {
-        let (start, end) = (ends[0], ends[1]);
-        let segment = distance(start, end);
-        if segment <= 0.0 {
-            continue;
-        }
-        if travel <= segment {
-            let direction = ((end.0 - start.0) / segment, (end.1 - start.1) / segment);
-            let point = (
-                start.0 + direction.0 * travel,
-                start.1 + direction.1 * travel,
-            );
-            return Some((point, direction));
-        }
-        travel -= segment;
-    }
-    None
-}
-
-fn distance(from: (f32, f32), to: (f32, f32)) -> f32 {
-    (to.0 - from.0).hypot(to.1 - from.1)
-}
-
-fn diagram_keyword(source: &str) -> Option<&str> {
-    let mut lines = source
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .peekable();
-    if lines.next_if_eq(&"---").is_some() {
-        lines.by_ref().find(|line| *line == "---");
-    }
-    lines
-        .find(|line| !line.starts_with("%%"))
-        .and_then(|line| line.split_whitespace().next())
-}
-
-fn restyle(svg: String, palette: &Palette) -> String {
-    let canvas_fill = format!(" fill=\"{}\"", palette.canvas);
-    let node_fill = format!(" fill=\"{}\"", palette.node);
-    let border_stroke = format!(" stroke=\"{}\"", palette.border);
-    let mut out = String::with_capacity(svg.len());
-    let mut rest = svg.as_str();
-    while let Some(start) = rest.find('<') {
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let Some(end) = rest.find('>') else { break };
-        let tag = &rest[..=end];
-        rest = &rest[end + 1..];
-        if is_canvas(tag, palette) {
-            continue;
-        }
-        if tag.starts_with("<polygon ") && is_default_diamond(tag, palette) {
-            out.push_str(
-                &tag.replacen(&node_fill, &format!(" fill=\"{}\"", palette.accent_wash), 1)
-                    .replacen(
-                        &border_stroke,
-                        &format!(" stroke=\"{}\"", palette.accent_line),
-                        1,
-                    ),
-            );
-        } else if tag.starts_with("<rect ") {
-            let mut tag = tag.replacen(" rx=\"3\" ry=\"3\" ", " rx=\"8\" ry=\"8\" ", 1);
-            if tag.contains(&border_stroke) {
-                tag = tag.replacen(&canvas_fill, &node_fill, 1);
-            }
-            out.push_str(&tag);
-        } else if tag.starts_with("<line ") {
-            out.push_str(&tag.replacen(
-                " stroke=\"#E2E8F0\"",
-                &format!(" stroke=\"{}\"", palette.grid),
-                1,
-            ));
-        } else {
-            out.push_str(tag);
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn attributes(tag: &str) -> Vec<(&str, &str)> {
-    let parts: Vec<_> = tag.split('"').collect();
-    parts
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .filter_map(|[name, value]| {
-            let name = name.trim_end().strip_suffix('=')?;
-            Some((name.rsplit(' ').next()?, *value))
-        })
-        .collect()
-}
-
-fn is_canvas(tag: &str, palette: &Palette) -> bool {
-    if !tag.starts_with("<rect ") {
-        return false;
-    }
-    let mut fill = None;
-    for (name, value) in attributes(tag) {
-        match name {
-            "x" | "y" | "width" | "height" => {}
-            "fill" => fill = Some(value),
-            _ => return false,
-        }
-    }
-    fill == Some(palette.canvas.as_str())
-}
-
-fn is_default_diamond(tag: &str, palette: &Palette) -> bool {
-    let attributes = attributes(tag);
-    let get = |key: &str| {
-        attributes
-            .iter()
-            .find(|(name, _)| *name == key)
-            .map(|(_, value)| *value)
-    };
-    if get("fill") != Some(palette.node.as_str()) || get("stroke") != Some(palette.border.as_str())
+/// The view that shows a diagram draws the background, so the diagram itself stays transparent.
+fn without_canvas(mut svg: String) -> String {
+    const CANVAS_START: &str = "<g class=\"merman-theme-canvas\"";
+    const CANVAS_END: &str = "</g>";
+    if let Some(start) = svg.find(CANVAS_START)
+        && let Some(length) = svg[start..].find(CANVAS_END)
     {
-        return false;
+        svg.replace_range(start..start + length + CANVAS_END.len(), "");
     }
-    let Some(points) = get("points") else {
-        return false;
-    };
-    let points: Vec<(f32, f32)> = points
-        .split_whitespace()
-        .filter_map(|point| {
-            let (x, y) = point.split_once(',')?;
-            Some((x.parse().ok()?, y.parse().ok()?))
-        })
-        .collect();
-    let [top, right, bottom, left] = points[..] else {
-        return false;
-    };
-    (top.0 - bottom.0).abs() < 0.05
-        && (left.1 - right.1).abs() < 0.05
-        && left.0 < top.0
-        && top.0 < right.0
-        && top.1 < left.1
-        && left.1 < bottom.1
+    svg
+}
+
+/// Bold text is a little wider than the regular font it is measured with.
+const BOLD_WIDTH: f64 = 1.07;
+
+fn label_width_callback(
+    face: &ttf_parser::Face,
+) -> impl Fn(&str, &TextStyle) -> f64 + Send + Sync + 'static {
+    let units_per_em = f64::from(face.units_per_em()).max(1.);
+    let default_advance = units_per_em;
+    let mut advances = HashMap::new();
+    let subtables = face.tables().cmap.map(|cmap| cmap.subtables);
+    for subtable in subtables
+        .into_iter()
+        .flatten()
+        .filter(|table| table.is_unicode())
+    {
+        subtable.codepoints(|codepoint| {
+            if let Some(character) = char::from_u32(codepoint)
+                && let Some(advance) = face
+                    .glyph_index(character)
+                    .and_then(|glyph| face.glyph_hor_advance(glyph))
+            {
+                advances.insert(character, f64::from(advance));
+            }
+        });
+    }
+    move |text, style| {
+        let width: f64 = text
+            .chars()
+            .map(|character| advances.get(&character).copied().unwrap_or(default_advance))
+            .sum();
+        let is_bold = style.font_weight.as_deref().is_some_and(|weight| {
+            weight.starts_with("bold") || weight.parse::<u32>().is_ok_and(|weight| weight >= 600)
+        });
+        width / units_per_em * style.font_size * if is_bold { BOLD_WIDTH } else { 1. }
+    }
+}
+
+fn site_config(
+    theme: &DiagramTheme,
+) -> Result<merman::SourcePresentationConfig, serde_json::Error> {
+    let mut secure_keys = merman::default_site_config()
+        .as_value()
+        .get("secure")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    secure_keys.extend(["themeVariables", "fontSize"].map(serde_json::Value::from));
+    Ok(merman::SourcePresentationConfig::from_value(
+        serde_json::json!({
+            "look": "classic",
+            "secure": secure_keys,
+            "fontFamily": theme.font_family,
+            // HTML labels wrap, and the pipeline for resvg turns them into plain SVG text.
+            "htmlLabels": true,
+            "flowchart": {
+                "htmlLabels": true,
+                "padding": 14,
+                "wrappingWidth": 200,
+                "minNodeWidth": 0,
+            },
+            "state": { "wrappingWidth": 200, "minNodeWidth": 0 },
+        }),
+    ))
+}
+
+impl DiagramTheme {
+    fn selection(&self) -> anyhow::Result<ThemeSelection> {
+        let canvas = self.background.opaque();
+        let appearance = if canvas.luminance() < 0.5 {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        };
+        let accents = self.accents.map(|accent| accent.over(canvas).hex());
+        let border = self.node_border.over(canvas).hex();
+        let document = serde_json::json!({
+            "schema_version": 2,
+            "seed": {
+                "canvas": canvas.hex(),
+                "surface": self.node_fill.over(canvas).hex(),
+                "ink": self.text.over(canvas).hex(),
+                "accent": self.accent.over(canvas).hex(),
+                "warn": self.warning.over(canvas).hex(),
+                "danger": self.error.over(canvas).hex(),
+            },
+            "roles": {
+                "surface.node": self.node_fill.over(canvas).hex(),
+                "surface.container": self.text.with_alpha(0.03).over(canvas).hex(),
+                "stroke.border": border,
+                "text.primary": self.text.over(canvas).hex(),
+            },
+            "typography": {
+                "sans": [self.font_family, "sans-serif"],
+                "code_family": "sans",
+                "base_size_px": 14,
+                "title_weight": 600,
+            },
+            "form": { "edge_label_bg": "canvas" },
+            "appearances": {
+                (appearance.as_str()): {
+                    "data": { "ink": accents, "fill": accents, "fill_ink": "auto" },
+                },
+            },
+        });
+        let theme = ThemeCompiler::new()
+            .with_auto_fix_contrast(true)
+            .compile(&serde_json::from_value(document)?, Some(appearance))?;
+        Ok(ThemeSelection::compiled(theme))
+    }
 }
 
 pub trait RetainedBytes {
@@ -725,10 +501,15 @@ mod tests {
             font_family: "Helvetica".into(),
             background: rgb(0xf6f6f6),
             text: rgb(0x1f2328),
-            line: rgb(0x8c959f),
             node_fill: rgb(0xffffff),
             node_border: rgb(0xd0d7de),
             accent: rgb(0x0969da),
+            warning: rgb(0xd29922),
+            error: rgb(0xda3633),
+            accents: [
+                0x4493f8, 0x3fb950, 0xd29922, 0xdb6d28, 0xa371f7, 0xdb61a2, 0x39c5cf, 0xda3633,
+            ]
+            .map(rgb),
         }
     }
 
@@ -737,10 +518,15 @@ mod tests {
             font_family: "Helvetica".into(),
             background: rgb(0x1e1e1e),
             text: rgb(0xe6edf3),
-            line: rgb(0x7d8590),
             node_fill: rgb(0x2a2a2a),
             node_border: rgb(0x484f58),
             accent: rgb(0x4493f8),
+            warning: rgb(0xd29922),
+            error: rgb(0xda3633),
+            accents: [
+                0x4493f8, 0x3fb950, 0xd29922, 0xdb6d28, 0xa371f7, 0xdb61a2, 0x39c5cf, 0xda3633,
+            ]
+            .map(rgb),
         }
     }
 
@@ -748,63 +534,13 @@ mod tests {
     const SEQUENCE: &str = "sequenceDiagram\n    participant User\n    participant Server\n    User->>Server: Request\n    activate Server\n    Note right of Server: Thinking\n    Server-->>User: Response\n    deactivate Server";
 
     fn assert_renders(source: &str, theme: &DiagramTheme) -> RenderedDiagram {
-        let diagram = render(source, theme).expect("diagram should render");
+        let diagram = render(source, theme, None).expect("diagram should render");
         let svg = std::str::from_utf8(&diagram.svg).expect("svg should be utf-8");
         assert!(svg.starts_with("<svg") || svg.contains("<svg "));
         assert!(!svg.contains("<foreignObject"));
         assert!(diagram.width > 0.0 && diagram.height > 0.0);
-        assert_eq!(render(source, theme), Ok(diagram.clone()));
+        assert_eq!(render(source, theme, None), Ok(diagram.clone()));
         diagram
-    }
-
-    #[test]
-    fn edge_labels_stay_clear_of_nodes_and_each_other() {
-        let donations = "flowchart TD\n    Donor[Donor] -->|card, one-time or monthly| OC[Cheetah on Open Collective]\n    OC --> Host[Open Source Collective]\n    Host -->|keeps host fee| Fee[Host fee]\n    Host -->|holds the rest| Balance[Cheetah balance]\n    Maintainer[Maintainer] -->|submits expense| Balance\n    Balance -->|bank transfer via Wise| Bank[Pakistani bank account, PKR]\n";
-        let sideways = "flowchart LR\n    A[Client] -->|sends a long request| B[Server]\n    B -->|replies| C[Cache]\n    C -->|stores the answer| D[Disk]";
-        for source in [donations, sideways, FLOWCHART] {
-            let options = render_options(source, &Palette::new(&dark_theme()));
-            let layout = diagram_layout(source, &options).expect("diagram should lay out");
-            let nodes: Vec<Area> = layout
-                .nodes
-                .values()
-                .map(|node| Area {
-                    left: node.x,
-                    top: node.y,
-                    right: node.x + node.width,
-                    bottom: node.y + node.height,
-                })
-                .collect();
-            let labels: Vec<Area> = layout
-                .edges
-                .iter()
-                .filter_map(|edge| {
-                    let label = edge.label.as_ref()?;
-                    Some(Area::around(
-                        edge.label_anchor?,
-                        label.width + EDGE_LABEL_PADDING.0 * 2.0,
-                        label.height + EDGE_LABEL_PADDING.1 * 2.0,
-                    ))
-                })
-                .collect();
-            assert!(!labels.is_empty());
-            for (index, label) in labels.iter().enumerate() {
-                let inside = label.left >= 0.0
-                    && label.top >= 0.0
-                    && label.right <= layout.width
-                    && label.bottom <= layout.height;
-                assert!(inside, "{label:?} leaves the drawing in {source}");
-                assert!(
-                    !nodes.iter().any(|node| label.overlaps(node)),
-                    "{label:?} covers a node in {source}"
-                );
-                assert!(
-                    !labels[index + 1..]
-                        .iter()
-                        .any(|other| label.overlaps(other)),
-                    "{label:?} covers another label in {source}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -822,7 +558,6 @@ mod tests {
             let diagram = assert_renders(SEQUENCE, &theme);
             let svg = std::str::from_utf8(&diagram.svg).expect("svg should be utf-8");
             assert!(svg.contains("Request") && svg.contains("Response"));
-            assert!(svg.contains(&Palette::new(&theme).accent_wash));
         }
     }
 
@@ -830,70 +565,126 @@ mod tests {
     fn malformed_and_oversized_diagrams_are_rejected() {
         let theme = dark_theme();
         assert!(matches!(
-            render("this is not a diagram", &theme),
+            render("this is not a diagram", &theme, None),
             Err(RenderError::Invalid(_))
         ));
         assert_eq!(
-            render(&"x".repeat(MAX_SOURCE_BYTES + 1), &theme),
+            render(&"x".repeat(MAX_SOURCE_BYTES + 1), &theme, None),
             Err(RenderError::TooComplex)
         );
         assert_eq!(
-            render(&"A\n".repeat(MAX_SOURCE_LINES + 1), &theme),
+            render(&"A\n".repeat(MAX_SOURCE_LINES + 1), &theme, None),
             Err(RenderError::TooComplex)
         );
         assert_eq!(
             render(
                 &format!("flowchart LR\n{}", "A;".repeat(MAX_SOURCE_TOKENS)),
-                &theme
+                &theme,
+                None
             ),
             Err(RenderError::TooComplex)
         );
-        assert!(render("flowchart TD\nA[Hola<br/>mundo] --> B[Fin]", &theme).is_ok());
+        assert!(render("flowchart TD\nA[Hola<br/>mundo] --> B[Fin]", &theme, None).is_ok());
     }
 
     #[test]
-    fn diagrams_take_theme_style_and_keep_explicit_colors() {
+    fn diagrams_take_theme_colors_and_keep_explicit_ones() {
         for theme in [light_theme(), dark_theme()] {
-            let palette = Palette::new(&theme);
-            let diagram = render(
-                "flowchart TD\nA[Start] --> B{Ready?}\nB --> C[End]\nB --> D{Other}\nstyle D fill:#dbeafe,stroke:#2563eb",
+            let diagram = assert_renders(
+                "flowchart TD\nA[Start] --> B{Ready?}\nstyle B fill:#dbeafe,stroke:#2563eb",
                 &theme,
-            )
-            .expect("diagram should render");
+            );
             let svg = std::str::from_utf8(&diagram.svg).expect("svg should be utf-8");
-            assert!(!svg.contains(&format!("fill=\"{}\"/>", palette.canvas)));
-            assert!(svg.contains(" rx=\"8\" ry=\"8\" "));
-            assert!(!svg.contains(" rx=\"3\" ry=\"3\" "));
-            let diamonds = svg.matches("<polygon ").count();
-            let accented = svg
-                .matches(&format!(
-                    "fill=\"{}\" stroke=\"{}\"",
-                    palette.accent_wash, palette.accent_line
-                ))
-                .count();
-            assert!(diamonds >= 2);
-            assert_eq!(accented, 1, "only the default-colored decision is tinted");
-            assert!(svg.contains("fill=\"#dbeafe\" stroke=\"#2563eb\""));
-
-            let gantt = render(
-                "%% plan\ngantt\ndateFormat YYYY-MM-DD\nsection A\nTask :2026-09-08, 2d",
-                &theme,
-            )
-            .expect("gantt should render");
-            let gantt = std::str::from_utf8(&gantt.svg).expect("svg should be utf-8");
-            assert!(!gantt.contains("#E2E8F0"));
+            assert!(svg.contains(&theme.text.hex().to_uppercase()));
+            assert!(!svg.contains("merman-theme-canvas"));
+            assert!(svg.contains("#dbeafe") && svg.contains("#2563eb"));
         }
     }
 
     #[test]
-    fn diagram_keyword_skips_front_matter_and_comments() {
-        assert_eq!(diagram_keyword("gantt\n  title X"), Some("gantt"));
-        assert_eq!(
-            diagram_keyword("---\ntitle: Plan\n---\n%% note\n\n gantt"),
-            Some("gantt")
-        );
-        assert_eq!(diagram_keyword("flowchart LR; A-->B"), Some("flowchart"));
-        assert_eq!(diagram_keyword("  \n%% only"), None);
+    fn every_kind_of_diagram_shows_its_text() {
+        let diagrams: [(&str, &[&str]); 12] = [
+            (
+                "sequenceDiagram\nAlice->>Bob: Hello\nloop Every minute\nBob-->>Alice: Hi\nend",
+                &["Alice", "Hello", "loop", "Every minute"],
+            ),
+            (
+                "classDiagram\nAnimal <|-- Duck\nAnimal \"1\" --> \"*\" Food : eats",
+                &["Animal", "Duck", "eats", ">1<", ">*<"],
+            ),
+            (
+                "erDiagram\nCUSTOMER ||--o{ ORDER : places\nCUSTOMER {\nstring name\nint id PK\n}",
+                &["CUSTOMER", "places", "string", "name", "PK"],
+            ),
+            (
+                "stateDiagram-v2\n[*] --> Still\nStill --> Moving : go",
+                &["Still", "go"],
+            ),
+            (
+                "gantt\ndateFormat YYYY-MM-DD\nsection First\nTask one :a1, 2026-01-01, 10d",
+                &["First", "Task one"],
+            ),
+            (
+                "pie title Pets\n\"Dogs\" : 80\n\"Cats\" : 20",
+                &["Dogs", "80%"],
+            ),
+            (
+                "gitGraph\ncommit\nbranch develop\ncommit",
+                &["main", "develop"],
+            ),
+            ("mindmap\nroot((Center))\n  Leaf", &["Center", "Leaf"]),
+            (
+                "timeline\ntitle History\n2004 : Google",
+                &["2004", "Google"],
+            ),
+            (
+                "packet-beta\n0-15: \"Source Port\"\n16-31: \"Destination\"",
+                &["Source Port", "Destination"],
+            ),
+            ("kanban\n  Todo\n    [Write docs]", &["Todo", "Write docs"]),
+            (
+                "xychart-beta\ntitle \"Sales\"\nx-axis [jan, feb]\nbar [3, 6]",
+                &["Sales", "jan"],
+            ),
+        ];
+        let text_of = |svg: &str| -> String {
+            let mut text = String::new();
+            for part in svg.split('<').skip(1) {
+                if let Some((_, content)) = part.split_once('>') {
+                    text.push_str(content);
+                }
+            }
+            text
+        };
+        for (source, expected) in diagrams {
+            let diagram = assert_renders(source, &dark_theme());
+            let svg = std::str::from_utf8(&diagram.svg).expect("svg should be utf-8");
+            let text = text_of(svg).replace(char::is_whitespace, "");
+            for expected in expected {
+                let found = if expected.starts_with('>') {
+                    svg.contains(expected)
+                } else {
+                    text.contains(&expected.replace(' ', ""))
+                };
+                assert!(found, "{expected} is missing from {source}: {svg}");
+            }
+        }
+    }
+
+    #[test]
+    fn labels_are_measured_with_the_given_font() {
+        let font = include_bytes!("../../../assets/fonts/inter/Inter-Regular.ttf");
+        let width = |label: &str| {
+            render(
+                &format!("flowchart TD\nA[{label}]"),
+                &light_theme(),
+                Some(font),
+            )
+            .expect("diagram should render")
+            .width
+        };
+        assert!(width("WWWWWWWWWW") > width("iiiiiiiiii") * 1.5);
+        assert!(render("flowchart TD\nA[ok]", &light_theme(), Some(b"not a font")).is_ok());
     }
 
     #[derive(Clone, Debug, PartialEq)]
