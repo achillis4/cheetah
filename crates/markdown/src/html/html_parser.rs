@@ -520,11 +520,7 @@ fn parse_table_column(source_range: Range<usize>, node: &Node) -> Option<ParsedH
                         "right" => Some(Alignment::Right),
                         _ => None,
                     })
-                    .unwrap_or(if is_header {
-                        Alignment::Center
-                    } else {
-                        Alignment::None
-                    }),
+                    .unwrap_or(Alignment::None),
             })
         }
         _ => None,
@@ -868,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_html_table_th_defaults_to_center() {
+    fn parses_html_table_without_alignment() {
         let html = "<table><thead><tr><th>H1</th><th>H2</th></tr></thead><tbody><tr><td>a</td><td>b</td></tr></tbody></table>";
         let parsed = parse_html_block(html, 0..html.len()).unwrap();
 
@@ -879,7 +875,7 @@ mod tests {
         assert_eq!(table.header.len(), 1);
         for column in &table.header[0].columns {
             assert!(column.is_header);
-            assert_eq!(column.alignment, Alignment::Center);
+            assert_eq!(column.alignment, Alignment::None);
         }
 
         for column in &table.body[0].columns {

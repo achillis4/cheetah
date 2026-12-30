@@ -25,6 +25,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Load large diffs faster on Linux computers without a graphics card.
 - Load a long commit history in the Graph section in pages, as you scroll.
 - Draw every type of Mermaid diagram correctly, including symbols and labels that were missing.
+- Show lists, tables and headings in the Markdown preview with the spacing and lines that VS Code uses.
 - Free memory after closing a Git diff on Linux.
 
 ## 1.8.1 - 2026-12-22

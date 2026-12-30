@@ -113,8 +113,13 @@ pub struct MarkdownStyle {
     pub paragraph_line_height: DefiniteLength,
     /// Bottom margin of top-level lists only
     pub list_spacing: Pixels,
+    /// Width of the column that list markers are right-aligned in. Such lists sit closer together
+    /// and use a different bullet at each depth. Without it, markers follow a small indent.
+    pub list_marker_width: Option<Pixels>,
     /// Horizontal (`x`) and vertical (`y`) padding of table cells
     pub table_cell_padding: Point<Pixels>,
+    /// Draws only lines between table rows, instead of a box around every cell
+    pub table_row_lines_only: bool,
     pub height_is_multiple_of_line_height: bool,
     pub prevent_mouse_interaction: bool,
     pub table_columns_min_size: bool,
@@ -144,7 +149,9 @@ impl Default for MarkdownStyle {
             paragraph_spacing: px(8.),
             paragraph_line_height: rems(1.3).into(),
             list_spacing: px(0.),
+            list_marker_width: None,
             table_cell_padding: point(px(4.), px(2.)),
+            table_row_lines_only: false,
             height_is_multiple_of_line_height: false,
             prevent_mouse_interaction: false,
             table_columns_min_size: false,
@@ -314,8 +321,10 @@ impl MarkdownStyle {
         self.base_text_style.line_height = relative(1.5);
         self.paragraph_spacing = px(16.);
         self.paragraph_line_height = relative(1.5);
-        self.list_spacing = px(12.);
-        self.table_cell_padding = point(px(10.), px(4.));
+        self.list_spacing = px(10.);
+        self.list_marker_width = Some(px(40.));
+        self.table_cell_padding = point(px(10.), px(5.));
+        self.table_row_lines_only = true;
 
         self.inline_code.color = Some(colors.text);
         self.inline_code.font_size = Some(rems(0.875).into());
@@ -340,7 +349,7 @@ impl MarkdownStyle {
 
         self.heading.text.color = Some(colors.text);
         self.heading.margin.top = Some(Length::Definite(px(24.).into()));
-        self.heading.margin.bottom = Some(Length::Definite(px(12.).into()));
+        self.heading.margin.bottom = Some(Length::Definite(px(16.).into()));
 
         let heading_text_style = |font_size: Rems| TextStyleRefinement {
             font_size: Some(font_size.into()),
@@ -349,9 +358,9 @@ impl MarkdownStyle {
             ..Default::default()
         };
         self.heading_level_styles = Some(HeadingLevelStyles {
-            h1: Some(heading_text_style(rems(1.75))),
-            h2: Some(heading_text_style(rems(1.4))),
-            h3: Some(heading_text_style(rems(1.2))),
+            h1: Some(heading_text_style(rems(2.0))),
+            h2: Some(heading_text_style(rems(1.5))),
+            h3: Some(heading_text_style(rems(1.25))),
             h4: Some(heading_text_style(rems(1.0))),
             h5: Some(heading_text_style(rems(0.875))),
             h6: Some(TextStyleRefinement {
@@ -1753,8 +1762,13 @@ impl MarkdownElement {
     ) {
         let align = text_align_override.unwrap_or(self.style.base_text_style.text_align);
         let mut paragraph = div().when(!self.style.height_is_multiple_of_line_height, |el| {
-            el.mb(self.style.paragraph_spacing)
-                .line_height(self.style.paragraph_line_height)
+            let is_in_list = self.style.list_marker_width.is_some() && builder.list_depth > 0;
+            el.mb(if is_in_list {
+                self.style.list_spacing
+            } else {
+                self.style.paragraph_spacing
+            })
+            .line_height(self.style.paragraph_line_height)
         });
 
         paragraph = match align {
@@ -1876,6 +1890,45 @@ impl MarkdownElement {
         builder.pop_text_style();
     }
 
+    fn style_table<E: Styled>(&self, table: E, cx: &App) -> E {
+        if self.style.table_row_lines_only {
+            table.mb(self.style.paragraph_spacing)
+        } else {
+            table
+                .mb_2()
+                .border(px(1.5))
+                .border_color(cx.theme().colors().border)
+                .rounded_sm()
+        }
+    }
+
+    fn style_table_cell(
+        &self,
+        cell: Div,
+        row_index: usize,
+        column_index: usize,
+        is_header: bool,
+        cx: &App,
+    ) -> Div {
+        let colors = cx.theme().colors();
+        if self.style.table_row_lines_only {
+            return cell
+                .when(is_header, |this| {
+                    this.border_b_1().border_color(colors.text_muted)
+                })
+                .when(!is_header && row_index > 0, |this| {
+                    this.border_t_1().border_color(self.style.rule_color)
+                });
+        }
+        cell.when(column_index > 0, |this| this.border_l_1())
+            .when(row_index > 0, |this| this.border_t_1())
+            .border_color(colors.border)
+            .when(is_header, |this| this.bg(colors.title_bar_background))
+            .when(!is_header && row_index % 2 == 1, |this| {
+                this.bg(colors.panel_background)
+            })
+    }
+
     fn push_metadata_block(
         &self,
         builder: &mut MarkdownElementBuilder,
@@ -1984,6 +2037,28 @@ impl MarkdownElement {
         builder.pop_div();
     }
 
+    fn push_markdown_list(
+        &self,
+        builder: &mut MarkdownElementBuilder,
+        range: &Range<usize>,
+        markdown_end: usize,
+    ) {
+        builder.list_depth += 1;
+        let is_top_level = builder.list_depth == 1;
+        builder.push_div(
+            div()
+                .when(self.style.list_marker_width.is_none(), |this| this.pl_2p5())
+                .when(is_top_level, |this| this.mb(self.style.list_spacing)),
+            range,
+            markdown_end,
+        );
+    }
+
+    fn pop_markdown_list(&self, builder: &mut MarkdownElementBuilder) {
+        builder.list_depth = builder.list_depth.saturating_sub(1);
+        builder.pop_div();
+    }
+
     fn push_markdown_list_item(
         &self,
         builder: &mut MarkdownElementBuilder,
@@ -1991,16 +2066,29 @@ impl MarkdownElement {
         range: &Range<usize>,
         markdown_end: usize,
     ) {
+        let marker = match self.style.list_marker_width {
+            Some(width) => div()
+                .debug_selector(|| "markdown_list_marker".into())
+                .flex()
+                .flex_none()
+                .justify_end()
+                .w(width)
+                .pr_2()
+                .child(bullet)
+                .into_any_element(),
+            None => bullet,
+        };
         builder.push_div(
             div()
                 .when(!self.style.height_is_multiple_of_line_height, |el| {
-                    el.mb_1()
-                        .gap_1()
-                        .line_height(self.style.paragraph_line_height)
+                    el.when(self.style.list_marker_width.is_none(), |el| {
+                        el.mb_1().gap_1()
+                    })
+                    .line_height(self.style.paragraph_line_height)
                 })
                 .h_flex()
                 .items_start()
-                .child(bullet),
+                .child(marker),
             range,
             markdown_end,
         );
@@ -2596,9 +2684,12 @@ impl Element for MarkdownElement {
                                     builder.push_code_block(language);
                                     builder.push_div(code_block, range, markdown_end);
                                 }
-                                (CodeBlockRenderer::Custom {
-                                    render, hide_body, ..
-                                }, _) => {
+                                (
+                                    CodeBlockRenderer::Custom {
+                                        render, hide_body, ..
+                                    },
+                                    _,
+                                ) => {
                                     let parent_container = render(
                                         kind,
                                         &parsed_markdown,
@@ -2649,14 +2740,7 @@ impl Element for MarkdownElement {
                         }
                         MarkdownTag::List(bullet_index) => {
                             builder.push_list(*bullet_index);
-                            let is_top_level = builder.list_stack.len() == 1;
-                            builder.push_div(
-                                div()
-                                    .pl_2p5()
-                                    .when(is_top_level, |this| this.mb(self.style.list_spacing)),
-                                range,
-                                markdown_end,
-                            );
+                            self.push_markdown_list(&mut builder, range, markdown_end);
                         }
                         MarkdownTag::Item => {
                             let bullet = if let Some((task_range, checked)) =
@@ -2694,7 +2778,12 @@ impl Element for MarkdownElement {
                             } else if let Some(bullet_index) = builder.next_bullet_index() {
                                 div().child(format!("{}.", bullet_index)).into_any_element()
                             } else {
-                                div().child("•").into_any_element()
+                                let depth = if self.style.list_marker_width.is_some() {
+                                    builder.list_depth.saturating_sub(1)
+                                } else {
+                                    0
+                                };
+                                div().child(list_bullet(depth)).into_any_element()
                             };
                             self.push_markdown_list_item(&mut builder, bullet, range, markdown_end);
                         }
@@ -2809,10 +2898,7 @@ impl Element for MarkdownElement {
                                     .when(!self.style.table_columns_min_size, |this| {
                                         this.grid_cols_max_content(column_count as u16)
                                     })
-                                    .mb_2()
-                                    .border(px(1.5))
-                                    .border_color(cx.theme().colors().border)
-                                    .rounded_sm()
+                                    .map(|this| self.style_table(this, cx))
                                     .restrict_scroll_to_axis()
                                     .custom_scrollbars(
                                         Scrollbars::new(ScrollAxes::Horizontal)
@@ -2856,16 +2942,10 @@ impl Element for MarkdownElement {
                                 .flex()
                                 .flex_col()
                                 .h_full()
-                                .when(col_index > 0, |this| this.border_l_1())
-                                .when(row_index > 0, |this| this.border_t_1())
-                                .border_color(cx.theme().colors().border)
                                 .px(self.style.table_cell_padding.x)
                                 .py(self.style.table_cell_padding.y)
-                                .when(is_header, |this| {
-                                    this.bg(cx.theme().colors().title_bar_background)
-                                })
-                                .when(!is_header && row_index % 2 == 1, |this| {
-                                    this.bg(cx.theme().colors().panel_background)
+                                .map(|this| {
+                                    self.style_table_cell(this, row_index, col_index, is_header, cx)
                                 });
 
                             cell_div = match alignment {
@@ -2987,7 +3067,7 @@ impl Element for MarkdownElement {
                     MarkdownTagEnd::HtmlBlock => builder.pop_div(),
                     MarkdownTagEnd::List(_) => {
                         builder.pop_list();
-                        builder.pop_div();
+                        self.pop_markdown_list(&mut builder);
                     }
                     MarkdownTagEnd::Item => {
                         self.pop_markdown_list_item(&mut builder);
@@ -3500,10 +3580,15 @@ impl TableState {
         if self.alignments.is_empty() {
             return None;
         }
-        if self.in_head {
-            return Some(Alignment::Center);
-        }
         self.alignments.get(self.col_index).copied()
+    }
+}
+
+fn list_bullet(depth: usize) -> &'static str {
+    match depth {
+        0 => "•",
+        1 => "◦",
+        _ => "▪",
     }
 }
 
@@ -3555,6 +3640,8 @@ struct MarkdownElementBuilder {
     code_block_stack: Vec<Option<Arc<Language>>>,
     link_depth: usize,
     list_stack: Vec<ListStackEntry>,
+    /// Counts HTML lists too, which `list_stack` doesn't hold
+    list_depth: usize,
     table: TableState,
     syntax_theme: Arc<SyntaxTheme>,
     highlights: MarkdownHighlights,
@@ -3678,6 +3765,7 @@ impl MarkdownElementBuilder {
             code_block_stack: Vec::new(),
             link_depth: 0,
             list_stack: Vec::new(),
+            list_depth: 0,
             table: TableState::default(),
             syntax_theme,
             highlights,
@@ -6644,7 +6732,7 @@ mod tests {
     }
 
     #[test]
-    fn test_table_state_current_cell_alignment_centers_headers() {
+    fn test_table_headers_follow_their_columns_alignment() {
         let mut table = TableState::default();
         table.start(
             vec![Alignment::Left, Alignment::Right, Alignment::None],
@@ -6652,8 +6740,8 @@ mod tests {
         );
 
         table.start_head();
-        for _ in 0..3 {
-            assert_eq!(table.current_cell_alignment(), Some(Alignment::Center));
+        for alignment in [Alignment::Left, Alignment::Right, Alignment::None] {
+            assert_eq!(table.current_cell_alignment(), Some(alignment));
             table.end_cell();
         }
 
@@ -7686,6 +7774,48 @@ mod tests {
             assert!(markdown.context_menu_selected_markdown().is_none());
             assert!(markdown.context_menu_selected_text().is_none());
         });
+    }
+
+    #[gpui::test]
+    fn test_preview_lists_indent_like_a_browser(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let markdown = cx.new(|cx| {
+            Markdown::new(
+                "- one\n- two\n  - nested\n\n<ul><li>html</li></ul>".into(),
+                None,
+                None,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let (rendered, _) = cx.draw(
+            Default::default(),
+            size(px(600.0), px(600.0)),
+            |window, cx| {
+                let style = MarkdownStyle::themed(MarkdownFont::Preview, window, cx);
+                MarkdownElement::new(markdown, style)
+            },
+        );
+        let bounds = rendered
+            .text
+            .lines
+            .iter()
+            .take(3)
+            .map(|line| line.layout.bounds())
+            .collect::<Vec<_>>();
+        let [one, two, nested] = bounds.as_slice() else {
+            panic!("expected three items, found {}", bounds.len());
+        };
+        assert_eq!(one.left(), px(40.));
+        assert_eq!(nested.left(), px(80.));
+        assert_eq!(two.top(), one.bottom(), "items of a tight list have no gap");
+        assert_eq!(nested.top(), two.bottom());
+    }
+
+    #[test]
+    fn test_bullets_differ_by_depth() {
+        assert_eq!([0, 1, 2, 7].map(list_bullet), ["•", "◦", "▪", "▪"]);
     }
 
     #[gpui::test]
