@@ -2,7 +2,7 @@
 
 All notable user-facing changes to Cheetah are listed here, newest first. Versions up to 1.8.1 were released as Wu.
 
-## Unreleased
+## 1.9.1 - 2026-12-30
 
 - Fix the file tree being covered when the Outline and Timeline sections are both open.
 - Fix unreadable branch labels on yellow and other bright colors in the Graph.
