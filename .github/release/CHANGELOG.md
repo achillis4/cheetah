@@ -9,6 +9,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Fix `cheetah` refusing several `ssh://` paths on the same host in one command.
 - Use less memory and CPU for open files in a git repository: the committed version is parsed only when its deleted lines are shown.
 - Open a diff of many files with a third less memory and CPU: the committed version of each file is parsed only once the file is on screen.
+- Use about half the memory with many tabs open: a file is parsed once its tab is shown, not when it opens in the background.
 
 ## 1.9.0 - 2026-12-29
 

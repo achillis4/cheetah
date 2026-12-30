@@ -35586,6 +35586,80 @@ async fn test_clearing_bookmark_store_notifies_editor(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_background_tabs_parse_once_shown(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/a"),
+        json!({
+            "one.rs": "fn one() {}\n",
+            "two.rs": "fn two() {}\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/a").as_ref()], cx).await;
+    project.read_with(cx, |project, _| project.languages().add(rust_lang()));
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let mut cx = VisualTestContext::from_window(*window, cx);
+    let workspace = window
+        .read_with(&mut cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+    let worktree_id = workspace.update_in(&mut cx, |workspace, _, cx| {
+        workspace.project().update(cx, |project, cx| {
+            project.worktrees(cx).next().unwrap().read(cx).id()
+        })
+    });
+
+    let mut editors = Vec::new();
+    for (name, activate) in [("two.rs", true), ("one.rs", false)] {
+        let editor = workspace
+            .update_in(&mut cx, |workspace, window, cx| {
+                workspace.open_path_preview(
+                    (worktree_id, rel_path(name)),
+                    None,
+                    activate,
+                    false,
+                    activate,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        editors.push(editor);
+        cx.run_until_parked();
+    }
+    editors.reverse();
+
+    let syntax_layers = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+        editor.update(cx, |editor, cx| {
+            let buffer = editor.buffer().read(cx).as_singleton().unwrap();
+            let buffer = buffer.read(cx);
+            assert_eq!(
+                buffer.language().map(|language| language.name()),
+                Some("Rust".into())
+            );
+            buffer.snapshot().syntax_layers().count()
+        })
+    };
+    assert_eq!(
+        syntax_layers(&editors[0], &mut cx),
+        0,
+        "a tab in the background is not parsed"
+    );
+    assert_eq!(syntax_layers(&editors[1], &mut cx), 1);
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.activate_item(&editors[0], true, true, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(syntax_layers(&editors[0], &mut cx), 1);
+}
+
+#[gpui::test]
 async fn test_clear_bookmarks_action_repaints_workspace_editor(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
