@@ -14,9 +14,9 @@ use git::{
     repository::{
         AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOptions,
         CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE,
-        GitRepository, GitRepositoryCheckpoint, InitialGraphCommitData, LogOrder, LogSource,
-        MergeOutcome, PushOptions, RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs,
-        Worktree, commit_hash_search_query,
+        GitRepository, GitRepositoryCheckpoint, InitialGraphCommitData, LogOrder, LogPage,
+        LogSource, MergeOutcome, PushOptions, RefEdit, Remote, RepoPath, ResetMode,
+        SearchCommitArgs, Worktree, commit_hash_search_query,
     },
     stash::GitStash,
     status::{
@@ -1716,6 +1716,7 @@ impl GitRepository for FakeGitRepository {
         &self,
         _log_source: LogSource,
         _log_order: LogOrder,
+        page: LogPage,
         request_tx: Sender<Vec<Arc<InitialGraphCommitData>>>,
     ) -> BoxFuture<'_, Result<()>> {
         let fs = self.fs.clone();
@@ -1733,7 +1734,11 @@ impl GitRepository for FakeGitRepository {
                 anyhow::bail!("{}", error);
             }
 
-            for chunk in graph_commits.chunks(GRAPH_CHUNK_SIZE) {
+            let start = page.skip.min(graph_commits.len());
+            let end = page.max_count.map_or(graph_commits.len(), |max_count| {
+                (start + max_count).min(graph_commits.len())
+            });
+            for chunk in graph_commits[start..end].chunks(GRAPH_CHUNK_SIZE) {
                 request_tx.send(chunk.to_vec()).await.ok();
             }
             Ok(())

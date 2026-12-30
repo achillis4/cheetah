@@ -16,7 +16,10 @@ use fs::{FakeFs, Fs};
 use futures::FutureExt as _;
 use git::{
     Oid,
-    repository::{CommitData, GitCommitTemplate, RepoPath, Worktree as GitWorktree},
+    repository::{
+        CommitData, GitCommitTemplate, InitialGraphCommitData, LogOrder, LogSource, RepoPath,
+        Worktree as GitWorktree,
+    },
 };
 use gpui::{
     AppContext as _, Entity, ImageSource, IntoElement as _, SharedString, TestAppContext,
@@ -3928,6 +3931,76 @@ async fn test_add_path_to_git_info_exclude_in_remote_linked_worktree(
             .is_none(),
         "the action should not create a worktree-specific info/exclude"
     );
+}
+
+#[gpui::test]
+async fn test_remote_git_history_in_pages(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree("/code", json!({ "project1": { ".git": {} } }))
+        .await;
+    let commits = (1..=2500)
+        .map(|index| {
+            Arc::new(InitialGraphCommitData {
+                sha: format!("{index:040x}").parse().unwrap(),
+                parents: Default::default(),
+                ref_names: Vec::new(),
+            })
+        })
+        .collect::<Vec<_>>();
+    fs.set_graph_commits(Path::new("/code/project1/.git"), commits.clone());
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree("/code/project1", true, cx)
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+    let repository = project.read_with(cx, |project, cx| {
+        project.active_repository(cx).expect("no repository")
+    });
+
+    for (count, expected) in [(10, 10), (1500, 1500), (1500, 1500), (4000, 2500)] {
+        for is_loaded in [false, true] {
+            repository.update(cx, |repository, cx| {
+                let response =
+                    repository.first_graph_data(LogSource::All, LogOrder::DateOrder, count, cx);
+                if is_loaded {
+                    assert!(!response.is_loading);
+                    assert_eq!(response.error, None);
+                    assert_eq!(response.has_more, expected < commits.len());
+                    assert!(
+                        response
+                            .commits
+                            .iter()
+                            .map(|commit| commit.sha)
+                            .eq(commits[..expected].iter().map(|commit| commit.sha))
+                    );
+                }
+            });
+            cx.executor().run_until_parked();
+        }
+    }
+
+    // Asking for everything while a page is still loading continues after that page.
+    repository.update(cx, |repository, cx| {
+        let source = LogSource::Branch("main".into());
+        repository.first_graph_data(source.clone(), LogOrder::DateOrder, 10, cx);
+        repository.graph_data(source, LogOrder::DateOrder, 0..usize::MAX, cx);
+    });
+    cx.executor().run_until_parked();
+    repository.update(cx, |repository, cx| {
+        let response = repository.graph_data(
+            LogSource::Branch("main".into()),
+            LogOrder::DateOrder,
+            0..usize::MAX,
+            cx,
+        );
+        assert!(!response.is_loading);
+        assert!(!response.has_more);
+        assert_eq!(response.commits.len(), commits.len());
+    });
 }
 
 #[gpui::test]

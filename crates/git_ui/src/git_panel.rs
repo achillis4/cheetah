@@ -757,6 +757,11 @@ enum HistoryRowKey {
     FilesStatus(Oid),
 }
 
+/// Reading and drawing a long history takes a while, and few people scroll to its end.
+const HISTORY_PAGE_SIZE: usize = 1000;
+/// More of the history is loaded once this many rows are left below the visible ones.
+const HISTORY_LOAD_MARGIN: usize = 200;
+
 struct HistoryAnchor {
     focused: Option<HistoryRowKey>,
     scroll_top: Option<(HistoryRowKey, Pixels)>,
@@ -1620,6 +1625,8 @@ pub struct GitPanel {
     history_context_menu_commit: Option<Oid>,
     history_selection: Option<(Oid, Oid)>,
     commit_history: CommitHistory,
+    history_limit: usize,
+    history_has_more: bool,
     focused_history_entry: Option<usize>,
     history_keyboard_nav: bool,
     _commit_message_buffer_subscription: Option<Subscription>,
@@ -1945,6 +1952,8 @@ impl GitPanel {
                 history_context_menu_commit: None,
                 history_selection: None,
                 commit_history: CommitHistory::Loading,
+                history_limit: HISTORY_PAGE_SIZE,
+                history_has_more: false,
                 focused_history_entry: None,
                 history_keyboard_nav: false,
                 _commit_message_buffer_subscription: None,
@@ -8587,11 +8596,12 @@ impl GitPanel {
             return;
         };
         let log_order = LogOrder::DateOrder;
+        let count = self.history_count(active_repository, cx);
 
         // Kick off the git log fetch so data is ready when the user expands the graph.
-        // graph_data() is idempotent — if already loading/loaded, this is a no-op.
+        // first_graph_data() is idempotent — if already loading/loaded, this is a no-op.
         active_repository.update(cx, |repository, cx| {
-            repository.graph_data(log_source, log_order, 0..0, cx);
+            repository.first_graph_data(log_source, log_order, count, cx);
         });
     }
 
@@ -8625,6 +8635,26 @@ impl GitPanel {
         self.fetch_commit_history_entries(cx);
     }
 
+    /// Commits that are only on one side of the upstream always count on top of the limit, so
+    /// that the current commit is loaded even when the upstream is far ahead.
+    fn history_count(&self, repository: &Entity<Repository>, cx: &App) -> usize {
+        let one_sided = Self::tracked_upstream(repository.read(cx)).map_or(0, |(_, status)| {
+            status.ahead as usize + status.behind as usize
+        });
+        self.history_limit + one_sided
+    }
+
+    fn load_more_history(&mut self, cx: &mut Context<Self>) {
+        let loaded = self.commit_history_entries().len();
+        if !self.history_has_more || self.history_limit > loaded {
+            return;
+        }
+        // Each page is as long as everything before it, so that the work of rebuilding the list
+        // stays in proportion to its length.
+        self.history_limit = loaded * 2;
+        self.fetch_commit_history_entries(cx);
+    }
+
     fn fetch_commit_history_entries(&mut self, cx: &mut Context<Self>) {
         let Some(active_repository) = self.active_repository.clone() else {
             return;
@@ -8642,7 +8672,8 @@ impl GitPanel {
             }
             _ => None,
         };
-        let current_entry_count = self.commit_history_entries().len();
+        let is_showing_commits = !self.commit_history_entries().is_empty();
+        let count = self.history_count(&active_repository, cx);
         let graph_style =
             GitPanelSettings::get_global(cx).history_style == GitPanelHistoryStyle::Graph;
         let history_graph = self.history_graph.clone();
@@ -8659,18 +8690,17 @@ impl GitPanel {
                     .or_else(|| ref_name.strip_prefix("refs/heads/"))
                     .map_or_else(|| ref_name.clone(), |name| name.to_string().into())
             });
-            let response = repository.graph_data(log_source, log_order, 0..usize::MAX, cx);
-            // A reload can briefly report fewer commits than are shown; keep the shown ones.
-            let shrunk = response.is_loading
-                && response.error.is_none()
-                && response.commits.len() < current_entry_count;
+            let response = repository.first_graph_data(log_source, log_order, count, cx);
+            // Keep the shown commits until all that were asked for have arrived.
+            if response.is_loading && response.error.is_none() && is_showing_commits {
+                return (None, None);
+            }
             let sync = Rc::new(HistorySync::new(
                 response.commits,
                 head,
                 upstream.as_deref(),
             ));
             let rebuild_graph = graph_style
-                && !shrunk
                 && history_graph.needs_rebuild(
                     response.commits,
                     current_branch.as_deref(),
@@ -8686,23 +8716,28 @@ impl GitPanel {
                     branch_list,
                 )
             });
-            let update = (!shrunk).then(|| {
-                let entries: Rc<[CommitHistoryEntry]> = response
-                    .commits
-                    .iter()
-                    .map(CommitHistoryEntry::from)
-                    .collect();
-                (entries, sync, response.is_loading, response.error)
-            });
-            (update, graph)
+            let entries: Rc<[CommitHistoryEntry]> = response
+                .commits
+                .iter()
+                .map(CommitHistoryEntry::from)
+                .collect();
+            let update = (
+                entries,
+                sync,
+                response.is_loading,
+                response.has_more,
+                response.error,
+            );
+            (Some(update), graph)
         });
         if let Some(graph) = graph {
             self.history_graph = Rc::new(graph);
             cx.notify();
         }
-        let Some((entries, sync, is_loading, error)) = update else {
+        let Some((entries, sync, is_loading, has_more, error)) = update else {
             return;
         };
+        self.history_has_more = has_more;
         if self.history_sync != sync {
             self.history_sync = sync;
             cx.notify();
@@ -8716,6 +8751,7 @@ impl GitPanel {
         }
         let anchor = self.history_anchor();
         if !matches!(commit_history, CommitHistory::Loaded(_)) {
+            self.history_limit = HISTORY_PAGE_SIZE;
             self.expanded_history_commits.clear();
             self.collapsed_history_files.clear();
         }
@@ -8778,6 +8814,16 @@ impl GitPanel {
                     list(
                         self.commit_history_list.clone(),
                         cx.processor(|this, row_index, window, cx| {
+                            if this.history_has_more
+                                && row_index + HISTORY_LOAD_MARGIN >= this.history_rows.len()
+                            {
+                                let panel = cx.weak_entity();
+                                cx.defer(move |cx| {
+                                    panel
+                                        .update(cx, |panel, cx| panel.load_more_history(cx))
+                                        .log_err();
+                                });
+                            }
                             this.render_history_row(row_index, window, cx)
                         }),
                     )
@@ -13008,6 +13054,56 @@ mod tests {
                     tag_names: Vec::new(),
                 }]))
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_history_is_loaded_in_pages(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree("/root", json!({ "project": { ".git": {} } }))
+            .await;
+        let total = HISTORY_PAGE_SIZE * 2 + 500;
+        let commits = (0..total)
+            .map(|index| {
+                Arc::new(git::repository::InitialGraphCommitData {
+                    sha: format!("{:040x}", index + 1).parse().unwrap(),
+                    parents: SmallVec::new(),
+                    ref_names: Vec::new(),
+                })
+            })
+            .collect::<Vec<_>>();
+        fs.with_git_state(Path::new(path!("/root/project/.git")), false, |state| {
+            state.current_branch_name = None;
+            state.refs.insert("HEAD".into(), commits[0].sha.to_string());
+            state.graph_commits = commits.clone();
+        })
+        .unwrap();
+
+        let panel = history_panel_for_project(fs.clone(), cx).await;
+        wait_for_commit_history_to_settle(&panel, cx).await;
+        cx.run_until_parked();
+
+        for expected in [HISTORY_PAGE_SIZE, HISTORY_PAGE_SIZE * 2, total, total] {
+            panel.read_with(cx, |panel, _| {
+                let shown = panel.commit_history_entries();
+                assert_eq!(shown.len(), expected);
+                assert_eq!(panel.history_has_more, expected < total);
+                assert!(
+                    shown
+                        .iter()
+                        .zip(&commits)
+                        .all(|(shown, commit)| shown.sha == commit.sha)
+                );
+            });
+            panel.update(cx, |panel, cx| panel.load_more_history(cx));
+            cx.run_until_parked();
+        }
+
+        panel.update(cx, |panel, cx| {
+            panel.set_graph_collapsed(true, cx);
+            assert_eq!(panel.history_limit, HISTORY_PAGE_SIZE);
         });
     }
 

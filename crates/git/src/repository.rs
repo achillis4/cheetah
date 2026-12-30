@@ -808,6 +808,13 @@ impl LogSource {
     }
 }
 
+/// The part of a history to read. The default is all of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogPage {
+    pub skip: usize,
+    pub max_count: Option<usize>,
+}
+
 pub struct SearchCommitArgs {
     pub query: SharedString,
     pub case_sensitive: bool,
@@ -1211,6 +1218,7 @@ pub trait GitRepository: Send + Sync {
         &self,
         log_source: LogSource,
         log_order: LogOrder,
+        page: LogPage,
         request_tx: Sender<Vec<Arc<InitialGraphCommitData>>>,
     ) -> BoxFuture<'_, Result<()>>;
 
@@ -3684,6 +3692,7 @@ impl GitRepository for RealGitRepository {
         &self,
         log_source: LogSource,
         log_order: LogOrder,
+        page: LogPage,
         request_tx: Sender<Vec<Arc<InitialGraphCommitData>>>,
     ) -> BoxFuture<'_, Result<()>> {
         let git = self.git_binary();
@@ -3697,6 +3706,12 @@ impl GitRepository for RealGitRepository {
                 GRAPH_COMMIT_FORMAT,
                 log_order.as_arg(),
             ];
+            let skip_arg = (page.skip > 0).then(|| format!("--skip={}", page.skip));
+            let max_count_arg = page
+                .max_count
+                .map(|max_count| format!("--max-count={max_count}"));
+            git_log_command.extend(skip_arg.as_deref());
+            git_log_command.extend(max_count_arg.as_deref());
             git_log_command.extend(log_source_args.iter().map(|arg| arg.as_ref()));
             let mut command = git.build_command(&git_log_command);
             command.stdout(Stdio::piped());
@@ -6376,9 +6391,14 @@ mod tests {
 
         let (request_tx, request_rx) = async_channel::unbounded();
 
-        repo.initial_graph_data(LogSource::Sha(commit_sha), LogOrder::DateOrder, request_tx)
-            .await
-            .unwrap();
+        repo.initial_graph_data(
+            LogSource::Sha(commit_sha),
+            LogOrder::DateOrder,
+            LogPage::default(),
+            request_tx,
+        )
+        .await
+        .unwrap();
 
         let graph_data = request_rx.recv().await.unwrap();
         assert_eq!(graph_data.len(), 1);
@@ -6421,6 +6441,7 @@ mod tests {
         repo.initial_graph_data(
             LogSource::Branch("docs/rewrite".into()),
             LogOrder::DateOrder,
+            LogPage::default(),
             request_tx,
         )
         .await
@@ -6517,6 +6538,51 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_history_is_read_in_pages(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        git_init_repo(directory.path());
+        for _ in 0..5 {
+            git_command(
+                directory.path(),
+                ["commit", "--allow-empty", "-m", "commit"],
+            );
+        }
+        let repository = RealGitRepository::new(
+            &directory.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        let read = async |skip, max_count| {
+            let (sender, receiver) = async_channel::unbounded();
+            repository
+                .initial_graph_data(
+                    LogSource::All,
+                    LogOrder::DateOrder,
+                    LogPage { skip, max_count },
+                    sender,
+                )
+                .await
+                .unwrap();
+            let mut commits = Vec::new();
+            while let Ok(chunk) = receiver.recv().await {
+                commits.extend(chunk.iter().map(|commit| commit.sha));
+            }
+            commits
+        };
+
+        let all = read(0, None).await;
+        assert_eq!(all.len(), 5);
+        assert_eq!(read(0, Some(2)).await, all[..2]);
+        assert_eq!(read(2, Some(2)).await, all[2..4]);
+        assert_eq!(read(4, Some(2)).await, all[4..]);
+        assert_eq!(read(5, Some(2)).await, []);
+    }
+
+    #[gpui::test]
     async fn test_history_of_lines(cx: &mut TestAppContext) {
         disable_git_global_config();
         cx.executor().allow_parking();
@@ -6560,6 +6626,7 @@ mod tests {
                         end,
                     },
                     LogOrder::DateOrder,
+                    LogPage::default(),
                     sender,
                 )
                 .await
@@ -8076,7 +8143,7 @@ mod tests {
 
         let graph_commits = async || {
             let (tx, rx) = smol::channel::unbounded();
-            repo.initial_graph_data(LogSource::All, LogOrder::DateOrder, tx)
+            repo.initial_graph_data(LogSource::All, LogOrder::DateOrder, LogPage::default(), tx)
                 .await
                 .unwrap();
             let mut commits = std::collections::HashSet::new();

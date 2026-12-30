@@ -29,7 +29,14 @@ use x11rb::{
 };
 
 use std::{
-    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    fmt::Display,
+    num::NonZeroU32,
+    ptr::NonNull,
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
 };
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES, XinputSupport};
@@ -298,6 +305,8 @@ impl X11WindowState {
 pub(crate) struct X11WindowStatePtr {
     pub state: Rc<RefCell<X11WindowState>>,
     pub(crate) callbacks: Rc<RefCell<Callbacks>>,
+    /// When someone last typed, clicked, scrolled or dragged in this window.
+    pub(crate) last_interaction: Rc<Cell<Option<Instant>>>,
     xcb: Rc<XCBConnection>,
     pub(crate) x_window: xproto::Window,
 }
@@ -954,6 +963,7 @@ impl X11Window {
                 is_bgr,
             )?)),
             callbacks: Rc::new(RefCell::new(Callbacks::default())),
+            last_interaction: Rc::default(),
             xcb: xcb.clone(),
             x_window,
         };
@@ -1194,6 +1204,19 @@ impl X11WindowStatePtr {
     pub fn handle_input(&self, input: PlatformInput) {
         if self.is_blocked() {
             return;
+        }
+        // Merely moving the mouse doesn't count, so that it can't slow down loading.
+        let is_interaction = match &input {
+            PlatformInput::KeyDown(_)
+            | PlatformInput::MouseDown(_)
+            | PlatformInput::ScrollWheel(_)
+            | PlatformInput::Pinch(_)
+            | PlatformInput::Touch(_) => true,
+            PlatformInput::MouseMove(event) => event.pressed_button.is_some(),
+            _ => false,
+        };
+        if is_interaction {
+            self.last_interaction.set(Some(Instant::now()));
         }
         let callback = self.callbacks.borrow_mut().input.take();
         if let Some(mut fun) = callback {
