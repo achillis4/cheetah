@@ -5287,6 +5287,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "html_preview"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "futures",
+ "gpui",
+ "i18n",
+ "log",
+ "multi_buffer",
+ "percent-encoding",
+ "project",
+ "smol",
+ "tempfile",
+ "util",
+ "uuid",
+ "workspace",
+ "wu_actions",
+]
+
+[[package]]
 name = "htmlize"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10089,6 +10110,7 @@ dependencies = [
  "git_ui",
  "git_ui_core",
  "gpui",
+ "html_preview",
  "i18n",
  "itertools 0.14.0",
  "language",
@@ -16674,6 +16696,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "gpui_tokio",
+ "html_preview",
  "http_client",
  "i18n",
  "image",

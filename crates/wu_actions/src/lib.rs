@@ -715,6 +715,18 @@ pub mod wsl_actions {
 }
 
 pub mod preview {
+    pub mod html {
+        use gpui::actions;
+
+        actions!(
+            html,
+            [
+                /// Opens the current HTML file in the browser, where it reloads when its files change.
+                OpenPreview,
+            ]
+        );
+    }
+
     pub mod markdown {
         use gpui::actions;
 

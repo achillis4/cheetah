@@ -1,0 +1,31 @@
+[package]
+name = "html_preview"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+license = "GPL-3.0-or-later"
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/html_preview.rs"
+
+[dependencies]
+anyhow.workspace = true
+collections.workspace = true
+futures.workspace = true
+gpui.workspace = true
+i18n.workspace = true
+log.workspace = true
+multi_buffer.workspace = true
+percent-encoding.workspace = true
+project.workspace = true
+smol.workspace = true
+util.workspace = true
+uuid.workspace = true
+workspace.workspace = true
+wu_actions.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

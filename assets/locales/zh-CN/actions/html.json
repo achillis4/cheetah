@@ -1,0 +1,6 @@
+{
+  "html::OpenPreview": {
+    "name": "打开预览",
+    "description": "在浏览器中打开当前 HTML 文件，其文件更改时页面会重新加载。"
+  }
+}

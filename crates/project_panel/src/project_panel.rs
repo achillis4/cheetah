@@ -83,6 +83,7 @@ use workspace::{
     open_file_permalink,
 };
 use worktree::CreatedEntry;
+use wu_actions::preview::html::OpenPreview as OpenHtmlPreview;
 use wu_actions::{
     project_panel::{Toggle, ToggleFocus},
     workspace::OpenWithSystem,
@@ -1191,6 +1192,7 @@ impl ProjectPanel {
             let is_markdown =
                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
+            let is_html = !is_dir && project.is_local() && html_preview::is_html_path(file_name);
 
             let settings = ProjectPanelSettings::get_global(cx);
             let visible_worktrees_count = project.visible_worktrees(cx).count();
@@ -1225,6 +1227,9 @@ impl ProjectPanel {
                         .when(is_svg, |menu| {
                             menu.action(t!("Open SVG Preview"), Box::new(OpenSvgPreview))
                         })
+                        .when(is_html, |menu| {
+                            menu.action(t!("Preview in Browser"), Box::new(OpenHtmlPreview))
+                        })
                         .when(is_dir, |menu| {
                             menu.action(t!("Search Inside"), Box::new(NewSearchInDirectory))
                         })
@@ -1251,6 +1256,9 @@ impl ProjectPanel {
                             })
                             .when(is_svg, |menu| {
                                 menu.action(t!("Open SVG Preview"), Box::new(OpenSvgPreview))
+                            })
+                            .when(is_html, |menu| {
+                                menu.action(t!("Preview in Browser"), Box::new(OpenHtmlPreview))
                             })
                             .when(is_dir, |menu| {
                                 menu.separator()
@@ -2092,6 +2100,22 @@ impl ProjectPanel {
                 SvgPreviewView::open_for_project_path(project_path, workspace, window, cx)
             })
             .ok();
+    }
+
+    fn open_html_preview(
+        &mut self,
+        _: &OpenHtmlPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((project_path, file_name)) = self.selected_file(cx) else {
+            return;
+        };
+        if !html_preview::is_html_path(Path::new(file_name)) {
+            return;
+        }
+        html_preview::open_in_browser(self.project.clone(), project_path, cx)
+            .detach_and_notify_err(self.workspace.clone(), window, cx);
     }
 
     fn open_internal(
@@ -8067,6 +8091,7 @@ impl ProjectPanel {
                 .on_action(cx.listener(Self::open_split_horizontal))
                 .on_action(cx.listener(Self::open_markdown_preview))
                 .on_action(cx.listener(Self::open_svg_preview))
+                .on_action(cx.listener(Self::open_html_preview))
                 .on_action(cx.listener(Self::confirm))
                 .on_action(cx.listener(Self::cancel))
                 .on_action(cx.listener(Self::copy_path))

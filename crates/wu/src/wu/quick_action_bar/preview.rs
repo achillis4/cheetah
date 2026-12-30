@@ -5,6 +5,7 @@ use markdown_preview::markdown_preview_view::MarkdownPreviewView;
 use svg_preview::svg_preview_view::SvgPreviewView;
 use tabular_data_preview::TabularDataPreviewPane;
 use ui::{Tooltip, prelude::*, text_for_keystroke};
+use workspace::notifications::NotifyTaskExt as _;
 
 use super::QuickActionBar;
 
@@ -15,6 +16,30 @@ enum PreviewTarget {
 }
 
 impl QuickActionBar {
+    fn render_html_preview_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let project_path = self.active_item.as_ref()?.project_path(cx)?;
+        let workspace = self.workspace.clone();
+        Some(
+            IconButton::new("open-html-preview", IconName::Eye)
+                .icon_size(IconSize::Small)
+                .style(ButtonStyle::Subtle)
+                .tooltip(|_window, cx| {
+                    Tooltip::for_action(t!("Preview in Browser"), &html_preview::OpenPreview, cx)
+                })
+                .on_click(move |_, window, cx| {
+                    let Some(project) = workspace
+                        .upgrade()
+                        .map(|workspace| workspace.read(cx).project().clone())
+                    else {
+                        return;
+                    };
+                    html_preview::open_in_browser(project, project_path.clone(), cx)
+                        .detach_and_notify_err(workspace.clone(), window, cx);
+                })
+                .into_any_element(),
+        )
+    }
+
     pub fn render_preview_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         // Resolve against this toolbar's own pane item rather than the
         // workspace's focused item, so each pane's button reflects and
@@ -34,6 +59,10 @@ impl QuickActionBar {
             && TabularDataPreviewPane::is_tabular_data_file(&editor, cx)
         {
             PreviewTarget::TabularData(editor)
+        } else if let Some(buffer) = active_item.act_as::<MultiBuffer>(cx)
+            && html_preview::is_html_file(&buffer, cx)
+        {
+            return self.render_html_preview_button(cx);
         } else {
             return None;
         };

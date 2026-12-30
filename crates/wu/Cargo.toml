@@ -102,6 +102,7 @@ gpui_platform = { workspace = true, features = [
     "x11",
 ] }
 gpui_tokio.workspace = true
+html_preview.workspace = true
 i18n.workspace = true
 image = { workspace = true, optional = true }
 spin = "0.10.0"
