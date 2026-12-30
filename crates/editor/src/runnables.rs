@@ -333,6 +333,18 @@ impl Editor {
                             new_tasks,
                         );
                     }
+                    // A file without runnables is cached too. Otherwise every refresh, such
+                    // as one for each change of the task inventory, queries it again.
+                    if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
+                        let buffer = buffer.read(cx);
+                        if !buffer.is_awaiting_first_parse() {
+                            editor
+                                .runnables
+                                .runnables
+                                .entry(buffer.remote_id())
+                                .or_insert_with(|| (buffer.version(), BTreeMap::default()));
+                        }
+                    }
                 })
                 .ok();
         });
@@ -1318,6 +1330,54 @@ mod tests {
         assert!(
             !labels.is_empty(),
             "Runnables should appear after the buffer is saved to disk"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_file_without_runnables_is_cached(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ "lib.rs": "fn helper() -> u32 {\n    1\n}\n" }),
+        )
+        .await;
+
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        language_registry.add(rust_lang_with_task_context());
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/lib.rs"), cx)
+            })
+            .await
+            .expect("open buffer");
+        cx.executor().run_until_parked();
+
+        let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+        let editor = cx.add_window(|window, cx| {
+            build_editor_with_project(project.clone(), multi_buffer, window, cx)
+        });
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.refresh_runnables(None, window, cx);
+            })
+            .expect("editor update");
+        cx.executor().advance_clock(UPDATE_DEBOUNCE);
+        cx.executor().run_until_parked();
+
+        let (buffer_id, version) =
+            buffer.read_with(cx, |buffer, _| (buffer.remote_id(), buffer.version()));
+        let cached = editor
+            .update(cx, |editor, _, _| {
+                editor.runnables.has_cached(buffer_id, &version)
+                    && collect_runnable_labels(editor).is_empty()
+            })
+            .expect("editor update");
+        assert!(
+            cached,
+            "A file without runnables should not be queried again on the next refresh"
         );
     }
 
