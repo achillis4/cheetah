@@ -3,13 +3,14 @@ use std::ops::Range;
 use gpui::{
     App, FontStyle, FontWeight, StrikethroughStyle, TextAlign, TextStyleRefinement, UnderlineStyle,
 };
+use i18n::t;
 use pulldown_cmark::Alignment;
 use ui::prelude::*;
 
 use crate::html::html_parser::{
     HtmlHighlightStyle, HtmlImage, HtmlParagraph, HtmlParagraphChunk, ParsedHtmlBlock,
-    ParsedHtmlElement, ParsedHtmlList, ParsedHtmlListItemType, ParsedHtmlTable, ParsedHtmlTableRow,
-    ParsedHtmlText,
+    ParsedHtmlDetails, ParsedHtmlElement, ParsedHtmlList, ParsedHtmlListItemType, ParsedHtmlTable,
+    ParsedHtmlTableRow, ParsedHtmlText,
 };
 use crate::{MarkdownElement, MarkdownElementBuilder};
 
@@ -138,6 +139,78 @@ impl MarkdownElement {
             ParsedHtmlElement::Image(image) => {
                 self.render_html_image(image, builder, cx);
             }
+            ParsedHtmlElement::Details(details) => {
+                self.render_html_details(details, source_allocator, builder, markdown_end, cx);
+            }
+        }
+    }
+
+    fn render_html_details(
+        &self,
+        details: &ParsedHtmlDetails,
+        source_allocator: &mut HtmlSourceAllocator,
+        builder: &mut MarkdownElementBuilder,
+        markdown_end: usize,
+        cx: &mut App,
+    ) {
+        let is_open = self.markdown.read(cx).is_details_open(details);
+        let index = details.index;
+        let markdown = self.markdown.clone();
+        let icon = if is_open {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        let line_height = self.style.paragraph_line_height;
+        builder.push_div(
+            div()
+                .id(("markdown-details", index))
+                .debug_selector(|| format!("markdown_details_{index}"))
+                .h_flex()
+                .items_start()
+                .gap_1()
+                .cursor_pointer()
+                .line_height(line_height)
+                .on_click(move |_, _, cx| {
+                    markdown.update(cx, |markdown, cx| {
+                        markdown.toggle_details(index);
+                        cx.notify();
+                    })
+                })
+                .child(
+                    // The space sets the height of one line, which the icon is centered in.
+                    h_flex()
+                        .child(" ")
+                        .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted)),
+                ),
+            &details.source_range,
+            markdown_end,
+        );
+        builder.push_div(div().flex_1().w_0(), &details.source_range, markdown_end);
+        if details.summary.is_empty() {
+            self.push_markdown_paragraph(builder, &details.source_range, markdown_end, None);
+            builder.push_text(&t!("Details"), source_allocator.allocate(0));
+            self.pop_markdown_paragraph(builder);
+        } else {
+            self.render_html_elements(
+                &details.summary,
+                source_allocator,
+                builder,
+                markdown_end,
+                cx,
+            );
+        }
+        builder.pop_div();
+        builder.pop_div();
+
+        if is_open {
+            self.render_html_elements(
+                &details.children,
+                source_allocator,
+                builder,
+                markdown_end,
+                cx,
+            );
         }
     }
 
@@ -359,6 +432,9 @@ impl MarkdownElement {
                 HtmlParagraphChunk::Image(image) => {
                     self.render_html_image(image, builder, cx);
                 }
+                HtmlParagraphChunk::Break(_) => {
+                    builder.push_line_break(source_allocator.allocate(0));
+                }
             }
         }
     }
@@ -403,11 +479,15 @@ impl MarkdownElement {
 
             let mut refinement = TextStyleRefinement::default();
             let mut has_refinement = false;
+            let mut is_code = false;
+            let mut script = None;
 
             for (highlight_range, style) in &text.highlights {
                 if highlight_range.start < end && highlight_range.end > start {
                     apply_html_highlight_style(&mut refinement, style);
                     has_refinement = true;
+                    is_code |= style.code;
+                    script = script.or(style.script);
                 }
             }
 
@@ -434,7 +514,15 @@ impl MarkdownElement {
                 builder.push_text_style(refinement);
             }
 
-            builder.push_text(&text_contents[start..end], source_start..source_end);
+            let segment = &text_contents[start..end];
+            let segment_range = source_start..source_end;
+            if is_code {
+                self.push_markdown_code_span(builder, segment, segment_range, cx);
+            } else if let Some(script) = script {
+                builder.push_script_text(segment, segment_range, script);
+            } else {
+                builder.push_text(segment, segment_range);
+            }
 
             if has_refinement {
                 builder.pop_text_style();
@@ -446,7 +534,12 @@ impl MarkdownElement {
         }
     }
 
-    fn render_html_image(&self, image: &HtmlImage, builder: &mut MarkdownElementBuilder, cx: &App) {
+    pub(crate) fn render_html_image(
+        &self,
+        image: &HtmlImage,
+        builder: &mut MarkdownElementBuilder,
+        cx: &App,
+    ) {
         let Some(source) = self
             .image_resolver
             .as_ref()

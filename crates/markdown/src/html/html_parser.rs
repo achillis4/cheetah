@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::HashMap, mem, ops::Range};
+use std::{cell::RefCell, collections::HashMap, mem, ops::Range, rc::Rc};
 
 use gpui::{DefiniteLength, FontWeight, SharedString, TextAlign, px, relative};
 use html5ever::{
@@ -8,6 +8,7 @@ use markup5ever_rcdom::{Node, NodeData, RcDom};
 use pulldown_cmark::{Alignment, HeadingLevel};
 use stacksafe::stacksafe;
 
+use crate::Script;
 use crate::html::html_minifier::{Minifier, MinifierOptions};
 
 #[derive(Debug, Clone, Default)]
@@ -26,6 +27,18 @@ pub(crate) enum ParsedHtmlElement {
     BlockQuote(ParsedHtmlBlockQuote),
     Paragraph(ParsedHtmlParagraph),
     Image(HtmlImage),
+    Details(ParsedHtmlDetails),
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
+pub(crate) struct ParsedHtmlDetails {
+    pub source_range: Range<usize>,
+    /// Position among the document's `<details>` elements, which survives edits to the text
+    pub index: usize,
+    pub open_by_default: bool,
+    pub summary: Vec<ParsedHtmlElement>,
+    pub children: Vec<ParsedHtmlElement>,
 }
 
 #[derive(Debug, Clone)]
@@ -45,8 +58,10 @@ impl ParsedHtmlElement {
             Self::Paragraph(paragraph) => match paragraph.contents.first()? {
                 HtmlParagraphChunk::Text(text) => text.source_range.clone(),
                 HtmlParagraphChunk::Image(image) => image.source_range.clone(),
+                HtmlParagraphChunk::Break(range) => range.clone(),
             },
             Self::Image(image) => image.source_range.clone(),
+            Self::Details(details) => details.source_range.clone(),
         })
     }
 }
@@ -58,6 +73,7 @@ pub(crate) type HtmlParagraph = Vec<HtmlParagraphChunk>;
 pub(crate) enum HtmlParagraphChunk {
     Text(ParsedHtmlText),
     Image(HtmlImage),
+    Break(Range<usize>),
 }
 
 #[derive(Debug, Clone)]
@@ -142,6 +158,8 @@ pub(crate) struct HtmlHighlightStyle {
     pub weight: FontWeight,
     pub link: bool,
     pub oblique: bool,
+    pub code: bool,
+    pub script: Option<Script>,
 }
 
 #[derive(Debug, Clone)]
@@ -181,11 +199,15 @@ impl HtmlImage {
 #[derive(Debug)]
 struct ParseHtmlNodeContext {
     list_item_depth: u16,
+    text_align: Option<TextAlign>,
 }
 
 impl Default for ParseHtmlNodeContext {
     fn default() -> Self {
-        Self { list_item_depth: 1 }
+        Self {
+            list_item_depth: 1,
+            text_align: None,
+        }
     }
 }
 
@@ -245,7 +267,7 @@ fn parse_html_node(
         }
         NodeData::Text { contents } => {
             elements.push(ParsedHtmlElement::Paragraph(ParsedHtmlParagraph {
-                text_align: None,
+                text_align: context.text_align,
                 contents: vec![HtmlParagraphChunk::Text(ParsedHtmlText {
                     source_range,
                     highlights: Vec::default(),
@@ -257,7 +279,7 @@ fn parse_html_node(
         NodeData::Comment { .. } => {}
         NodeData::Element { name, attrs, .. } => {
             let styles_map = extract_styles_from_attributes(attrs);
-            let text_align = text_align_from_attributes(attrs, &styles_map);
+            let text_align = text_align_from_attributes(attrs, &styles_map).or(context.text_align);
             let mut styles = if let Some(styles) = html_style_from_html_styles(styles_map) {
                 vec![styles]
             } else {
@@ -335,11 +357,188 @@ fn parse_html_node(
                 if let Some(table) = extract_html_table(node, source_range) {
                     elements.push(ParsedHtmlElement::Table(table));
                 }
+            } else if &*name.local == "details" {
+                elements.push(ParsedHtmlElement::Details(extract_html_details(
+                    node,
+                    attr_value(attrs, LocalName::from("open")).is_some(),
+                    source_range,
+                    context,
+                )));
             } else {
-                consume_children(source_range, node, elements, context);
+                consume_children(
+                    source_range,
+                    node,
+                    elements,
+                    &ParseHtmlNodeContext {
+                        list_item_depth: context.list_item_depth,
+                        text_align,
+                    },
+                );
             }
         }
         _ => {}
+    }
+}
+
+fn extract_html_details(
+    node: &Node,
+    open_by_default: bool,
+    source_range: Range<usize>,
+    context: &ParseHtmlNodeContext,
+) -> ParsedHtmlDetails {
+    let mut summary = Vec::new();
+    let mut content = Vec::new();
+    for child in node.children.borrow().iter() {
+        if summary.is_empty() && element_name(child).as_deref() == Some("summary") {
+            consume_children(source_range.clone(), child, &mut summary, context);
+        } else {
+            content.push(child.clone());
+        }
+    }
+    let mut children = Vec::new();
+    consume_nodes(source_range.clone(), &content, &mut children, context);
+    ParsedHtmlDetails {
+        source_range,
+        index: 0,
+        open_by_default,
+        summary,
+        children,
+    }
+}
+
+/// Gives every `<details>` element its position in the document, continuing from `next_index`.
+pub(crate) fn number_details(elements: &mut [ParsedHtmlElement], next_index: &mut usize) {
+    for element in elements {
+        match element {
+            ParsedHtmlElement::Details(details) => {
+                details.index = *next_index;
+                *next_index += 1;
+                number_details(&mut details.children, next_index);
+            }
+            ParsedHtmlElement::List(list) => {
+                for item in &mut list.items {
+                    number_details(&mut item.content, next_index);
+                }
+            }
+            ParsedHtmlElement::BlockQuote(block_quote) => {
+                number_details(&mut block_quote.children, next_index);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A `<details>` tag whose partner is in another HTML block, because blank lines around the
+/// Markdown inside the element end the block.
+#[derive(Debug, PartialEq)]
+pub(crate) enum UnpairedDetailsTag {
+    Open(usize),
+    Close(Range<usize>),
+}
+
+impl UnpairedDetailsTag {
+    pub(crate) fn start(&self) -> usize {
+        match self {
+            Self::Open(start) => *start,
+            Self::Close(range) => range.start,
+        }
+    }
+}
+
+pub(crate) fn unpaired_details_tags(source: &str) -> Vec<UnpairedDetailsTag> {
+    let mut unpaired = Vec::new();
+    let mut open_tags = Vec::new();
+    let mut offset = 0;
+    while let Some(found) = source[offset..].find('<') {
+        let start = offset + found;
+        let rest = &source[start..];
+        let end = if rest.starts_with("<!--") {
+            rest.find("-->").map(|end| end + "-->".len())
+        } else {
+            rest.find('>').map(|end| end + 1)
+        };
+        let Some(end) = end.map(|end| start + end) else {
+            break;
+        };
+        match html_tag_name(&source[start..end]) {
+            Some((name, false)) if name == "details" => open_tags.push(start),
+            Some((name, true)) if name == "details" => {
+                if open_tags.pop().is_none() {
+                    unpaired.push(UnpairedDetailsTag::Close(start..end));
+                }
+            }
+            _ => {}
+        }
+        offset = end;
+    }
+    unpaired.extend(open_tags.into_iter().map(UnpairedDetailsTag::Open));
+    unpaired
+}
+
+/// The lowercase name of an HTML tag such as `<b>`, and whether it is a closing tag.
+pub(crate) fn html_tag_name(tag: &str) -> Option<(String, bool)> {
+    let inner = tag.trim().strip_prefix('<')?.strip_suffix('>')?;
+    let (inner, is_closing) = match inner.strip_prefix('/') {
+        Some(inner) => (inner, true),
+        None => (inner, false),
+    };
+    let name = inner
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .next()?;
+    (!name.is_empty()).then(|| (name.to_ascii_lowercase(), is_closing))
+}
+
+/// The address that an opening `<a>` tag links to.
+pub(crate) fn link_target(tag: &str) -> Option<SharedString> {
+    let block = parse_html_block(&format!("{tag}link</a>"), 0..tag.len())?;
+    let ParsedHtmlElement::Paragraph(paragraph) = block.children.first()? else {
+        return None;
+    };
+    let HtmlParagraphChunk::Text(text) = paragraph.contents.first()? else {
+        return None;
+    };
+    text.links.first().map(|(_, url)| url.clone())
+}
+
+fn element_name(node: &Node) -> Option<String> {
+    match &node.data {
+        NodeData::Element { name, .. } => Some(name.local.to_string()),
+        _ => None,
+    }
+}
+
+fn is_inline_node(node: &Node) -> bool {
+    match &node.data {
+        NodeData::Text { .. } | NodeData::Comment { .. } => true,
+        NodeData::Element { name, .. } => matches!(
+            &*name.local,
+            "a" | "abbr"
+                | "b"
+                | "br"
+                | "cite"
+                | "code"
+                | "del"
+                | "em"
+                | "font"
+                | "i"
+                | "img"
+                | "ins"
+                | "kbd"
+                | "mark"
+                | "q"
+                | "s"
+                | "samp"
+                | "small"
+                | "span"
+                | "strike"
+                | "strong"
+                | "sub"
+                | "sup"
+                | "tt"
+                | "u"
+                | "var"
+        ),
+        _ => false,
     }
 }
 
@@ -363,6 +562,16 @@ fn parse_paragraph(
 
     match &node.data {
         NodeData::Text { contents } => {
+            let contents = contents.borrow();
+            let contents: &str = &contents;
+            let contents = if matches!(paragraph.last(), Some(HtmlParagraphChunk::Break(_))) {
+                contents.trim_start()
+            } else {
+                contents
+            };
+            if contents.is_empty() {
+                return;
+            }
             if let Some(text) =
                 paragraph
                     .iter_mut()
@@ -373,7 +582,7 @@ fn parse_paragraph(
                     })
             {
                 let mut new_text = text.contents.to_string();
-                new_text.push_str(&contents.borrow());
+                new_text.push_str(contents);
 
                 text.highlights.extend(items_with_range(
                     text.contents.len()..new_text.len(),
@@ -385,7 +594,7 @@ fn parse_paragraph(
                 ));
                 text.contents = SharedString::from(new_text);
             } else {
-                let contents = contents.borrow().to_string();
+                let contents = contents.to_string();
                 paragraph.push(HtmlParagraphChunk::Text(ParsedHtmlText {
                     source_range,
                     highlights: items_with_range(0..contents.len(), mem::take(highlights)),
@@ -417,13 +626,31 @@ fn parse_paragraph(
                     ..Default::default()
                 });
                 consume_paragraph(source_range, node, paragraph, highlights, links);
-            } else if name.local == local_name!("del") {
+            } else if name.local == local_name!("br") {
+                paragraph.push(HtmlParagraphChunk::Break(source_range));
+            } else if matches!(&*name.local, "code" | "kbd" | "samp" | "tt") {
+                highlights.push(HtmlHighlightStyle {
+                    code: true,
+                    ..Default::default()
+                });
+                consume_paragraph(source_range, node, paragraph, highlights, links);
+            } else if matches!(&*name.local, "sub" | "sup") {
+                highlights.push(HtmlHighlightStyle {
+                    script: Some(if &*name.local == "sup" {
+                        Script::Super
+                    } else {
+                        Script::Sub
+                    }),
+                    ..Default::default()
+                });
+                consume_paragraph(source_range, node, paragraph, highlights, links);
+            } else if matches!(&*name.local, "del" | "s" | "strike") {
                 highlights.push(HtmlHighlightStyle {
                     strikethrough: true,
                     ..Default::default()
                 });
                 consume_paragraph(source_range, node, paragraph, highlights, links);
-            } else if name.local == local_name!("ins") {
+            } else if matches!(&*name.local, "ins" | "u") {
                 highlights.push(HtmlHighlightStyle {
                     underline: true,
                     ..Default::default()
@@ -533,8 +760,49 @@ fn consume_children(
     elements: &mut Vec<ParsedHtmlElement>,
     context: &ParseHtmlNodeContext,
 ) {
-    for child in node.children.borrow().iter() {
-        parse_html_node(source_range.clone(), child, elements, context);
+    consume_nodes(source_range, &node.children.borrow(), elements, context);
+}
+
+fn consume_nodes(
+    source_range: Range<usize>,
+    nodes: &[Rc<Node>],
+    elements: &mut Vec<ParsedHtmlElement>,
+    context: &ParseHtmlNodeContext,
+) {
+    for run in nodes.chunk_by(|left, right| is_inline_node(left) && is_inline_node(right)) {
+        match run {
+            [node] if element_name(node).is_none_or(|name| name == "img") => {
+                parse_html_node(source_range.clone(), node, elements, context);
+            }
+            [node] if !is_inline_node(node) => {
+                parse_html_node(source_range.clone(), node, elements, context);
+            }
+            nodes => {
+                let mut contents = HtmlParagraph::new();
+                let mut highlights = Vec::new();
+                let mut links = Vec::new();
+                for node in nodes {
+                    parse_paragraph(
+                        source_range.clone(),
+                        node,
+                        &mut contents,
+                        &mut highlights,
+                        &mut links,
+                    );
+                }
+                let is_blank = contents.iter().all(|chunk| match chunk {
+                    HtmlParagraphChunk::Text(text) => text.contents.trim().is_empty(),
+                    HtmlParagraphChunk::Image(_) => false,
+                    HtmlParagraphChunk::Break(_) => true,
+                });
+                if !is_blank {
+                    elements.push(ParsedHtmlElement::Paragraph(ParsedHtmlParagraph {
+                        text_align: context.text_align,
+                        contents,
+                    }));
+                }
+            }
+        }
     }
 }
 
@@ -686,6 +954,7 @@ fn extract_html_list(
                 &mut content,
                 &ParseHtmlNodeContext {
                     list_item_depth: depth + 1,
+                    text_align: None,
                 },
             );
 
@@ -844,6 +1113,75 @@ mod tests {
         assert_eq!(
             text.links,
             vec![(17..21, SharedString::from("https://example.com"))]
+        );
+    }
+
+    fn paragraph_chunks(source: &str) -> Vec<HtmlParagraphChunk> {
+        let parsed = parse_html_block(source, 0..source.len()).unwrap();
+        let [ParsedHtmlElement::Paragraph(paragraph)] = parsed.children.as_slice() else {
+            panic!("expected one paragraph, got {:?}", parsed.children);
+        };
+        paragraph.contents.clone()
+    }
+
+    #[test]
+    fn parses_keys_scripts_and_line_breaks() {
+        let source = "<p>Press <kbd>P</kbd><br> H<sub>2</sub></p>";
+        let chunks = paragraph_chunks(source);
+        let [
+            HtmlParagraphChunk::Text(before),
+            HtmlParagraphChunk::Break(_),
+            HtmlParagraphChunk::Text(after),
+        ] = chunks.as_slice()
+        else {
+            panic!("expected text around a line break, got {chunks:?}");
+        };
+        assert_eq!(before.contents.as_ref(), "Press P");
+        assert_eq!(before.highlights.len(), 1);
+        assert_eq!(before.highlights[0].0, 6..7);
+        assert!(before.highlights[0].1.code);
+        assert_eq!(after.contents.as_ref(), "H2");
+        assert_eq!(after.highlights[0].0, 1..2);
+        assert_eq!(after.highlights[0].1.script, Some(Script::Sub));
+    }
+
+    #[test]
+    fn keeps_inline_elements_on_one_line_outside_paragraphs() {
+        let source = "<div align=\"center\">Press <b>this</b> now</div>";
+        let parsed = parse_html_block(source, 0..source.len()).unwrap();
+        let [ParsedHtmlElement::Paragraph(paragraph)] = parsed.children.as_slice() else {
+            panic!("expected one paragraph, got {:?}", parsed.children);
+        };
+        assert_eq!(paragraph.text_align, Some(TextAlign::Center));
+        assert_eq!(paragraph.contents.len(), 1);
+    }
+
+    #[test]
+    fn parses_details_with_their_summary() {
+        let source = "<details open><summary>More</summary><p>text</p></details>";
+        let parsed = parse_html_block(source, 0..source.len()).unwrap();
+        let [ParsedHtmlElement::Details(details)] = parsed.children.as_slice() else {
+            panic!("expected details, got {:?}", parsed.children);
+        };
+        assert!(details.open_by_default);
+        assert_eq!(details.summary.len(), 1);
+        assert_eq!(details.children.len(), 1);
+    }
+
+    #[test]
+    fn finds_details_tags_that_continue_in_another_block() {
+        assert_eq!(unpaired_details_tags("<details><p>a</p></details>"), []);
+        assert_eq!(unpaired_details_tags("<!-- <details> -->"), []);
+        assert_eq!(
+            unpaired_details_tags("<p>a</p><details>\n<summary>b</summary>"),
+            [UnpairedDetailsTag::Open(8)]
+        );
+        assert_eq!(
+            unpaired_details_tags("</details>\n<DETAILS open>"),
+            [
+                UnpairedDetailsTag::Close(0..10),
+                UnpairedDetailsTag::Open(11)
+            ]
         );
     }
 

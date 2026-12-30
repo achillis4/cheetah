@@ -1,5 +1,6 @@
 {
   "Caution": "注意",
+  "Details": "详细信息",
   "Failed to Load: {label}": "加载失败：{label}",
   "Image failed to load. Open `cheetah: log` for more details.": "图片加载失败。打开 `cheetah: log` 查看详细信息。",
   "Important": "重要",

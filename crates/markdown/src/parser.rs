@@ -43,7 +43,16 @@ pub(crate) struct ParsedMarkdownData {
     /// Source spans of link reference definitions (`[id]: https://example.com`), which are
     /// consumed by the parser and never appear in any event range.
     pub link_definition_spans: Vec<Range<usize>>,
+    /// Events between a `<details>` tag and its closing tag in another HTML block, by the start
+    /// of the block that opens it
+    pub continued_details: BTreeMap<usize, Range<usize>>,
     pub has_untagged_code_block: bool,
+}
+
+struct OpenDetails {
+    block_start: usize,
+    first_event: usize,
+    depth: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -232,6 +241,153 @@ fn is_br_tag(html: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("br"))
 }
 
+fn is_supported_inline_tag(html: &str) -> bool {
+    html::html_parser::html_tag_name(html).is_some_and(|(name, _)| {
+        matches!(
+            name.as_str(),
+            "a" | "b"
+                | "code"
+                | "del"
+                | "em"
+                | "i"
+                | "img"
+                | "kbd"
+                | "s"
+                | "samp"
+                | "strike"
+                | "strong"
+                | "sub"
+                | "sup"
+        )
+    })
+}
+
+fn markdown_tag_for_inline_html(
+    name: &str,
+    opening_tag: &str,
+) -> Option<(MarkdownTag, MarkdownTagEnd)> {
+    Some(match name {
+        "a" => (
+            MarkdownTag::Link {
+                link_type: LinkType::Inline,
+                dest_url: html::html_parser::link_target(opening_tag)?,
+                title: SharedString::default(),
+                id: SharedString::default(),
+            },
+            MarkdownTagEnd::Link,
+        ),
+        "b" | "strong" => (MarkdownTag::Strong, MarkdownTagEnd::Strong),
+        "em" | "i" => (MarkdownTag::Emphasis, MarkdownTagEnd::Emphasis),
+        "del" | "s" | "strike" => (MarkdownTag::Strikethrough, MarkdownTagEnd::Strikethrough),
+        "sub" => (MarkdownTag::Subscript, MarkdownTagEnd::Subscript),
+        "sup" => (MarkdownTag::Superscript, MarkdownTagEnd::Superscript),
+        _ => return None,
+    })
+}
+
+/// The text of a `<code>` or `<kbd>` element, as the event for a code span.
+fn code_span_event(
+    source: &str,
+    contents: &[(Range<usize>, MarkdownEvent)],
+) -> Option<(Range<usize>, MarkdownEvent)> {
+    let range = contents.first()?.0.start..contents.last()?.0.end;
+    if let [(_, MarkdownEvent::Text)] = contents {
+        return Some((range, MarkdownEvent::Code));
+    }
+    let mut code = String::new();
+    for (range, event) in contents {
+        match event {
+            MarkdownEvent::Text => code.push_str(&source[range.clone()]),
+            MarkdownEvent::SubstitutedText(text) => code.push_str(text),
+            _ => return None,
+        }
+    }
+    Some((range, MarkdownEvent::SubstitutedCode(code)))
+}
+
+/// Replaces pairs of inline HTML tags with the Markdown events for the same formatting, and drops
+/// the tags that have no such event. Returns the new index of each event.
+fn resolve_inline_html(
+    source: &str,
+    events: &mut Vec<(Range<usize>, MarkdownEvent)>,
+    html_blocks: &mut BTreeMap<usize, html::html_parser::ParsedHtmlBlock>,
+) -> Vec<usize> {
+    let mut pairs: HashMap<usize, (String, usize)> = HashMap::default();
+    let mut open_tags: Vec<(String, usize, usize)> = Vec::new();
+    let mut depth = 0usize;
+    for (index, (range, event)) in events.iter().enumerate() {
+        match event {
+            MarkdownEvent::Start(_) => depth += 1,
+            MarkdownEvent::End(_) => {
+                depth = depth.saturating_sub(1);
+                open_tags.retain(|(_, _, tag_depth)| *tag_depth <= depth);
+            }
+            MarkdownEvent::InlineHtml => {
+                let Some((name, is_closing)) =
+                    html::html_parser::html_tag_name(&source[range.clone()])
+                else {
+                    continue;
+                };
+                if !is_closing {
+                    open_tags.push((name, index, depth));
+                } else if let Some(position) = open_tags
+                    .iter()
+                    .rposition(|(open, _, tag_depth)| *open == name && *tag_depth == depth)
+                {
+                    let (name, open_index, _) = open_tags.remove(position);
+                    open_tags.truncate(position);
+                    pairs.insert(open_index, (name, index));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut resolved = Vec::with_capacity(events.len());
+    let mut new_indices = Vec::with_capacity(events.len() + 1);
+    let mut closing_tags: HashMap<usize, (Range<usize>, MarkdownTagEnd)> = HashMap::default();
+    let mut index = 0;
+    while let Some((range, event)) = events.get(index) {
+        new_indices.push(resolved.len());
+        if !matches!(event, MarkdownEvent::InlineHtml) {
+            resolved.push((range.clone(), event.clone()));
+            index += 1;
+            continue;
+        }
+        if let Some((range, tag)) = closing_tags.remove(&index) {
+            resolved.push((range, MarkdownEvent::End(tag)));
+        } else if let Some((name, close_index)) = pairs.get(&index) {
+            let full_range = range.start..events[*close_index].0.end;
+            if matches!(name.as_str(), "code" | "kbd" | "samp") {
+                if let Some(code) = code_span_event(source, &events[index + 1..*close_index]) {
+                    resolved.push(code);
+                    for _ in index..*close_index {
+                        new_indices.push(resolved.len());
+                    }
+                    index = *close_index;
+                }
+            } else if let Some((tag, tag_end)) =
+                markdown_tag_for_inline_html(name, &source[range.clone()])
+            {
+                resolved.push((full_range.clone(), MarkdownEvent::Start(tag)));
+                closing_tags.insert(*close_index, (full_range, tag_end));
+            }
+        } else {
+            let html = &source[range.clone()];
+            if html::html_parser::html_tag_name(html).is_some_and(|(name, _)| name == "img")
+                && let Some(block) = html::html_parser::parse_html_block(html, range.clone())
+            {
+                html_blocks.insert(range.start, block);
+                resolved.push((range.clone(), MarkdownEvent::InlineHtml));
+            }
+        }
+        index += 1;
+    }
+    new_indices.push(resolved.len());
+    *events = resolved;
+    new_indices
+}
+
 fn yaml_frontmatter_candidate(text: &str) -> Option<&str> {
     let after_fence = text.strip_prefix("---")?;
     let opening_whitespace_length = after_fence
@@ -285,6 +441,8 @@ pub(crate) fn parse_markdown_with_options(
     let mut has_untagged_code_block = false;
     let mut html_blocks = BTreeMap::default();
     let mut metadata_blocks = BTreeMap::default();
+    let mut open_details: Vec<OpenDetails> = Vec::new();
+    let mut continued_details = BTreeMap::default();
     let mut within_link = false;
     let mut within_code_block = false;
     let mut within_metadata = false;
@@ -340,6 +498,72 @@ pub(crate) fn parse_markdown_with_options(
         match pulldown_event {
             pulldown_cmark::Event::Start(tag) => {
                 if let pulldown_cmark::Tag::HtmlBlock = &tag {
+                    let unpaired_details = if parse_html {
+                        html::html_parser::unpaired_details_tags(&text[range.clone()])
+                    } else {
+                        Vec::new()
+                    };
+                    if !unpaired_details.is_empty() {
+                        while let Some((event, _)) = parser.next() {
+                            if let pulldown_cmark::Event::End(pulldown_cmark::TagEnd::HtmlBlock) =
+                                event
+                            {
+                                break;
+                            }
+                        }
+                        let mut push_block = |block_range: Range<usize>, state: &mut ParseState| {
+                            let html = &text[block_range.clone()];
+                            if html.trim().is_empty() {
+                                return;
+                            }
+                            if let Some(block) =
+                                html::html_parser::parse_html_block(html, block_range.clone())
+                            {
+                                html_blocks.insert(block_range.start, block);
+                                state.push_event(
+                                    block_range.clone(),
+                                    MarkdownEvent::Start(MarkdownTag::HtmlBlock),
+                                );
+                                state.push_event(
+                                    block_range,
+                                    MarkdownEvent::End(MarkdownTagEnd::HtmlBlock),
+                                );
+                            }
+                        };
+                        let mut position = range.start;
+                        let mut unpaired_details = unpaired_details.into_iter().peekable();
+                        while let Some(tag) = unpaired_details.next() {
+                            push_block(position..range.start + tag.start(), &mut state);
+                            match tag {
+                                html::html_parser::UnpairedDetailsTag::Open(start) => {
+                                    let block_start = range.start + start;
+                                    position = unpaired_details
+                                        .peek()
+                                        .map_or(range.end, |next| range.start + next.start());
+                                    push_block(block_start..position, &mut state);
+                                    open_details.push(OpenDetails {
+                                        block_start,
+                                        first_event: state.events.len(),
+                                        depth: state.depth,
+                                    });
+                                }
+                                html::html_parser::UnpairedDetailsTag::Close(tag_range) => {
+                                    position = range.start + tag_range.end;
+                                    if let Some(details) =
+                                        open_details.pop_if(|details| details.depth == state.depth)
+                                    {
+                                        continued_details.insert(
+                                            details.block_start,
+                                            details.first_event..state.events.len(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        push_block(position..range.end, &mut state);
+                        continue;
+                    }
+
                     state.push_event(range.clone(), MarkdownEvent::Start(MarkdownTag::HtmlBlock));
 
                     if parse_html {
@@ -533,6 +757,13 @@ pub(crate) fn parse_markdown_with_options(
                 } else if let pulldown_cmark::TagEnd::Table = tag {
                     within_table = false;
                 }
+                // Like in a browser, the end of the surrounding element closes what is still open.
+                while let Some(details) =
+                    open_details.pop_if(|details| details.depth >= state.depth && details.depth > 0)
+                {
+                    continued_details
+                        .insert(details.block_start, details.first_event..state.events.len());
+                }
                 state.push_event(range, MarkdownEvent::End(tag));
             }
             pulldown_cmark::Event::Text(parsed) => {
@@ -583,7 +814,7 @@ pub(crate) fn parse_markdown_with_options(
                 while match parser.peek() {
                     Some((pulldown_cmark::Event::Text(_), _)) => true,
                     Some((pulldown_cmark::Event::InlineHtml(html), _)) => {
-                        parse_html && !is_br_tag(html)
+                        parse_html && !is_br_tag(html) && !is_supported_inline_tag(html)
                     }
                     _ => false,
                 } {
@@ -735,6 +966,24 @@ pub(crate) fn parse_markdown_with_options(
         }
     }
 
+    for details in open_details {
+        continued_details.insert(details.block_start, details.first_event..state.events.len());
+    }
+    if parse_html {
+        let mut next_details_index = 0;
+        for block in html_blocks.values_mut() {
+            html::html_parser::number_details(&mut block.children, &mut next_details_index);
+        }
+        let new_indices = resolve_inline_html(text, &mut state.events, &mut html_blocks);
+        for events in continued_details.values_mut() {
+            if let (Some(start), Some(end)) =
+                (new_indices.get(events.start), new_indices.get(events.end))
+            {
+                *events = *start..*end;
+            }
+        }
+    }
+
     let heading_slugs = if parse_heading_slugs {
         build_heading_slugs(text, &state.events)
     } else {
@@ -752,6 +1001,7 @@ pub(crate) fn parse_markdown_with_options(
         heading_slugs,
         footnote_definitions,
         link_definition_spans,
+        continued_details,
         has_untagged_code_block,
     }
 }
@@ -1156,7 +1406,10 @@ mod tests {
                 (36..42, Text),
             ]
         );
-        assert_eq!(parse_links_and_block_quotes("    > code"), vec![(0..10, Text)]);
+        assert_eq!(
+            parse_links_and_block_quotes("    > code"),
+            vec![(0..10, Text)]
+        );
     }
 
     #[test]
@@ -2120,6 +2373,113 @@ mod tests {
                 "<br> in \"{input}\" should not produce empty SubstitutedText"
             );
         }
+    }
+
+    fn parse_html_events(source: &str) -> Vec<MarkdownEvent> {
+        parse_markdown_with_options(source, true, false, false)
+            .events
+            .into_iter()
+            .map(|(_, event)| event)
+            .filter(|event| {
+                !matches!(event, RootStart | RootEnd(_) | Start(Paragraph))
+                    && *event != End(MarkdownTagEnd::Paragraph)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_inline_html_becomes_markdown_formatting() {
+        assert_eq!(
+            parse_html_events("<b>a</b> x<sup>2</sup> <kbd>P</kbd>"),
+            vec![
+                Start(Strong),
+                Text,
+                End(MarkdownTagEnd::Strong),
+                Text,
+                Start(Superscript),
+                Text,
+                End(MarkdownTagEnd::Superscript),
+                Text,
+                Code,
+            ]
+        );
+        assert_eq!(
+            parse_html_events("<kbd>&lt;</kbd>"),
+            vec![SubstitutedCode("<".into())]
+        );
+        assert_eq!(
+            parse_html_events("<a href=\"https://a.dev\">b</a>"),
+            vec![
+                Start(Link {
+                    link_type: LinkType::Inline,
+                    dest_url: "https://a.dev".into(),
+                    title: "".into(),
+                    id: "".into(),
+                }),
+                Text,
+                End(MarkdownTagEnd::Link),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_unbalanced_inline_html_keeps_events_balanced() {
+        assert_eq!(parse_html_events("<b>a"), vec![Text]);
+        assert_eq!(parse_html_events("a</b>"), vec![Text]);
+        assert_eq!(
+            parse_html_events("*a<b>b*</b>"),
+            vec![Start(Emphasis), Text, Text, End(MarkdownTagEnd::Emphasis)]
+        );
+    }
+
+    #[test]
+    fn test_details_span_the_markdown_between_html_blocks() {
+        let source =
+            "<details><summary>More</summary>\n\n**hidden** <b>x</b>\n\n</details>\n\nafter";
+        let parsed = parse_markdown_with_options(source, true, false, false);
+        let hidden = parsed
+            .continued_details
+            .get(&0)
+            .expect("details should continue");
+        let hidden_events = &parsed.events[hidden.clone()];
+        assert_eq!(
+            hidden_events.first().map(|(_, event)| event),
+            Some(&RootStart)
+        );
+        assert!(matches!(hidden_events.last(), Some((_, RootEnd(_)))));
+        let text = |events: &[(Range<usize>, MarkdownEvent)]| {
+            events
+                .iter()
+                .filter(|(_, event)| matches!(event, Text))
+                .map(|(range, _)| source[range.clone()].to_string())
+                .collect::<String>()
+        };
+        assert_eq!(text(hidden_events), "hidden x");
+        assert_eq!(text(&parsed.events[hidden.end..]), "after");
+    }
+
+    #[test]
+    fn test_unclosed_details_end_with_their_container() {
+        let source = "- <details><summary>More</summary>\n\n  hidden\n- next";
+        let parsed = parse_markdown_with_options(source, true, false, false);
+        let hidden = parsed
+            .continued_details
+            .get(&2)
+            .expect("details should continue");
+        let mut depth = 0i32;
+        for (_, event) in &parsed.events[hidden.clone()] {
+            match event {
+                Start(_) => depth += 1,
+                End(_) => depth -= 1,
+                _ => {}
+            }
+            assert!(depth >= 0);
+        }
+        assert_eq!(depth, 0);
+        assert_eq!(
+            parsed.events.get(hidden.end).map(|(_, event)| event),
+            Some(&End(MarkdownTagEnd::Item))
+        );
     }
 
     #[test]

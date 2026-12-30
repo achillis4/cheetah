@@ -48,6 +48,7 @@ use theme::SyntaxTheme;
 use ui::{Checkbox, CopyButton, ScrollAxes, Scrollbars, Tooltip, WithScrollbar, prelude::*};
 use util::ResultExt;
 
+use crate::html::html_parser::{ParsedHtmlDetails, ParsedHtmlElement};
 use crate::parser::CodeBlockKind;
 
 /// A callback function that can be used to customize the style of links based on the destination URL.
@@ -410,6 +411,8 @@ pub struct Markdown {
     options: MarkdownOptions,
     copied_code_blocks: HashSet<ElementId>,
     wrapped_code_blocks: HashSet<usize>,
+    /// Collapsible sections that were opened or closed by hand, by their position in the document
+    toggled_details: HashSet<usize>,
     code_block_scroll_handles: BTreeMap<usize, ScrollHandle>,
     context_menu_link: Option<SharedString>,
     context_menu_selected_text: Option<SharedString>,
@@ -648,6 +651,7 @@ impl Markdown {
             options,
             copied_code_blocks: HashSet::default(),
             wrapped_code_blocks: HashSet::default(),
+            toggled_details: HashSet::default(),
             code_block_scroll_handles: BTreeMap::default(),
             context_menu_link: None,
             context_menu_selected_text: None,
@@ -668,6 +672,16 @@ impl Markdown {
             },
             cx,
         )
+    }
+
+    fn is_details_open(&self, details: &ParsedHtmlDetails) -> bool {
+        details.open_by_default != self.toggled_details.contains(&details.index)
+    }
+
+    fn toggle_details(&mut self, index: usize) {
+        if !self.toggled_details.remove(&index) {
+            self.toggled_details.insert(index);
+        }
     }
 
     fn is_code_block_wrapped(&self, id: usize) -> bool {
@@ -1038,6 +1052,7 @@ impl Markdown {
                         heading_slugs: HashMap::default(),
                         footnote_definitions: HashMap::default(),
                         link_definition_spans: Arc::default(),
+                        continued_details: BTreeMap::default(),
                         fallback_code_block_language: None,
                         code_block_highlights: Arc::default(),
                     },
@@ -1060,6 +1075,7 @@ impl Markdown {
             let heading_slugs = parsed.heading_slugs;
             let footnote_definitions = parsed.footnote_definitions;
             let link_definition_spans = parsed.link_definition_spans;
+            let continued_details = parsed.continued_details;
             let has_untagged_code_block = parsed.has_untagged_code_block;
             let mut images_by_source_offset = HashMap::default();
             let mut languages_by_name = TreeMap::default();
@@ -1129,6 +1145,7 @@ impl Markdown {
                 heading_slugs,
                 footnote_definitions,
                 link_definition_spans: Arc::from(link_definition_spans),
+                continued_details,
                 fallback_code_block_language,
                 code_block_highlights: Arc::default(),
             };
@@ -1259,6 +1276,7 @@ pub struct ParsedMarkdown {
     pub heading_slugs: HashMap<SharedString, usize>,
     pub footnote_definitions: HashMap<SharedString, usize>,
     pub(crate) link_definition_spans: Arc<[Range<usize>]>,
+    pub(crate) continued_details: BTreeMap<usize, Range<usize>>,
     pub(crate) fallback_code_block_language: Option<Arc<Language>>,
     pub(crate) code_block_highlights: Arc<CodeBlockHighlights>,
 }
@@ -2468,8 +2486,12 @@ impl Element for MarkdownElement {
         let mut current_img_block_range: Option<Range<usize>> = None;
         let mut handled_html_block = false;
         let mut rendered_metadata_block = false;
+        let mut hidden_events = 0..0;
         for (index, (range, event)) in parsed_markdown.events.iter().enumerate() {
             let event_index = MarkdownEventIndex(index);
+            if hidden_events.contains(&index) {
+                continue;
+            }
             // Skip alt text for images that rendered
             if let Some(current_img_block_range) = &current_img_block_range
                 && current_img_block_range.end > range.end
@@ -2736,6 +2758,14 @@ impl Element for MarkdownElement {
                             if let Some(block) = parsed_markdown.html_blocks.get(&range.start) {
                                 self.render_html_block(block, &mut builder, markdown_end, cx);
                                 handled_html_block = true;
+                                if let Some(events) =
+                                    parsed_markdown.continued_details.get(&range.start)
+                                    && let Some(ParsedHtmlElement::Details(details)) =
+                                        block.children.first()
+                                    && !self.markdown.read(cx).is_details_open(details)
+                                {
+                                    hidden_events = events.clone();
+                                }
                             }
                         }
                         MarkdownTag::List(bullet_index) => {
@@ -2805,6 +2835,8 @@ impl Element for MarkdownElement {
                                 ..Default::default()
                             })
                         }
+                        MarkdownTag::Superscript => builder.script_stack.push(Script::Super),
+                        MarkdownTag::Subscript => builder.script_stack.push(Script::Sub),
                         MarkdownTag::Link { dest_url, .. } => {
                             if builder.code_block_stack.is_empty() {
                                 builder.link_depth += 1;
@@ -3075,6 +3107,9 @@ impl Element for MarkdownElement {
                     MarkdownTagEnd::Emphasis => builder.pop_text_style(),
                     MarkdownTagEnd::Strong => builder.pop_text_style(),
                     MarkdownTagEnd::Strikethrough => builder.pop_text_style(),
+                    MarkdownTagEnd::Superscript | MarkdownTagEnd::Subscript => {
+                        builder.script_stack.pop();
+                    }
                     MarkdownTagEnd::Link => {
                         if builder.code_block_stack.is_empty() {
                             builder.link_depth = builder.link_depth.saturating_sub(1);
@@ -3119,6 +3154,10 @@ impl Element for MarkdownElement {
                     if let Some(current_code_block_text) = &mut current_code_block_text {
                         current_code_block_text.push_str(text);
                     }
+                    if let Some(script) = builder.script_stack.last().copied() {
+                        builder.push_script_text(text, range.clone(), script);
+                        continue;
+                    }
                     builder.push_highlighted_text(
                         text,
                         range.clone(),
@@ -3128,6 +3167,10 @@ impl Element for MarkdownElement {
                 MarkdownEvent::SubstitutedText(text) => {
                     if let Some(current_code_block_text) = &mut current_code_block_text {
                         current_code_block_text.push_str(text);
+                    }
+                    if let Some(script) = builder.script_stack.last().copied() {
+                        builder.push_script_text(text, range.clone(), script);
+                        continue;
                     }
                     builder.push_highlighted_text(
                         text,
@@ -3161,6 +3204,14 @@ impl Element for MarkdownElement {
                     builder.push_text(html, range.clone());
                 }
                 MarkdownEvent::InlineHtml => {
+                    if let Some(block) = parsed_markdown.html_blocks.get(&range.start) {
+                        for element in &block.children {
+                            if let ParsedHtmlElement::Image(image) = element {
+                                self.render_html_image(image, &mut builder, cx);
+                            }
+                        }
+                        continue;
+                    }
                     let html = &parsed_markdown.source[range.clone()];
                     if let Some(code) = html
                         .strip_prefix("<code>")
@@ -3584,6 +3635,27 @@ impl TableState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Script {
+    Super,
+    Sub,
+}
+
+impl Script {
+    fn convert(self, character: char) -> Option<char> {
+        const PLAIN: &str = " 0123456789+-=()abcdefghijklmnoprstuvwxyzABDEGHIJKLMNOPRTUVW";
+        const RAISED: &str = " ⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ᵃᵇᶜᵈᵉᶠᵍʰⁱʲᵏˡᵐⁿᵒᵖʳˢᵗᵘᵛʷˣʸᶻᴬᴮᴰᴱᴳᴴᴵᴶᴷᴸᴹᴺᴼᴾᴿᵀᵁⱽᵂ";
+        const PLAIN_FOR_LOWERED: &str = " 0123456789+-=()aehijklmnoprstuvx";
+        const LOWERED: &str = " ₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ";
+        let (plain, converted) = match self {
+            Self::Super => (PLAIN, RAISED),
+            Self::Sub => (PLAIN_FOR_LOWERED, LOWERED),
+        };
+        let index = plain.chars().position(|plain| plain == character)?;
+        converted.chars().nth(index)
+    }
+}
+
 fn list_bullet(depth: usize) -> &'static str {
     match depth {
         0 => "•",
@@ -3639,6 +3711,7 @@ struct MarkdownElementBuilder {
     text_style_stack: Vec<TextStyleRefinement>,
     code_block_stack: Vec<Option<Arc<Language>>>,
     link_depth: usize,
+    script_stack: Vec<Script>,
     list_stack: Vec<ListStackEntry>,
     /// Counts HTML lists too, which `list_stack` doesn't hold
     list_depth: usize,
@@ -3764,6 +3837,7 @@ impl MarkdownElementBuilder {
             text_style_stack: Vec::new(),
             code_block_stack: Vec::new(),
             link_depth: 0,
+            script_stack: Vec::new(),
             list_stack: Vec::new(),
             list_depth: 0,
             table: TableState::default(),
@@ -4000,6 +4074,31 @@ impl MarkdownElementBuilder {
 
     fn push_text(&mut self, text: &str, source_range: Range<usize>) {
         self.push_highlighted_text(text, source_range, None);
+    }
+
+    /// GPUI can't shift or resize part of a line, so scripts use the Unicode characters made for
+    /// them. Text that has a character without such a form stays as it is.
+    fn push_script_text(&mut self, text: &str, source_range: Range<usize>, script: Script) {
+        let Some(converted) = text
+            .chars()
+            .map(|character| script.convert(character))
+            .collect::<Option<Vec<_>>>()
+        else {
+            self.push_text(text, source_range);
+            return;
+        };
+        // One piece per character, since the converted ones take up more bytes than the source.
+        let mut source_start = source_range.start;
+        let last = converted.len().saturating_sub(1);
+        for (index, character) in converted.into_iter().enumerate() {
+            let source_end = if index == last {
+                source_range.end
+            } else {
+                (source_start + 1).min(source_range.end)
+            };
+            self.push_text(character.encode_utf8(&mut [0; 4]), source_start..source_end);
+            source_start = source_end;
+        }
     }
 
     fn push_highlighted_text(
@@ -7811,6 +7910,86 @@ mod tests {
         assert_eq!(nested.left(), px(80.));
         assert_eq!(two.top(), one.bottom(), "items of a tight list have no gap");
         assert_eq!(nested.top(), two.bottom());
+    }
+
+    fn html_options() -> MarkdownOptions {
+        MarkdownOptions {
+            parse_html: true,
+            ..Default::default()
+        }
+    }
+
+    fn rendered_line_texts(rendered: &RenderedText) -> Vec<String> {
+        rendered
+            .lines
+            .iter()
+            .map(|line| line.layout.text())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn test_scripts_use_unicode_characters(cx: &mut TestAppContext) {
+        let source = "H<sub>2</sub>O and x<sup>23</sup>, 1<sup>aQ</sup>";
+        let rendered = render_markdown_with_options(source, None, html_options(), cx);
+        assert_eq!(rendered_line_texts(&rendered), ["H₂O and x²³, 1aQ"]);
+        let three = source.find("3<").expect("source has a 3");
+        assert_eq!(rendered.text_for_range(three..three + 1), "³");
+        assert_eq!(rendered.text_for_range(0..source.len()), "H₂O and x²³, 1aQ");
+    }
+
+    #[test]
+    fn test_every_script_character_has_a_pair() {
+        for character in "0123456789+-=()".chars() {
+            assert!(Script::Super.convert(character).is_some());
+            assert!(Script::Sub.convert(character).is_some());
+        }
+        assert_eq!(Script::Super.convert('W'), Some('ᵂ'));
+        assert_eq!(Script::Super.convert('z'), Some('ᶻ'));
+        assert_eq!(Script::Sub.convert('x'), Some('ₓ'));
+        assert_eq!(Script::Sub.convert('b'), None);
+    }
+
+    #[gpui::test]
+    fn test_details_open_and_close(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let source = "<details><summary>More</summary>\n\nhidden\n\n</details>\n\nafter\n\n\
+                      <details open><summary>Open</summary><p>shown</p></details>";
+        let markdown =
+            cx.new(|cx| Markdown::new_with_options(source.into(), None, None, html_options(), cx));
+        cx.run_until_parked();
+        let rendered_text = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view(|_, _| MarkdownTestView {
+            markdown: markdown.clone(),
+            style: MarkdownStyle::default(),
+            code_span_link: None,
+            rendered_text: rendered_text.clone(),
+        });
+        cx.run_until_parked();
+        let texts = || rendered_text.borrow().as_ref().map(rendered_line_texts);
+        assert_eq!(
+            texts(),
+            Some(
+                ["More", "after", "Open", "shown"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+
+        let mut click = |selector: &'static str| {
+            let bounds = cx.debug_bounds(selector).expect("summary should be drawn");
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            cx.run_until_parked();
+        };
+        click("markdown_details_0");
+        click("markdown_details_1");
+        assert_eq!(
+            texts(),
+            Some(
+                ["More", "hidden", "after", "Open"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
     }
 
     #[test]
