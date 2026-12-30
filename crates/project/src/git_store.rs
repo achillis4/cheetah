@@ -10986,6 +10986,70 @@ impl Repository {
         })
     }
 
+    /// What `head` changed since it was split from `base`. Only for repositories on this computer.
+    pub fn load_changes_between(
+        &self,
+        base: String,
+        head: String,
+        cx: &App,
+    ) -> Task<Result<CommitDiff>> {
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let _permit = object_read_limiter.acquire_arc().await;
+            let RepositoryState::Local(LocalRepositoryState { backend, .. }) =
+                repository_state.await.map_err(|err| anyhow::anyhow!(err))?
+            else {
+                anyhow::bail!("the repository is on another computer");
+            };
+            let changes = backend
+                .diff_tree(DiffTreeType::MergeBase {
+                    base: base.into(),
+                    head: head.clone().into(),
+                })
+                .await?;
+            let mut changes = changes.entries.into_iter().collect::<Vec<_>>();
+            changes.sort_by(|(left, _), (right, _)| left.cmp(right));
+            let revisions = changes
+                .iter()
+                .flat_map(|(path, status)| {
+                    let new = format!("{head}:{}", path.as_unix_str());
+                    match status {
+                        TreeDiffStatus::Added => vec![new],
+                        TreeDiffStatus::Modified { old } => vec![new, old.to_string()],
+                        TreeDiffStatus::Deleted { old } => vec![old.to_string()],
+                    }
+                })
+                .collect();
+            let mut contents = backend.load_revisions(revisions).await?.into_iter();
+            // Only files have contents. Submodules are shown empty, like files that are binary.
+            let mut next_content = || contents.next().flatten().unwrap_or_default();
+            let files = changes
+                .into_iter()
+                .map(|(path, status)| {
+                    let new_content =
+                        (!matches!(status, TreeDiffStatus::Deleted { .. })).then(&mut next_content);
+                    let old_content =
+                        (!matches!(status, TreeDiffStatus::Added)).then(&mut next_content);
+                    let is_binary = [&new_content, &old_content]
+                        .into_iter()
+                        .flatten()
+                        .any(|content| is_binary_content(content));
+                    git::repository::CommitFile {
+                        path,
+                        old_content,
+                        new_content,
+                        is_binary,
+                    }
+                })
+                .collect();
+            Ok(decode_commit_diff(git::repository::CommitDiff {
+                files,
+                is_shallow_boundary: false,
+            }))
+        })
+    }
+
     pub fn load_conflict_sides(&self, path: RepoPath, cx: &App) -> Task<Result<ConflictSides>> {
         let repository_id = self.snapshot.id;
         let repository_state = self.repository_state.clone();

@@ -338,6 +338,10 @@ pub mod git {
             ViewStash,
             /// Opens both sides of a file with merge conflicts next to each other, above the result.
             OpenMergeEditor,
+            /// Shows the changes of an open pull request on GitHub, to comment on and approve.
+            ReviewPullRequest,
+            /// Writes a review comment about the line with the cursor in a pull request.
+            AddReviewComment,
             /// Restores a deleted file from the versions that were kept when it was saved.
             RestoreDeletedFile,
             /// Opens the git worktree selector.

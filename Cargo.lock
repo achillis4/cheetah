@@ -4533,6 +4533,7 @@ dependencies = [
  "strum",
  "sysinfo",
  "task",
+ "tempfile",
  "terminal",
  "theme",
  "theme_settings",

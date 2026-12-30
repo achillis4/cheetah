@@ -497,6 +497,11 @@ fn git_panel_context_menu(
             })
             .action_disabled_when(!has_stash_items, t!("Stash Pop"), StashPop.boxed_clone())
             .action(t!("View Stash"), wu_actions::git::ViewStash.boxed_clone())
+            .separator()
+            .action(
+                t!("Review Pull Request…"),
+                wu_actions::git::ReviewPullRequest.boxed_clone(),
+            )
             .when(include_copy_paths, |context_menu| {
                 context_menu
                     .separator()

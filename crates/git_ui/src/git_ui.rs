@@ -60,6 +60,8 @@ mod merge_editor;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
+mod pull_request;
+mod pull_request_view;
 pub(crate) mod remote_output;
 pub mod repository_selector;
 mod saved_versions;
@@ -137,6 +139,7 @@ pub fn init(cx: &mut App) {
         repository_selector::register(workspace);
         file_versions::register(workspace);
         merge_editor::register(workspace);
+        pull_request_view::register(workspace);
         saved_versions::register(workspace);
         git_picker::register(workspace);
 

@@ -386,7 +386,9 @@ impl GitRepository for FakeGitRepository {
             Ok(revisions
                 .into_iter()
                 .map(|rev| {
-                    let (prefix, path) = rev.split_once(':')?;
+                    let Some((prefix, path)) = rev.split_once(':') else {
+                        return state.oids.get(&rev.parse::<Oid>().ok()?).cloned();
+                    };
                     if prefix.is_empty()
                         && let Some((stage, path)) = path.split_once(':')
                     {
