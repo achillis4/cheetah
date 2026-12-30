@@ -1,4 +1,5 @@
 mod file_info_modal;
+mod outline_section;
 pub mod project_panel_settings;
 mod undo;
 mod utils;
@@ -166,6 +167,7 @@ pub struct ProjectPanel {
     context_menu: Option<DeployedContextMenu>,
     filename_editor: Entity<Editor>,
     timeline: Option<AnyView>,
+    outline: Option<Entity<outline_section::OutlineSection>>,
     clipboard: Option<ClipboardEntry>,
     _dragged_entry_destination: Option<Arc<Path>>,
     workspace: WeakEntity<Workspace>,
@@ -933,6 +935,7 @@ impl ProjectPanel {
                 context_menu: None,
                 filename_editor,
                 timeline: git_ui_core::build_timeline(workspace, window, cx),
+                outline: None,
                 clipboard: None,
                 _dragged_entry_destination: None,
                 workspace: workspace.weak_handle(),
@@ -7906,6 +7909,7 @@ impl Render for ProjectPanel {
                     .w_full()
                     .child(self.render_entries(window, cx)),
             )
+            .children(self.outline.clone())
             .children(timeline)
     }
 }
@@ -8705,6 +8709,11 @@ impl Panel for ProjectPanel {
     }
 
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(outline) = &self.outline {
+            outline.update(cx, |outline, cx| {
+                outline.set_project_panel_active(active, window, cx)
+            });
+        }
         if active {
             cx.defer_in(window, |panel, window, cx| {
                 panel.preload_initial_entry_icons(window, cx);
@@ -8724,6 +8733,30 @@ impl Panel for ProjectPanel {
 }
 
 impl ProjectPanel {
+    /// Shows the outline panel as a section below the file tree instead of in a dock.
+    pub fn set_outline_panel(
+        &mut self,
+        outline_panel: Arc<dyn workspace::dock::PanelHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.outline =
+            Some(cx.new(|cx| outline_section::OutlineSection::new(outline_panel, window, cx)));
+        cx.notify();
+    }
+
+    pub fn outline_contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.outline
+            .as_ref()
+            .is_some_and(|outline| outline.read(cx).contains_focus(window, cx))
+    }
+
+    pub fn focus_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(outline) = &self.outline {
+            outline.update(cx, |outline, cx| outline.expand_and_focus(window, cx));
+        }
+    }
+
     pub fn select_path_for_test(&mut self, project_path: ProjectPath, cx: &App) {
         let Some(worktree) = self
             .project

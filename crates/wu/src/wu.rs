@@ -653,9 +653,40 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
             }
         }
 
+        // The outline is a section of the project panel, as in VS Code's Explorer.
+        async fn add_project_panel_with_outline(
+            project_panel: impl Future<Output = anyhow::Result<Entity<ProjectPanel>>> + 'static,
+            outline_panel: impl Future<Output = anyhow::Result<Entity<OutlinePanel>>> + 'static,
+            workspace_handle: WeakEntity<Workspace>,
+            mut cx: gpui::AsyncWindowContext,
+        ) {
+            let (project_panel, outline_panel) = futures::join!(project_panel, outline_panel);
+            let Some(project_panel) = project_panel.context("failed to load panel").log_err()
+            else {
+                return;
+            };
+            let outline_panel = outline_panel.context("failed to load panel").log_err();
+            workspace_handle
+                .update_in(&mut cx, |workspace, window, cx| {
+                    if let Some(outline_panel) = outline_panel {
+                        let outline_panel: Arc<dyn workspace::dock::PanelHandle> =
+                            Arc::new(outline_panel);
+                        project_panel.update(cx, |project_panel, cx| {
+                            project_panel.set_outline_panel(outline_panel, window, cx)
+                        });
+                    }
+                    workspace.add_panel(project_panel, window, cx);
+                })
+                .log_err();
+        }
+
         futures::join!(
-            add_panel_when_ready(project_panel, workspace_handle.clone(), cx.clone()),
-            add_panel_when_ready(outline_panel, workspace_handle.clone(), cx.clone()),
+            add_project_panel_with_outline(
+                project_panel,
+                outline_panel,
+                workspace_handle.clone(),
+                cx.clone()
+            ),
             add_panel_when_ready(search_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(terminal_panel, workspace_handle.clone(), cx.clone()),
             add_panel_when_ready(git_panel, workspace_handle.clone(), cx.clone()),
@@ -979,7 +1010,17 @@ fn register_actions(
              _: &outline_panel::ToggleFocus,
              window: &mut Window,
              cx: &mut Context<Workspace>| {
-                workspace.toggle_panel_focus::<OutlinePanel>(window, cx);
+                let Some(project_panel) = workspace.panel::<ProjectPanel>(cx) else {
+                    return;
+                };
+                if project_panel.read(cx).outline_contains_focus(window, cx) {
+                    window.focus(&workspace.active_pane().focus_handle(cx), cx);
+                } else if let Some(project_panel) = workspace.focus_panel::<ProjectPanel>(window, cx)
+                {
+                    project_panel.update(cx, |project_panel, cx| {
+                        project_panel.focus_outline(window, cx)
+                    });
+                }
             },
         )
         .register_action(
