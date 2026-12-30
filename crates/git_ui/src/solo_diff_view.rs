@@ -1,3 +1,4 @@
+use crate::file_versions::{FileVersion, ShownVersion, observe_history};
 use crate::{
     git_panel::GitStatusEntry, git_panel_settings::GitPanelSettings, git_status_icon,
     unstaged_diff::UnstagedDiffHunkRenderer,
@@ -92,6 +93,15 @@ pub struct SoloDiffView {
 }
 
 impl SoloDiffView {
+    pub(crate) fn file_version(&self) -> FileVersion {
+        FileVersion {
+            repository: self.repository.clone(),
+            path: self.repo_path.clone(),
+            version: ShownVersion::WorkingCopy,
+            workspace: self.workspace.clone(),
+        }
+    }
+
     pub(crate) fn open_or_focus(
         entry: GitStatusEntry,
         base: SoloDiffBase,
@@ -665,6 +675,7 @@ pub struct SoloDiffStyleToolbar {
 
 pub struct SoloDiffGitToolbar {
     solo_diff: Option<WeakEntity<SoloDiffView>>,
+    history_subscription: Option<Subscription>,
 }
 
 impl SoloDiffStyleToolbar {
@@ -764,7 +775,10 @@ impl Render for SoloDiffStyleToolbar {
 
 impl SoloDiffGitToolbar {
     pub fn new(_: &mut Context<Self>) -> Self {
-        Self { solo_diff: None }
+        Self {
+            solo_diff: None,
+            history_subscription: None,
+        }
     }
 
     fn solo_diff(&self) -> Option<Entity<SoloDiffView>> {
@@ -808,6 +822,10 @@ impl ToolbarItemView for SoloDiffGitToolbar {
         self.solo_diff = active_pane_item
             .and_then(|item| item.act_as::<SoloDiffView>(cx))
             .map(|entity| entity.downgrade());
+        let version = self
+            .solo_diff()
+            .map(|solo_diff| solo_diff.read(cx).file_version());
+        self.history_subscription = observe_history(version.as_ref(), cx);
         if self.solo_diff.is_some() {
             ToolbarItemLocation::PrimaryRight
         } else {
@@ -878,6 +896,8 @@ impl Render for SoloDiffGitToolbar {
         };
 
         let focus_handle = solo_diff.focus_handle(cx);
+        let file_version = solo_diff.read(cx).file_version();
+        let file_version_buttons = file_version.render_buttons(cx);
         let solo_diff = solo_diff.read(cx);
         let button_states = solo_diff.button_states(cx);
         let status_entry = solo_diff
@@ -899,6 +919,7 @@ impl Render for SoloDiffGitToolbar {
                 DiffStat::new("solo-diff-stat", stat.added as usize, stat.deleted as usize)
             }))
             .child(Divider::vertical().ml_1())
+            .child(file_version_buttons)
             .child(
                 h_group_sm()
                     .child(

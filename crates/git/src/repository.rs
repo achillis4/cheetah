@@ -1206,6 +1206,13 @@ pub trait GitRepository: Send + Sync {
         commit_limit: usize,
     ) -> BoxFuture<'_, Result<Vec<FileHistoryChangedFileSets>>>;
 
+    /// The name that the file now at `path` had in `commit`, if it is part of its history.
+    fn path_at_commit(
+        &self,
+        path: RepoPath,
+        commit: String,
+    ) -> BoxFuture<'_, Result<Option<RepoPath>>>;
+
     fn commit_data_reader(&self) -> Result<CommitDataReader>;
 
     fn create_ref(&self, ref_name: String, commit: String) -> BoxFuture<'_, Result<()>>;
@@ -3853,6 +3860,35 @@ impl GitRepository for RealGitRepository {
         .boxed()
     }
 
+    fn path_at_commit(
+        &self,
+        path: RepoPath,
+        commit: String,
+    ) -> BoxFuture<'_, Result<Option<RepoPath>>> {
+        let git = self.git_binary();
+        async move {
+            let output = git
+                .build_command(&[
+                    "log",
+                    "--follow",
+                    "--name-only",
+                    "-z",
+                    "--format=%x1e%H",
+                    "--",
+                    path.as_unix_str(),
+                ])
+                .output()
+                .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "git log failed:\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            parse_path_at_commit(&String::from_utf8_lossy(&output.stdout), path, &commit)
+        }
+        .boxed()
+    }
+
     fn commit_data_reader(&self) -> Result<CommitDataReader> {
         let git_binary = self.git_binary();
 
@@ -3960,6 +3996,29 @@ async fn read_single_commit_response<R: smol::io::AsyncBufRead + Unpin>(
     let content_str = String::from_utf8_lossy(&content);
     parse_cat_file_commit(*sha, &content_str)
         .ok_or_else(|| anyhow!("failed to parse commit {}", sha))
+}
+
+fn parse_path_at_commit(
+    output: &str,
+    current_path: RepoPath,
+    commit: &str,
+) -> Result<Option<RepoPath>> {
+    let mut path = current_path;
+    for record in output.split('\x1e') {
+        let mut fields = record.split('\0');
+        let sha = fields.next().unwrap_or_default().trim();
+        // Merges don't list their files.
+        if let Some(name) = fields
+            .map(|field| field.trim_start_matches('\n'))
+            .find(|field| !field.is_empty())
+        {
+            path = RepoPath::new(name)?;
+        }
+        if sha == commit {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
 }
 
 fn parse_file_history_changed_files_output(
@@ -6434,6 +6493,44 @@ mod tests {
 
         let details = repo.show("docs/rewrite".to_string()).await.unwrap();
         assert_eq!(details.sha.as_ref(), commit_sha.to_string());
+    }
+
+    #[gpui::test]
+    async fn test_path_at_commit_follows_renames(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        git_init_repo(directory.path());
+        let contents = (0..20).map(|line| format!("{line}\n")).collect::<String>();
+        fs::write(directory.path().join("old name.txt"), contents).unwrap();
+        git_command(directory.path(), ["add", "."]);
+        git_command(directory.path(), ["commit", "-m", "one"]);
+        let first = git_command_output(directory.path(), ["rev-parse", "HEAD"]);
+        git_command(directory.path(), ["mv", "old name.txt", "new.txt"]);
+        git_command(directory.path(), ["commit", "-m", "two"]);
+        let second = git_command_output(directory.path(), ["rev-parse", "HEAD"]);
+
+        let repository = RealGitRepository::new(
+            &directory.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        let path = RepoPath::new("new.txt").unwrap();
+        for (commit, expected) in [
+            (first.trim(), Some("old name.txt")),
+            (second.trim(), Some("new.txt")),
+            ("0000000000000000000000000000000000000000", None),
+        ] {
+            assert_eq!(
+                repository
+                    .path_at_commit(path.clone(), commit.to_string())
+                    .await
+                    .unwrap(),
+                expected.map(|name| RepoPath::new(name).unwrap())
+            );
+        }
     }
 
     #[test]

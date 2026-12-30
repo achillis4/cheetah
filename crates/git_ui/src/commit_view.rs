@@ -1,3 +1,4 @@
+use crate::file_versions::{FileVersion, ShownVersion, observe_history, parse_sha};
 use anyhow::{Context as _, Result};
 use buffer_diff::BufferDiff;
 use collections::HashMap;
@@ -14,10 +15,10 @@ use git::{
     parse_git_remote_url,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity,
+    AnyElement, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity, EntityId,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
-    PromptButton, PromptLevel, Render, ScrollHandle, StatefulInteractiveElement as _, Styled, Task,
-    WeakEntity, Window, actions,
+    PromptButton, PromptLevel, Render, ScrollHandle, StatefulInteractiveElement as _, Styled,
+    Subscription, Task, WeakEntity, Window, actions,
 };
 use i18n::t;
 use language::{
@@ -289,9 +290,48 @@ impl CommitView {
             file_filter,
             None,
             false,
+            None,
             window,
             cx,
         )
+    }
+
+    /// Shows what a commit changed in the file that is now at `path`, taking the place of
+    /// `replaced_item`.
+    pub(crate) fn open_file_version(
+        commit_sha: String,
+        repo: WeakEntity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        path: RepoPath,
+        replaced_item: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        Self::open_with_options(
+            commit_sha,
+            repo,
+            workspace,
+            None,
+            Some(path),
+            None,
+            false,
+            replaced_item,
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn file_version(this: &Entity<Self>, cx: &App) -> Option<FileVersion> {
+        let view = this.read(cx);
+        Some(FileVersion {
+            repository: view.repository.clone(),
+            path: view.file_filter.clone()?,
+            version: ShownVersion::Commit {
+                sha: parse_sha(&view.commit.sha)?,
+                item_id: this.entity_id(),
+            },
+            workspace: view.workspace.clone(),
+        })
     }
 
     pub fn open_at_file(
@@ -310,6 +350,7 @@ impl CommitView {
             None,
             Some(path),
             false,
+            None,
             window,
             cx,
         )
@@ -323,6 +364,7 @@ impl CommitView {
         file_filter: Option<RepoPath>,
         scroll_to: Option<RepoPath>,
         ignore_shallow_boundary: bool,
+        replaced_item: Option<EntityId>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -344,8 +386,29 @@ impl CommitView {
                 let commit_details = commit_details.log_err()?;
 
                 // Filter to specific file if requested
-                if let Some(ref filter_path) = file_filter {
-                    commit_diff.files.retain(|f| &f.path == filter_path);
+                if let Some(filter_path) = &file_filter {
+                    let mut path_at_commit = Some(filter_path.clone());
+                    if !commit_diff.is_shallow_boundary
+                        && !commit_diff
+                            .files
+                            .iter()
+                            .any(|file| file.path == *filter_path)
+                    {
+                        // The file had another name before it was renamed.
+                        path_at_commit = repo
+                            .update(cx, |repo, _| {
+                                repo.path_at_commit(filter_path.clone(), commit_sha.clone())
+                            })
+                            .ok()?
+                            .await
+                            .log_err()
+                            .and_then(|path| path.log_err())
+                            .flatten();
+                    }
+                    // Without the old name, the whole commit is better than nothing.
+                    if let Some(path) = path_at_commit {
+                        commit_diff.files.retain(|file| file.path == path);
+                    }
                 }
 
                 let repo = repo.upgrade()?;
@@ -373,6 +436,23 @@ impl CommitView {
 
                         let pane = workspace.active_pane();
                         pane.update(cx, |pane, cx| {
+                            let replaced_index = pane
+                                .items()
+                                .position(|item| Some(item.item_id()) == replaced_item);
+                            if let Some(ix) = replaced_index
+                                && let Some(replaced_item) = replaced_item
+                            {
+                                pane.remove_item(replaced_item, false, false, window, cx);
+                                pane.add_item(
+                                    Box::new(commit_view),
+                                    true,
+                                    true,
+                                    Some(ix),
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
                             let ix = pane.items().position(|item| {
                                 let commit_view = item.downcast::<CommitView>();
                                 commit_view
@@ -738,6 +818,7 @@ impl CommitView {
                                                     file_filter,
                                                     None,
                                                     false,
+                                                    None,
                                                     window,
                                                     cx,
                                                 )
@@ -771,6 +852,7 @@ impl CommitView {
                                     file_filter.clone(),
                                     None,
                                     true,
+                                    None,
                                     window,
                                     cx,
                                 );
@@ -1544,11 +1626,15 @@ impl Render for CommitView {
 
 pub struct CommitViewToolbar {
     commit_view: Option<WeakEntity<CommitView>>,
+    history_subscription: Option<Subscription>,
 }
 
 impl CommitViewToolbar {
     pub fn new() -> Self {
-        Self { commit_view: None }
+        Self {
+            commit_view: None,
+            history_subscription: None,
+        }
     }
 }
 
@@ -1560,6 +1646,8 @@ impl Render for CommitViewToolbar {
             return div();
         };
 
+        let file_version_buttons =
+            CommitView::file_version(&commit_view, cx).map(|version| version.render_buttons(cx));
         let commit_view_ref = commit_view.read(cx);
         let is_stash = commit_view_ref.stash.is_some();
 
@@ -1597,6 +1685,7 @@ impl Render for CommitViewToolbar {
                         .child(Divider::vertical()),
                 )
             })
+            .children(file_version_buttons)
             .child(
                 IconButton::new("buffer-search", IconName::MagnifyingGlass)
                     .icon_size(IconSize::Small)
@@ -1652,6 +1741,8 @@ impl ToolbarItemView for CommitViewToolbar {
     ) -> ToolbarItemLocation {
         if let Some(entity) = active_pane_item.and_then(|i| i.act_as::<CommitView>(cx)) {
             self.commit_view = Some(entity.downgrade());
+            self.history_subscription =
+                observe_history(CommitView::file_version(&entity, cx).as_ref(), cx);
             return ToolbarItemLocation::PrimaryRight;
         }
         self.commit_view = None;

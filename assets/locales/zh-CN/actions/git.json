@@ -124,6 +124,10 @@
   "git::LeaderAndFollower": {
     "name": "主导者与跟随者"
   },
+  "git::NextFileVersion": {
+    "name": "文件的下一个版本",
+    "description": "打开文件的下一个版本。"
+  },
   "git::OpenFileAtHead": {
     "name": "在项目中打开文件"
   },
@@ -145,6 +149,10 @@
   },
   "git::PopCurrentStash": {
     "name": "弹出当前储藏"
+  },
+  "git::PreviousFileVersion": {
+    "name": "文件的上一个版本",
+    "description": "打开文件的上一个版本。"
   },
   "git::Pull": {
     "name": "拉取",

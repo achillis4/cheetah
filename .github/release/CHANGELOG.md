@@ -20,6 +20,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Show how many unchanged lines a file diff leaves out, with buttons to reveal them a few at a time.
 - Show the current branch and the commits to pull and push in the status bar.
 - List the commits that changed the open file in a Timeline section below the file tree.
+- Step through the earlier versions of a file with buttons in its diff.
 - Free memory after closing a Git diff on Linux.
 
 ## 1.8.1 - 2026-12-22

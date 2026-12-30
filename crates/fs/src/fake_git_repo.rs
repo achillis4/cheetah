@@ -1800,6 +1800,14 @@ impl GitRepository for FakeGitRepository {
         async move { Ok(vec![FileHistoryChangedFileSets::default(); paths.len()]) }.boxed()
     }
 
+    fn path_at_commit(
+        &self,
+        _path: RepoPath,
+        _commit: String,
+    ) -> BoxFuture<'_, Result<Option<RepoPath>>> {
+        async move { Ok(None) }.boxed()
+    }
+
     fn commit_data_reader(&self) -> Result<CommitDataReader> {
         let fs = self.fs.clone();
         let dot_git_path = self.dot_git_path.clone();

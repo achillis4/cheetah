@@ -7466,6 +7466,22 @@ impl Repository {
         )
     }
 
+    /// The name that the file now at `path` had in `commit`. Unknown for remote projects.
+    pub fn path_at_commit(
+        &mut self,
+        path: RepoPath,
+        commit: String,
+    ) -> oneshot::Receiver<Result<Option<RepoPath>>> {
+        self.send_job("path_at_commit", None, move |git_repo, _cx| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.path_at_commit(path, commit).await
+                }
+                RepositoryState::Remote(_) => Ok(None),
+            }
+        })
+    }
+
     pub fn file_history_changed_files(
         &mut self,
         paths: Vec<RepoPath>,

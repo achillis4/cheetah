@@ -61,6 +61,10 @@ actions!(
         Blame,
         /// Shows the git history for the selected file, folder, or project.
         FileHistory,
+        /// Opens the previous version of the file.
+        PreviousFileVersion,
+        /// Opens the next version of the file.
+        NextFileVersion,
         /// Opens a permalink for the selected file on its Git hosting provider.
         OpenFilePermalink,
         /// Copies a permalink for the selected file on its Git hosting provider.
