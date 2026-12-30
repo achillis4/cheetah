@@ -22,6 +22,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - List the commits that changed the open file in a Timeline section below the file tree.
 - Step through the earlier versions of a file with buttons in its diff.
 - Show the commits that changed the selected lines, from the right-click menu of the editor.
+- Load large diffs faster on Linux computers without a graphics card.
 - Free memory after closing a Git diff on Linux.
 
 ## 1.8.1 - 2026-12-22

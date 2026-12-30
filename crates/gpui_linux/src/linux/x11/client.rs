@@ -2162,28 +2162,34 @@ impl X11ClientState {
     ) -> RegistrationToken {
         self.loop_handle
             .insert_source(calloop::timer::Timer::immediate(), {
-                move |mut instant, (), client| {
+                move |instant, (), client| {
+                    let mut frame_time = Duration::ZERO;
+                    let mut last_interaction = None;
                     let xcb_connection = {
                         let mut state = client.0.borrow_mut();
                         let xcb_connection = state.xcb_connection.clone();
                         if let Some(window) = state.windows.get_mut(&x_window) {
                             let window = window.window.clone();
                             drop(state);
+                            let frame_start = Instant::now();
                             window.refresh(RequestFrameOptions {
                                 require_presentation: false,
                                 force_render: false,
                             });
+                            frame_time = frame_start.elapsed();
+                            last_interaction = window.last_interaction.get();
                         }
                         xcb_connection
                     };
                     client.process_x11_events(&xcb_connection).log_err();
 
-                    // Take into account that some frames have been skipped
-                    let now = Instant::now();
-                    while instant < now {
-                        instant += refresh_rate;
-                    }
-                    calloop::timer::TimeoutAction::ToInstant(instant)
+                    calloop::timer::TimeoutAction::ToInstant(next_frame_instant(
+                        instant,
+                        Instant::now(),
+                        frame_time,
+                        refresh_rate,
+                        last_interaction,
+                    ))
                 }
             })
             .expect("Failed to initialize window refresh timer")
@@ -3019,9 +3025,56 @@ fn xkb_state_for_key_event(xkb: &xkbc::State, event_state: xproto::KeyButMask) -
     key_event_state
 }
 
+/// Without a graphics card, a frame can take several times longer than the refresh interval. The
+/// next one would then always be due already, and work on the main thread would only advance by
+/// one step per frame. So after a slow frame, that work gets as much time as the frame took,
+/// except while someone is typing or scrolling, when the frames matter more.
+fn next_frame_instant(
+    mut due: Instant,
+    now: Instant,
+    frame_time: Duration,
+    refresh_rate: Duration,
+    last_interaction: Option<Instant>,
+) -> Instant {
+    const MAX_PAUSE: Duration = Duration::from_millis(250);
+    const INTERACTION_TIME: Duration = Duration::from_millis(300);
+
+    // Take into account that some frames have been skipped
+    while due < now {
+        due += refresh_rate;
+    }
+    let is_interacting = last_interaction.is_some_and(|instant| {
+        now.saturating_duration_since(instant) < INTERACTION_TIME + frame_time
+    });
+    if frame_time > refresh_rate && !is_interacting {
+        due = due.max(now + frame_time.min(MAX_PAUSE));
+    }
+    due
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_slow_frames_leave_time_for_other_work() {
+        let refresh_rate = Duration::from_millis(16);
+        let start = Instant::now();
+        let wait = |frame_time: u64, last_interaction: Option<Instant>| {
+            let frame_time = Duration::from_millis(frame_time);
+            let now = start + frame_time;
+            next_frame_instant(start, now, frame_time, refresh_rate, last_interaction) - now
+        };
+
+        assert_eq!(wait(5, None), Duration::from_millis(11));
+        assert_eq!(wait(80, None), Duration::from_millis(80));
+        assert_eq!(wait(2000, None), Duration::from_millis(250));
+        assert!(wait(80, Some(start)) <= refresh_rate);
+        assert_eq!(
+            wait(80, start.checked_sub(Duration::from_secs(1))),
+            Duration::from_millis(80)
+        );
+    }
 
     fn test_keymap(layouts: &str) -> xkbc::Keymap {
         test_keymap_with_variant(layouts, "")
