@@ -31713,6 +31713,11 @@ async fn test_multi_file_diff_parses_base_text_of_visible_files_only(cx: &mut Te
     cx.run_until_parked();
     cx.executor().advance_clock(Duration::from_millis(100));
     cx.run_until_parked();
+    // Files are parsed once the view has stayed still for a moment.
+    assert_eq!(base_text_has_language(cx), [true, false, false]);
+    cx.executor()
+        .advance_clock(VISIBLE_PARSE_SCROLL_SETTLE_TIME);
+    cx.run_until_parked();
     assert_eq!(base_text_has_language(cx), [true, false, true]);
 }
 
@@ -35603,7 +35608,9 @@ async fn test_background_tabs_parse_once_shown(cx: &mut TestAppContext) {
     let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let mut cx = VisualTestContext::from_window(*window, cx);
     let workspace = window
-        .read_with(&mut cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .read_with(&mut cx, |multi_workspace, _| {
+            multi_workspace.workspace().clone()
+        })
         .unwrap();
     let worktree_id = workspace.update_in(&mut cx, |workspace, _, cx| {
         workspace.project().update(cx, |project, cx| {

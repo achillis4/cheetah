@@ -279,6 +279,9 @@ const VISIBLE_BUFFER_PARSE_BUDGET: Duration = if cfg!(any(test, feature = "test-
     Duration::from_millis(8)
 };
 const MAX_VISIBLE_BUFFER_LEN_TO_PARSE_SYNCHRONOUSLY: usize = 64 * 1024;
+/// How long a multibuffer must stay still before the files it shows are parsed,
+/// so that paging through a large diff skips the files it only passes.
+const VISIBLE_PARSE_SCROLL_SETTLE_TIME: Duration = Duration::from_millis(200);
 const MAX_SELECTION_HISTORY_LEN: usize = 1024;
 const MIN_LANGUAGE_DETECTION_LEN: usize = 20;
 const LANGUAGE_DETECTION_DEBOUNCE_TIMEOUT: Duration = Duration::from_millis(200);
@@ -1130,6 +1133,8 @@ pub struct Editor {
     colors: Option<LspColorData>,
     code_lens: Option<CodeLensState>,
     post_scroll_update: Task<()>,
+    last_scrolled_at: Option<Instant>,
+    deferred_visible_parse: Task<()>,
     refresh_colors_task: Task<()>,
     refresh_code_lens_task: Task<()>,
     use_document_folding_ranges: bool,
@@ -2452,6 +2457,8 @@ impl Editor {
             inlay_hints: None,
             next_color_inlay_id: 0,
             post_scroll_update: Task::ready(()),
+            last_scrolled_at: None,
+            deferred_visible_parse: Task::ready(()),
             linked_edit_ranges: Default::default(),
             in_project_search: false,
             previous_search_ranges: None,
@@ -2529,6 +2536,7 @@ impl Editor {
             window,
             |editor, _, e: &EditorEvent, window, cx| match e {
                 EditorEvent::ScrollPositionChanged { local, .. } => {
+                    editor.last_scrolled_at = Some(cx.background_executor().now());
                     if *local {
                         editor.hide_signature_help(cx, SignatureHelpHiddenBy::Escape);
                         editor.hide_blame_popover(true, cx);
@@ -11066,6 +11074,9 @@ impl Editor {
         row_infos: &[RowInfo],
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.defer_visible_parse_while_scrolling(cx) {
+            return false;
+        }
         let mut started_at = None;
         let mut parsed_synchronously = false;
         for buffer_id in row_infos
@@ -11098,6 +11109,37 @@ impl Editor {
         parsed_synchronously
     }
 
+    /// Returns true while a multibuffer is being scrolled, after making sure that
+    /// the files it shows are parsed once it has stayed still for a moment.
+    fn defer_visible_parse_while_scrolling(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.buffer.read(cx).is_singleton() {
+            return false;
+        }
+        let Some(last_scrolled_at) = self.last_scrolled_at else {
+            return false;
+        };
+        let since_scroll = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(last_scrolled_at);
+        let Some(remaining) = VISIBLE_PARSE_SCROLL_SETTLE_TIME
+            .checked_sub(since_scroll)
+            .filter(|remaining| !remaining.is_zero())
+        else {
+            return false;
+        };
+        self.deferred_visible_parse = cx.spawn(async move |editor, cx| {
+            cx.background_executor().timer(remaining).await;
+            editor
+                .update(cx, |editor, cx| {
+                    editor.request_visible_base_text_highlighting(cx);
+                    cx.notify();
+                })
+                .ok();
+        });
+        true
+    }
+
     fn register_visible_buffers(&mut self, cx: &mut Context<Self>) {
         if !self.lsp_data_enabled() {
             return;
@@ -11116,6 +11158,9 @@ impl Editor {
     /// the file is on screen, as VS Code's multi-file diff only tokenizes the
     /// files it shows.
     pub(crate) fn request_visible_base_text_highlighting(&mut self, cx: &mut Context<Self>) {
+        if self.defer_visible_parse_while_scrolling(cx) {
+            return;
+        }
         let all_diff_hunks_expanded = self.buffer.read(cx).all_diff_hunks_expanded();
         for buffer in self.visible_buffers(cx) {
             let buffer_id = buffer.read(cx).remote_id();
