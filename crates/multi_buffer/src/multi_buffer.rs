@@ -2318,9 +2318,6 @@ impl MultiBuffer {
             return;
         }
 
-        if self.all_diff_hunks_expanded() {
-            diff.update(cx, |diff, cx| diff.request_base_text_highlighting(cx));
-        }
         self.buffer_diff_changed(
             diff.clone(),
             Some(text::Anchor::min_max_range_for_buffer(buffer_id)),
@@ -2338,7 +2335,6 @@ impl MultiBuffer {
         let snapshot = diff.read(cx).base_text(cx);
         let base_text_buffer_id = snapshot.remote_id();
         let diff_change_range = 0..snapshot.len();
-        diff.update(cx, |diff, cx| diff.request_base_text_highlighting(cx));
         self.snapshot.get_mut().has_inverted_diff = true;
         self.inverted_buffer_diff_changed(
             diff.clone(),
@@ -2366,14 +2362,6 @@ impl MultiBuffer {
 
     pub fn set_all_diff_hunks_expanded(&mut self, cx: &mut Context<Self>) {
         self.snapshot.get_mut().all_diff_hunks_expanded = true;
-        let diffs = self
-            .diffs
-            .values()
-            .map(|state| state.diff.clone())
-            .collect::<Vec<_>>();
-        for diff in diffs {
-            diff.update(cx, |diff, cx| diff.request_base_text_highlighting(cx));
-        }
         self.expand_or_collapse_diff_hunks(vec![Anchor::Min..Anchor::Max], true, cx);
     }
 
@@ -2512,10 +2500,13 @@ impl MultiBuffer {
         let mut snapshot = self.snapshot.get_mut();
         let mut excerpt_edits = Vec::new();
         let mut last_hunk_row = None;
+        // Editors request highlighting for the files they show when every hunk is
+        // expanded, so that files scrolled out of view are not parsed.
+        let request_highlighting = expand && !snapshot.all_diff_hunks_expanded;
         let mut expanded_buffer_ids = HashSet::default();
         for (range, end_anchor) in ranges {
             for diff_hunk in snapshot.diff_hunks_in_range(range) {
-                if expand {
+                if request_highlighting {
                     expanded_buffer_ids.insert(diff_hunk.buffer_id);
                 }
                 if let Some(end_anchor) = &end_anchor

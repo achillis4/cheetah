@@ -1957,6 +1957,9 @@ impl Editor {
                     buffer.add_diff(diff, cx);
                 }
             });
+            editor.update(cx, |editor, cx| {
+                editor.request_visible_base_text_highlighting(cx)
+            });
         })
     }
 }
