@@ -8,7 +8,7 @@ use pulldown_cmark::{
 use std::{ops::Range, sync::Arc};
 use util::markdown::generate_heading_slug;
 
-use crate::{html, path_range::PathWithRange};
+use crate::{MarkdownOptions, html, path_range::PathWithRange};
 
 pub const PARSE_OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_FOOTNOTES)
@@ -429,12 +429,34 @@ fn yaml_frontmatter_candidate(text: &str) -> Option<&str> {
     None
 }
 
+#[cfg(test)]
 pub(crate) fn parse_markdown_with_options(
     text: &str,
     parse_html: bool,
     parse_heading_slugs: bool,
     parse_metadata_blocks: bool,
 ) -> ParsedMarkdownData {
+    parse_markdown(
+        text,
+        MarkdownOptions {
+            parse_html,
+            parse_heading_slugs,
+            render_metadata_blocks: parse_metadata_blocks,
+            ..Default::default()
+        },
+    )
+}
+
+pub(crate) fn parse_markdown(text: &str, options: MarkdownOptions) -> ParsedMarkdownData {
+    let MarkdownOptions {
+        parse_html,
+        parse_heading_slugs,
+        render_metadata_blocks: parse_metadata_blocks,
+        parse_math,
+        ..
+    } = options;
+    let mut body_options = PARSE_OPTIONS;
+    body_options.set(Options::ENABLE_MATH, parse_math);
     let mut state = ParseState::default();
     let mut language_names = HashSet::default();
     let mut language_paths = HashSet::default();
@@ -469,7 +491,7 @@ pub(crate) fn parse_markdown_with_options(
         }
     }
     let body_start = frontmatter.last().map_or(0, |(_, range)| range.end);
-    let parser = Parser::new_ext(&text[body_start..], PARSE_OPTIONS);
+    let parser = Parser::new_ext(&text[body_start..], body_options);
     let mut link_definition_spans = parser
         .reference_definitions()
         .iter()
@@ -962,7 +984,29 @@ pub(crate) fn parse_markdown_with_options(
             pulldown_cmark::Event::TaskListMarker(checked) => {
                 state.push_event(range, MarkdownEvent::TaskListMarker(checked))
             }
-            pulldown_cmark::Event::InlineMath(_) | pulldown_cmark::Event::DisplayMath(_) => {}
+            pulldown_cmark::Event::InlineMath(tex) => {
+                // Two prices, as in `$5/$10`, are not a formula.
+                let is_followed_by_digit =
+                    text[range.end..].starts_with(|next: char| next.is_ascii_digit());
+                if is_followed_by_digit {
+                    state.push_event(range, MarkdownEvent::Text);
+                } else {
+                    state.push_event(
+                        range,
+                        MarkdownEvent::Math {
+                            tex: SharedString::from(tex.into_string()),
+                            display: false,
+                        },
+                    );
+                }
+            }
+            pulldown_cmark::Event::DisplayMath(tex) => state.push_event(
+                range,
+                MarkdownEvent::Math {
+                    tex: SharedString::from(tex.into_string()),
+                    display: true,
+                },
+            ),
         }
     }
 
@@ -1162,6 +1206,8 @@ pub enum MarkdownEvent {
     Html,
     /// An inline HTML node.
     InlineHtml,
+    /// A TeX formula, without its dollar signs.
+    Math { tex: SharedString, display: bool },
     /// A reference to a footnote with given label, which may or may not be defined
     /// by an event with a `Tag::FootnoteDefinition` tag. Definitions and references to them may
     /// occur in any order.
@@ -1364,10 +1410,10 @@ mod tests {
     use super::MarkdownTag::*;
     use super::*;
 
-    const CONDITIONAL_OPTIONS: Options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    const UNWANTED_OPTIONS: Options = Options::ENABLE_MATH
-        .union(Options::ENABLE_DEFINITION_LIST)
-        .union(Options::ENABLE_WIKILINKS);
+    const CONDITIONAL_OPTIONS: Options =
+        Options::ENABLE_YAML_STYLE_METADATA_BLOCKS.union(Options::ENABLE_MATH);
+    const UNWANTED_OPTIONS: Options =
+        Options::ENABLE_DEFINITION_LIST.union(Options::ENABLE_WIKILINKS);
 
     #[test]
     fn all_options_considered() {
@@ -2372,6 +2418,40 @@ mod tests {
                 !has_empty_substituted_text,
                 "<br> in \"{input}\" should not produce empty SubstitutedText"
             );
+        }
+    }
+
+    #[test]
+    fn test_math_is_only_parsed_on_request() {
+        let formulas = |source: &str, parse_math: bool| {
+            parse_markdown(
+                source,
+                MarkdownOptions {
+                    parse_math,
+                    ..Default::default()
+                },
+            )
+            .events
+            .into_iter()
+            .filter_map(|(range, event)| match event {
+                Math { tex, display } => {
+                    Some((source[range].to_string(), tex.to_string(), display))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        let source = "a $x^2$ b\n\n$$\ny\n$$\n";
+        assert_eq!(formulas(source, false), []);
+        assert_eq!(
+            formulas(source, true),
+            [
+                ("$x^2$".to_string(), "x^2".to_string(), false),
+                ("$$\ny\n$$".to_string(), "\ny\n".to_string(), true),
+            ]
+        );
+        for prices in ["from $5 to $10", "$5/$10", "it costs $5", r"\$a\$", "`$a$`"] {
+            assert_eq!(formulas(prices, true), [], "{prices}");
         }
     }
 

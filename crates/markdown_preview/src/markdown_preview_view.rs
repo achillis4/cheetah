@@ -492,6 +492,7 @@ impl MarkdownPreviewView {
                         parse_html: true,
                         parse_heading_slugs: true,
                         render_metadata_blocks: true,
+                        parse_math: true,
                         ..Default::default()
                     },
                     cx,

@@ -1,4 +1,5 @@
 pub mod html;
+mod math;
 pub mod parser;
 mod path_range;
 mod selection;
@@ -40,7 +41,7 @@ use language::{CharClassifier, Language, LanguageRegistry, ResolvedHighlights};
 use parser::CodeBlockMetadata;
 use parser::{
     MarkdownEvent, MarkdownTag, MarkdownTagEnd, ParsedMetadataBlock, parse_links_and_block_quotes,
-    parse_links_only, parse_markdown_with_options,
+    parse_links_only, parse_markdown,
 };
 use pulldown_cmark::{Alignment, BlockQuoteKind};
 use sum_tree::TreeMap;
@@ -49,6 +50,7 @@ use ui::{Checkbox, CopyButton, ScrollAxes, Scrollbars, Tooltip, WithScrollbar, p
 use util::ResultExt;
 
 use crate::html::html_parser::{ParsedHtmlDetails, ParsedHtmlElement};
+use crate::math::{FORMULA_SCALE, Formula};
 use crate::parser::CodeBlockKind;
 
 /// A callback function that can be used to customize the style of links based on the destination URL.
@@ -428,6 +430,8 @@ pub struct MarkdownOptions {
     pub parse_html: bool,
     pub parse_heading_slugs: bool,
     pub render_metadata_blocks: bool,
+    /// Draws TeX formulas between dollar signs
+    pub parse_math: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1025,11 +1029,10 @@ impl Markdown {
 
     fn start_background_parse(&self, cx: &Context<Self>) -> Task<()> {
         let source = self.source.clone();
+        let options = self.options;
+        let previous_formulas = self.parsed_markdown.formulas.clone();
         let should_parse_links_only = self.options.parse_links_only;
         let should_parse_block_quotes = self.options.parse_block_quotes;
-        let should_parse_html = self.options.parse_html;
-        let should_parse_heading_slugs = self.options.parse_heading_slugs;
-        let should_parse_metadata_blocks = self.options.render_metadata_blocks;
         let language_registry = self.language_registry.clone();
         let fallback = self.fallback_code_block_language.clone();
 
@@ -1053,6 +1056,7 @@ impl Markdown {
                         footnote_definitions: HashMap::default(),
                         link_definition_spans: Arc::default(),
                         continued_details: BTreeMap::default(),
+                        formulas: Arc::default(),
                         fallback_code_block_language: None,
                         code_block_highlights: Arc::default(),
                     },
@@ -1060,12 +1064,7 @@ impl Markdown {
                 );
             }
 
-            let parsed = parse_markdown_with_options(
-                &source,
-                should_parse_html,
-                should_parse_heading_slugs,
-                should_parse_metadata_blocks,
-            );
+            let parsed = parse_markdown(&source, options);
             let events = parsed.events;
             let language_names = parsed.language_names;
             let paths = parsed.language_paths;
@@ -1134,6 +1133,20 @@ impl Markdown {
                 }
             }
 
+            let mut formulas = Formulas::default();
+            for (_, event) in &events {
+                if let MarkdownEvent::Math { tex, display } = event {
+                    let key = (tex.clone(), *display);
+                    let formula = match previous_formulas.get(&key) {
+                        Some(formula) => formula.clone(),
+                        None if formulas.contains_key(&key) => continue,
+                        None => Formula::render(tex, *display).map(Arc::new),
+                    };
+                    formulas.insert(key, formula);
+                }
+            }
+            let formulas = Arc::new(formulas);
+
             let mut parsed = ParsedMarkdown {
                 source,
                 events: Arc::from(events),
@@ -1146,6 +1159,7 @@ impl Markdown {
                 footnote_definitions,
                 link_definition_spans: Arc::from(link_definition_spans),
                 continued_details,
+                formulas,
                 fallback_code_block_language,
                 code_block_highlights: Arc::default(),
             };
@@ -1277,12 +1291,17 @@ pub struct ParsedMarkdown {
     pub footnote_definitions: HashMap<SharedString, usize>,
     pub(crate) link_definition_spans: Arc<[Range<usize>]>,
     pub(crate) continued_details: BTreeMap<usize, Range<usize>>,
+    pub(crate) formulas: Arc<Formulas>,
     pub(crate) fallback_code_block_language: Option<Arc<Language>>,
     pub(crate) code_block_highlights: Arc<CodeBlockHighlights>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct MarkdownEventIndex(usize);
+
+/// Drawn formulas by their TeX and whether they stand on their own line. `None` marks those that
+/// can't be drawn.
+type Formulas = HashMap<(SharedString, bool), Option<Arc<Formula>>>;
 
 pub(crate) type CodeBlockHighlights = HashMap<MarkdownEventIndex, ResolvedHighlights>;
 
@@ -1686,6 +1705,58 @@ impl MarkdownElement {
             builder.push_code_chip_text(text, range, chip_background);
             builder.pop_text_style();
         }
+    }
+
+    fn push_markdown_formula(
+        &self,
+        builder: &mut MarkdownElementBuilder,
+        formula: Arc<Formula>,
+        source: &str,
+        range: Range<usize>,
+        window: &Window,
+    ) {
+        let style = builder.text_style();
+        let text_size = style.font_size.to_pixels(window.rem_size());
+        let font_size = text_size * FORMULA_SCALE;
+        let text_system = window.text_system();
+        let font_id = text_system.resolve_font(&style.font());
+        let space_width = text_system
+            .advance(font_id, text_size, NO_BREAK_SPACE)
+            .map(|advance| advance.width)
+            .ok()
+            .filter(|width| *width > Pixels::ZERO)
+            .unwrap_or(text_size * 0.25);
+        let space_count = ((font_size * formula.width) / space_width).ceil().max(1.) as usize;
+
+        // Lines center the ascent and descent of the font in their height, so a formula that
+        // reaches further than the font needs the same room on both sides.
+        let ascent = text_system.ascent(font_id, text_size);
+        let descent = text_system.descent(font_id, text_size).abs();
+        let margin = px(2.);
+        let needed_height = (font_size * formula.height * 2. - ascent + descent)
+            .max(font_size * formula.depth * 2. - descent + ascent)
+            + margin * 2.;
+        let line_height = self
+            .style
+            .paragraph_line_height
+            .to_pixels(style.font_size, window.rem_size());
+        if needed_height > line_height {
+            let line_height = &mut builder.pending_line.line_height;
+            *line_height =
+                Some(line_height.map_or(needed_height, |height| height.max(needed_height)));
+        }
+
+        let start = builder.pending_line.text.len();
+        let placeholder = String::from(NO_BREAK_SPACE).repeat(space_count);
+        builder.push_text(&placeholder, range.clone());
+        builder.pending_line.formulas.push(LineFormula {
+            rendered_range: start..start + placeholder.len(),
+            source: source[range.clone()].to_string().into(),
+            source_range: range,
+            formula,
+            font_size,
+            color: style.color,
+        });
     }
 
     fn push_markdown_image(
@@ -3256,6 +3327,48 @@ impl Element for MarkdownElement {
                 MarkdownEvent::TaskListMarker(_) => {
                     // handled inside the `MarkdownTag::Item` case
                 }
+                MarkdownEvent::Math { tex, display } => {
+                    let formula = parsed_markdown
+                        .formulas
+                        .get(&(tex.clone(), *display))
+                        .cloned()
+                        .flatten();
+                    let source = &parsed_markdown.source;
+                    match formula {
+                        Some(formula) if *display => {
+                            builder.push_div(
+                                div()
+                                    .id(("markdown-formula", range.start))
+                                    .flex()
+                                    .w_full()
+                                    .my_2()
+                                    .whitespace_nowrap()
+                                    .overflow_x_scroll()
+                                    .restrict_scroll_to_axis(),
+                                range,
+                                markdown_end,
+                            );
+                            builder.push_div(div().flex_none().mx_auto(), range, markdown_end);
+                            self.push_markdown_formula(
+                                &mut builder,
+                                formula,
+                                source,
+                                range.clone(),
+                                window,
+                            );
+                            builder.pop_div();
+                            builder.pop_div();
+                        }
+                        Some(formula) => self.push_markdown_formula(
+                            &mut builder,
+                            formula,
+                            source,
+                            range.clone(),
+                            window,
+                        ),
+                        None => builder.push_text(&source[range.clone()], range.clone()),
+                    }
+                }
                 MarkdownEvent::FootnoteReference(label) => {
                     builder.push_footnote_ref(label.clone(), range.clone());
                     builder.push_text_style(self.style.link.clone());
@@ -3806,6 +3919,21 @@ struct PendingLine {
     /// Rendered (not source) indices, so chips hug the glyphs and ignore
     /// unrendered characters like the surrounding backticks
     code_chips: Vec<(Range<usize>, Hsla)>,
+    formulas: Vec<LineFormula>,
+    /// Set when a formula needs more height than a line of text
+    line_height: Option<Pixels>,
+}
+
+const NO_BREAK_SPACE: char = '\u{a0}';
+
+/// A formula in a line of text, which is painted over spaces that take up its width.
+struct LineFormula {
+    rendered_range: Range<usize>,
+    source_range: Range<usize>,
+    source: SharedString,
+    formula: Arc<Formula>,
+    font_size: Pixels,
+    color: Hsla,
 }
 
 struct ListStackEntry {
@@ -4250,24 +4378,32 @@ impl MarkdownElementBuilder {
             text_align,
             highlights,
             code_chips: line.code_chips.into_iter().collect(),
+            formulas: line.formulas,
             table_bounds: self.table.bounds.clone(),
         });
         // Text in a hidden block is never laid out, so it has no position to click or select.
         let hidden = self.div_stack.iter().any(|entry| entry.hidden);
         if hidden {
             self.append_child(text.into_any());
-        } else if rendered_line.highlights.is_empty() && rendered_line.code_chips.is_empty() {
+        } else if rendered_line.highlights.is_empty()
+            && rendered_line.code_chips.is_empty()
+            && rendered_line.formulas.is_empty()
+        {
             self.rendered_lines.push(rendered_line);
             self.append_child(text.into_any());
         } else {
             self.rendered_lines.push(rendered_line.clone());
-            self.append_child(
-                HighlightedLine {
-                    text,
-                    line: rendered_line,
-                }
-                .into_any_element(),
-            );
+            let highlighted_line = HighlightedLine {
+                text,
+                line: rendered_line,
+            };
+            self.append_child(match line.line_height {
+                Some(line_height) => div()
+                    .line_height(line_height)
+                    .child(highlighted_line)
+                    .into_any_element(),
+                None => highlighted_line.into_any_element(),
+            });
         }
     }
 
@@ -4344,6 +4480,7 @@ impl Element for HighlightedLine {
         layout.paint_background(window, cx).log_err();
         self.line.paint_highlights(window);
         layout.paint_foreground(window, cx).log_err();
+        self.line.paint_formulas(window, cx);
     }
 }
 
@@ -4365,6 +4502,7 @@ struct RenderedLine {
     highlights: SmallVec<[(Range<usize>, Hsla); 1]>,
     /// Inline code chip ranges intersecting this line, in rendered indices
     code_chips: SmallVec<[(Range<usize>, Hsla); 1]>,
+    formulas: Vec<LineFormula>,
     table_bounds: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
 }
 
@@ -4413,6 +4551,50 @@ impl RenderedLine {
                 },
             );
         }
+    }
+
+    fn paint_formulas(&self, window: &mut Window, cx: &App) {
+        if self.formulas.is_empty() {
+            return;
+        }
+        let wrapped_line_segments = self.wrapped_line_segments();
+        let line_height = self.layout.line_height();
+        for formula in &self.formulas {
+            let Some(segment) = wrapped_line_segments
+                .iter()
+                .find(|segment| formula.rendered_range.start < segment.end)
+            else {
+                continue;
+            };
+            let text = &segment.layout.unwrapped_layout;
+            let baseline_offset = (line_height - text.ascent - text.descent) / 2. + text.ascent;
+            let width = formula.font_size * formula.formula.width;
+            let mut spaces: Option<Bounds<Pixels>> = None;
+            self.for_each_bounds_in_rendered_range(
+                &wrapped_line_segments,
+                formula.rendered_range.clone(),
+                |bounds| {
+                    spaces.get_or_insert(bounds);
+                },
+            );
+            if let Some(spaces) = spaces {
+                let left = spaces.left() + ((spaces.size.width - width) / 2.).max(Pixels::ZERO);
+                formula.formula.paint(
+                    left,
+                    spaces.top() + baseline_offset,
+                    formula.font_size,
+                    formula.color,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn formula_at(&self, rendered_start: usize) -> Option<&LineFormula> {
+        self.formulas
+            .iter()
+            .find(|formula| formula.rendered_range.start == rendered_start)
     }
 
     /// Painted between run backgrounds and glyphs so opaque highlight colors do not hide the text.
@@ -4567,6 +4749,13 @@ impl RenderedLine {
             Ok(ix) => &self.source_mappings[ix],
             Err(ix) => &self.source_mappings[ix - 1],
         };
+        if let Some(formula) = self.formula_at(mapping.rendered_index) {
+            return if source_index >= formula.source_range.end {
+                formula.rendered_range.end
+            } else {
+                formula.rendered_range.start
+            };
+        }
         (mapping.rendered_index + (source_index - mapping.source_index)).min(self.layout.len())
     }
 
@@ -4582,7 +4771,16 @@ impl RenderedLine {
             Ok(ix) => &self.source_mappings[ix],
             Err(ix) => &self.source_mappings[ix - 1],
         };
-        mapping.source_index + (rendered_index - mapping.rendered_index)
+        self.source_index_in_mapping(mapping, rendered_index)
+    }
+
+    fn source_index_in_mapping(&self, mapping: &SourceMapping, rendered_index: usize) -> usize {
+        let offset = rendered_index - mapping.rendered_index;
+        match self.formula_at(mapping.rendered_index) {
+            Some(formula) if offset > formula.rendered_range.len() / 2 => formula.source_range.end,
+            Some(formula) => formula.source_range.start,
+            None => mapping.source_index + offset,
+        }
     }
 
     /// Returns the source index for use as an exclusive range end at a word/selection boundary.
@@ -4600,8 +4798,7 @@ impl RenderedLine {
         {
             Ok(ix) => ix,
             Err(ix) => {
-                return self.source_mappings[ix - 1].source_index
-                    + (rendered_index - self.source_mappings[ix - 1].rendered_index);
+                return self.source_index_in_mapping(&self.source_mappings[ix - 1], rendered_index);
             }
         };
 
@@ -4609,8 +4806,8 @@ impl RenderedLine {
         if ix > 0 {
             let prev_mapping = &self.source_mappings[ix - 1];
             let mapping = &self.source_mappings[ix];
-            let prev_segment_len = mapping.rendered_index - prev_mapping.rendered_index;
-            let prev_source_end = prev_mapping.source_index + prev_segment_len;
+            let prev_source_end =
+                self.source_index_in_mapping(prev_mapping, mapping.rendered_index);
             if prev_source_end < mapping.source_index {
                 return prev_source_end;
             }
@@ -4889,9 +5086,10 @@ impl RenderedText {
             }
 
             let line_rendered_start = line.source_mappings.first().unwrap().rendered_index;
-            let rendered_index_in_line =
-                line.rendered_index_for_source_index(source_index) - line_rendered_start;
             let text = line.layout.text();
+            let rendered_index_in_line = text.ceil_char_boundary(
+                line.rendered_index_for_source_index(source_index) - line_rendered_start,
+            );
 
             let scope = line.language.as_ref().map(|l| l.default_scope());
             let classifier = CharClassifier::new(scope);
@@ -4966,8 +5164,21 @@ impl RenderedText {
                 line.rendered_index_for_source_index(range.end)
             }
             .min(text.len());
+            // Substituted characters can take up more bytes than their source.
+            let start = text.ceil_char_boundary(start);
+            let end = text.ceil_char_boundary(end);
 
-            accumulator.push_str(&text[start..end]);
+            let mut copied_until = start;
+            for formula in &line.formulas {
+                let formula_range = &formula.rendered_range;
+                if formula_range.start < copied_until || formula_range.end > end {
+                    continue;
+                }
+                accumulator.push_str(&text[copied_until..formula_range.start]);
+                accumulator.push_str(&formula.source);
+                copied_until = formula_range.end;
+            }
+            accumulator.push_str(&text[copied_until..end]);
             accumulator.push('\n');
         }
         // Remove trailing newline
@@ -5000,6 +5211,7 @@ impl RenderedText {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::parse_markdown_with_options;
     use gpui::{
         Background, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout,
         Modifiers, NoopTextSystem, PlatformTextSystem, RenderGlyphParams, RenderImage, ScrollDelta,
@@ -7947,6 +8159,39 @@ mod tests {
         assert_eq!(Script::Super.convert('z'), Some('ᶻ'));
         assert_eq!(Script::Sub.convert('x'), Some('ₓ'));
         assert_eq!(Script::Sub.convert('b'), None);
+    }
+
+    #[gpui::test]
+    fn test_formulas_take_up_space_and_copy_as_tex(cx: &mut TestAppContext) {
+        let options = MarkdownOptions {
+            parse_math: true,
+            ..Default::default()
+        };
+        let source = "so $x^2$ **is** $\\frac{1}{2}$ or $\\nope$\n\n$$\ny\n$$";
+        let rendered = render_markdown_with_options(source, None, options, cx);
+        let [text, display] = &*rendered.lines else {
+            panic!("expected two lines, found {}", rendered.lines.len());
+        };
+        assert_eq!(text.formulas.len(), 2);
+        assert_eq!(display.formulas.len(), 1);
+        assert!(text.layout.text().ends_with(r" or $\nope$"));
+        assert!(
+            text.layout.line_height() > px(24.),
+            "a fraction needs a taller line than text"
+        );
+        assert_eq!(
+            rendered.text_for_range(0..source.len()),
+            "so $x^2$ is $\\frac{1}{2}$ or $\\nope$\n$$\ny\n$$"
+        );
+
+        let square = source.find("$x").expect("source has a formula");
+        assert_eq!(rendered.text_for_range(0..square + 2), "so ");
+        assert_eq!(rendered.text_for_range(square..square + 5), "$x^2$");
+        for index in 0..=text.layout.len() {
+            let source_index = text.source_index_for_rendered_index(index);
+            assert!(!(square + 1..square + 5).contains(&source_index));
+            assert!(source.is_char_boundary(source_index));
+        }
     }
 
     #[gpui::test]
