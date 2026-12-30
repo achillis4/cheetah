@@ -4,6 +4,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 
 ## Unreleased
 
+- Fix the file tree being covered when the Outline and Timeline sections are both open.
 - Use less memory and CPU for open files in a git repository: the committed version is parsed only when its deleted lines are shown.
 
 ## 1.9.0 - 2026-12-29

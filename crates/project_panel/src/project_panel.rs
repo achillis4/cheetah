@@ -7905,8 +7905,9 @@ impl Render for ProjectPanel {
             .child(
                 div()
                     .flex_1()
-                    .min_h_0()
+                    .min_h(relative(0.2))
                     .w_full()
+                    .overflow_hidden()
                     .child(self.render_entries(window, cx)),
             )
             .children(self.outline.clone())

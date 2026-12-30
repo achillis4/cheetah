@@ -341,6 +341,7 @@ impl Timeline {
             .flex_1()
             .min_h_0()
             .w_full()
+            .overflow_hidden()
             .child(
                 uniform_list(
                     "timeline-entries",
@@ -484,8 +485,12 @@ impl Render for Timeline {
             .border_color(cx.theme().colors().border)
             .child(self.render_header(cx))
             .when(!self.collapsed, |this| {
+                // Shrinks with the Outline section when both don't fit, so the
+                // file tree above keeps its share.
                 this.h(self.height)
                     .max_h(relative(0.8))
+                    .flex_shrink_1()
+                    .min_h(MIN_HEIGHT)
                     .child(self.render_body(window, cx))
                     .child(self.render_resize_handle(cx))
                     .on_drag_move(cx.listener(
