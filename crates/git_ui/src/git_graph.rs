@@ -1956,7 +1956,7 @@ impl GitGraph {
                                 let GraphDataResponse {
                                     commits,
                                     is_loading,
-                                    error: _,
+                                    ..
                                 } = repository.graph_data(
                                     source.clone(),
                                     *order,
@@ -3785,7 +3785,7 @@ impl GitGraph {
                         let GraphDataResponse {
                             commits,
                             is_loading,
-                            error: _,
+                            ..
                         } = repository.graph_data(
                             self.log_source.clone(),
                             self.log_order,

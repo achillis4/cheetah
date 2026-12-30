@@ -40,8 +40,8 @@ use git::{
         Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
         CreateWorktreeTarget, DiffType, FetchOptions, FileHistoryChangedFileSets,
         GitCommitTemplate, GitRepository, GitRepositoryCheckpoint, InitialGraphCommitData,
-        LogOrder, LogSource, MergeOutcome, PushOptions, Remote, RemoteCommandOutput, RepoPath,
-        ResetMode, SearchCommitArgs, UpstreamTrackingStatus, Worktree as GitWorktree,
+        LogOrder, LogPage, LogSource, MergeOutcome, PushOptions, Remote, RemoteCommandOutput,
+        RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus, Worktree as GitWorktree,
         delete_branch_flag, is_binary_content,
     },
     stash::{GitStash, StashEntry},
@@ -692,15 +692,30 @@ pub struct InitialGitGraphData {
     fetch_task: Task<()>,
     // Set before `FullyLoaded` is emitted, while `fetch_task` is still running.
     finished: bool,
+    /// How many commits have been asked for, or `None` for all of them.
+    wanted: Option<usize>,
+    /// Whether loading stopped before the end, because no more commits were asked for.
+    has_more: bool,
     pub error: Option<SharedString>,
     pub commit_data: Vec<Arc<InitialGraphCommitData>>,
     pub commit_oid_to_index: HashMap<Oid, usize>,
     subscribers: Vec<async_channel::Sender<Result<Vec<Arc<InitialGraphCommitData>>, SharedString>>>,
 }
 
+impl InitialGitGraphData {
+    fn wants_more(&self) -> bool {
+        self.has_more
+            && self
+                .wanted
+                .is_none_or(|wanted| wanted > self.commit_data.len())
+    }
+}
+
 pub struct GraphDataResponse<'a> {
     pub commits: &'a [Arc<InitialGraphCommitData>],
     pub is_loading: bool,
+    /// Whether there are more commits than have been asked for.
+    pub has_more: bool,
     pub error: Option<SharedString>,
 }
 
@@ -4080,6 +4095,22 @@ impl GitStore {
                 .context("missing initial graph data log source")?,
         )?;
 
+        let page = LogPage {
+            skip: payload.skip as usize,
+            max_count: payload.max_count.map(|max_count| max_count as usize),
+        };
+        if page != LogPage::default() {
+            return Self::initial_graph_data_page(
+                repository_handle,
+                log_source,
+                log_order,
+                page,
+                &mut cx,
+            )
+            .await
+            .map(|pages| pages.boxed());
+        }
+
         let (subscriber_sender, subscriber_receiver) = async_channel::unbounded();
         let (cached_commits, error, is_loading) =
             repository_handle.update(&mut cx, |repository, cx| {
@@ -4158,7 +4189,49 @@ impl GitStore {
         })
         .detach();
 
-        Ok(response_rx)
+        Ok(response_rx.boxed())
+    }
+
+    async fn initial_graph_data_page(
+        repository: Entity<Repository>,
+        log_source: LogSource,
+        log_order: LogOrder,
+        page: LogPage,
+        cx: &mut AsyncApp,
+    ) -> Result<futures::stream::BoxStream<'static, Result<proto::GetInitialGraphDataResponse>>>
+    {
+        let state = repository
+            .read_with(cx, |repository, _| repository.repository_state.clone())
+            .await
+            .map_err(|error| anyhow!(error))?;
+        let RepositoryState::Local(LocalRepositoryState { backend, .. }) = state else {
+            anyhow::bail!("this repository is not on this machine");
+        };
+        let (commits_tx, commits_rx) = async_channel::unbounded();
+        let (mut response_tx, response_rx) = mpsc::unbounded();
+        cx.background_spawn(async move {
+            let load = backend.initial_graph_data(log_source, log_order, page, commits_tx);
+            let mut commit_responses = response_tx.clone();
+            let forward = async move {
+                while let Ok(commits) = commits_rx.recv().await {
+                    let response = proto::GetInitialGraphDataResponse {
+                        commits: commits
+                            .iter()
+                            .map(|commit| initial_graph_commit_to_proto(commit))
+                            .collect(),
+                    };
+                    if commit_responses.send(Ok(response)).await.is_err() {
+                        return;
+                    }
+                }
+            };
+            let (result, ()) = futures::join!(load, forward);
+            if let Err(error) = result {
+                response_tx.send(Err(error)).await.log_err();
+            }
+        })
+        .detach();
+        Ok(response_rx.boxed())
     }
 
     async fn handle_search_commits(
@@ -7595,93 +7668,147 @@ impl Repository {
         range: Range<usize>,
         cx: &mut Context<Self>,
     ) -> GraphDataResponse<'_> {
-        let initial_commit_data = self
-            .initial_graph_data
-            .entry((log_source.clone(), log_order))
-            .or_insert_with(|| {
-                let state = self.repository_state.clone();
-                let log_source = log_source.clone();
+        self.load_graph_data((log_source, log_order), None, range, cx)
+    }
 
-                let fetch_task = cx.spawn(async move |repository, cx| {
-                    let state = state.await;
-                    let result = match state {
-                        Ok(RepositoryState::Local(LocalRepositoryState { backend, .. })) => {
-                            Self::local_git_graph_data(
-                                repository.clone(),
-                                backend,
-                                log_source.clone(),
-                                log_order,
-                                cx,
-                            )
-                            .await
-                        }
-                        Ok(RepositoryState::Remote(remote)) => {
-                            Self::remote_git_graph_data(
-                                repository.clone(),
-                                remote,
-                                log_source.clone(),
-                                log_order,
-                                cx,
-                            )
-                            .await
-                        }
-                        Err(e) => Err(SharedString::from(e)),
-                    };
+    /// Like `graph_data`, but only loads the first `count` commits. Asking for a higher count
+    /// later loads the rest of them.
+    pub fn first_graph_data(
+        &mut self,
+        log_source: LogSource,
+        log_order: LogOrder,
+        count: usize,
+        cx: &mut Context<Self>,
+    ) -> GraphDataResponse<'_> {
+        self.load_graph_data((log_source, log_order), Some(count), 0..count, cx)
+    }
 
-                    repository
-                        .update(cx, |repository, cx| {
-                            if let Some(data) = repository
-                                .initial_graph_data
-                                .get_mut(&(log_source.clone(), log_order))
-                            {
-                                data.finished = true;
-                                match &result {
-                                    Ok(()) => {
-                                        cx.emit(RepositoryEvent::GraphEvent(
-                                            (log_source.clone(), log_order),
-                                            GitGraphEvent::FullyLoaded,
-                                        ));
-                                    }
-                                    Err(fetch_task_error) => {
-                                        data.subscribers.retain(|sender| {
-                                            sender.try_send(Err(fetch_task_error.clone())).is_ok()
-                                        });
-                                        data.error = Some(fetch_task_error.clone());
-                                        cx.emit(RepositoryEvent::GraphEvent(
-                                            (log_source.clone(), log_order),
-                                            GitGraphEvent::LoadingError,
-                                        ));
-                                    }
-                                }
-                                data.subscribers.clear();
-                            } else {
-                                debug_panic!(
-                                    "This task would be dropped if this entry doesn't exist"
-                                );
-                            }
-                        })
-                        .log_err();
-                });
-
-                InitialGitGraphData {
-                    fetch_task,
-                    finished: false,
-                    error: None,
-                    commit_data: Vec::new(),
-                    commit_oid_to_index: HashMap::default(),
-                    subscribers: Vec::new(),
+    fn load_graph_data(
+        &mut self,
+        key: (LogSource, LogOrder),
+        wanted: Option<usize>,
+        range: Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> GraphDataResponse<'_> {
+        let state = self.repository_state.clone();
+        let data = match self.initial_graph_data.entry(key.clone()) {
+            Entry::Occupied(entry) => {
+                let data = entry.into_mut();
+                data.wanted = data
+                    .wanted
+                    .zip(wanted)
+                    .map(|(previous, wanted)| previous.max(wanted));
+                if data.finished && data.error.is_none() && data.wants_more() {
+                    data.finished = false;
+                    data.fetch_task = Self::fetch_graph_data(state, key, cx);
                 }
-            });
+                data
+            }
+            Entry::Vacant(entry) => entry.insert(InitialGitGraphData {
+                fetch_task: Self::fetch_graph_data(state, key, cx),
+                finished: false,
+                wanted,
+                has_more: false,
+                error: None,
+                commit_data: Vec::new(),
+                commit_oid_to_index: HashMap::default(),
+                subscribers: Vec::new(),
+            }),
+        };
 
-        let max_start = initial_commit_data.commit_data.len().saturating_sub(1);
-        let max_end = initial_commit_data.commit_data.len();
+        let max_start = data.commit_data.len().saturating_sub(1);
+        let max_end = data.commit_data.len();
 
         GraphDataResponse {
-            commits: &initial_commit_data.commit_data
-                [range.start.min(max_start)..range.end.min(max_end)],
-            is_loading: !initial_commit_data.finished && !initial_commit_data.fetch_task.is_ready(),
-            error: initial_commit_data.error.clone(),
+            commits: &data.commit_data[range.start.min(max_start)..range.end.min(max_end)],
+            is_loading: !data.finished && !data.fetch_task.is_ready(),
+            has_more: data.has_more || range.end < max_end,
+            error: data.error.clone(),
         }
+    }
+
+    fn fetch_graph_data(
+        state: Shared<Task<Result<RepositoryState, String>>>,
+        key: (LogSource, LogOrder),
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |repository, cx| {
+            let state = state.await;
+            loop {
+                let page = repository.read_with(cx, |repository, _| {
+                    let data = repository.initial_graph_data.get(&key)?;
+                    let skip = data.commit_data.len();
+                    Some(LogPage {
+                        skip,
+                        max_count: data.wanted.map(|wanted| wanted.saturating_sub(skip)),
+                    })
+                });
+                let Ok(Some(page)) = page else {
+                    return;
+                };
+                let (log_source, log_order) = key.clone();
+                let result = match &state {
+                    Ok(RepositoryState::Local(LocalRepositoryState { backend, .. })) => {
+                        Self::local_git_graph_data(
+                            repository.clone(),
+                            backend.clone(),
+                            log_source,
+                            log_order,
+                            page,
+                            cx,
+                        )
+                        .await
+                    }
+                    Ok(RepositoryState::Remote(remote)) => {
+                        Self::remote_git_graph_data(
+                            repository.clone(),
+                            remote.clone(),
+                            log_source,
+                            log_order,
+                            page,
+                            cx,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(SharedString::from(error.clone())),
+                };
+
+                let finished = repository
+                    .update(cx, |repository, cx| {
+                        let Some(data) = repository.initial_graph_data.get_mut(&key) else {
+                            debug_panic!("This task would be dropped if this entry doesn't exist");
+                            return true;
+                        };
+                        let event = match result {
+                            Ok(()) => {
+                                let received = data.commit_data.len() - page.skip;
+                                data.has_more = page
+                                    .max_count
+                                    .is_some_and(|max_count| received >= max_count);
+                                if data.wants_more() {
+                                    return false;
+                                }
+                                GitGraphEvent::FullyLoaded
+                            }
+                            Err(error) => {
+                                data.subscribers
+                                    .retain(|sender| sender.try_send(Err(error.clone())).is_ok());
+                                data.error = Some(error);
+                                GitGraphEvent::LoadingError
+                            }
+                        };
+                        data.finished = true;
+                        data.subscribers.clear();
+                        cx.emit(RepositoryEvent::GraphEvent(key.clone(), event));
+                        true
+                    })
+                    .log_err()
+                    .unwrap_or(true);
+                if finished {
+                    return;
+                }
+            }
+        })
     }
 
     async fn append_initial_graph_commits(
@@ -7704,6 +7831,14 @@ impl Repository {
                     }
 
                     for commit_data in initial_graph_commit_data {
+                        // A commit made between two pages moves the rest down, so the next page
+                        // can start with commits that are already here.
+                        if graph_data
+                            .commit_oid_to_index
+                            .contains_key(&commit_data.sha)
+                        {
+                            continue;
+                        }
                         graph_data
                             .commit_oid_to_index
                             .insert(commit_data.sha, graph_data.commit_data.len());
@@ -7730,6 +7865,7 @@ impl Repository {
         backend: Arc<dyn GitRepository>,
         log_source: LogSource,
         log_order: LogOrder,
+        page: LogPage,
         cx: &mut AsyncApp,
     ) -> Result<(), SharedString> {
         let (request_tx, request_rx) =
@@ -7739,7 +7875,7 @@ impl Repository {
             let log_source = log_source.clone();
             async move {
                 backend
-                    .initial_graph_data(log_source, log_order, request_tx)
+                    .initial_graph_data(log_source, log_order, page, request_tx)
                     .await
                     .map_err(|err| SharedString::from(err.to_string()))
             }
@@ -7766,6 +7902,7 @@ impl Repository {
         remote: RemoteRepositoryState,
         log_source: LogSource,
         log_order: LogOrder,
+        page: LogPage,
         cx: &mut AsyncApp,
     ) -> Result<(), SharedString> {
         let repository_id = this
@@ -7779,6 +7916,8 @@ impl Repository {
                 repository_id: repository_id.to_proto(),
                 log_source: Some(log_source_to_proto(&log_source)),
                 log_order: log_order_to_proto(log_order),
+                skip: page.skip as u64,
+                max_count: page.max_count.map(|max_count| max_count as u64),
             })
             .await
             .map_err(|err| SharedString::from(err.to_string()))?;

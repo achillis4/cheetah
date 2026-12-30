@@ -859,6 +859,8 @@ message GetInitialGraphData {
     REVERSE_CHRONOLOGICAL = 3;
   }
   LogOrder log_order = 4;
+  uint64 skip = 5;
+  optional uint64 max_count = 6;
 }
 
 message InitialGraphCommit {
