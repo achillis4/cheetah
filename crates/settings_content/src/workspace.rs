@@ -904,6 +904,10 @@ pub struct ProjectPanelSettingsContent {
     ///
     /// Default: true
     pub sticky_scroll: Option<bool>,
+    /// Whether to list the commits that changed the open file at the bottom of the project panel.
+    ///
+    /// Default: true
+    pub timeline: Option<bool>,
     /// Whether to enable drag-and-drop operations in the project panel.
     ///
     /// Default: true

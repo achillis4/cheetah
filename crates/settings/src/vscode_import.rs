@@ -839,6 +839,7 @@ impl VsCodeSettings {
             }),
             starts_open: None,
             sticky_scroll: None,
+            timeline: None,
             auto_open: None,
             open_mode: self.read_enum("workbench.list.openMode", |s| match s {
                 "singleClick" => Some(ProjectPanelOpenMode::SingleClick),

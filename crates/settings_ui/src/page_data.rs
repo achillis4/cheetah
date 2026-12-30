@@ -4753,7 +4753,7 @@ fn window_and_layout_page() -> SettingsPage {
 }
 
 fn panels_page() -> SettingsPage {
-    fn project_panel_section() -> [SettingsPageItem; 31] {
+    fn project_panel_section() -> [SettingsPageItem; 32] {
         [
             SettingsPageItem::SectionHeader(n!("Project Panel")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -5255,6 +5255,28 @@ fn panels_page() -> SettingsPage {
                             .project_panel
                             .get_or_insert_default()
                             .sticky_scroll = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Timeline"),
+                description: n!("Whether to list the commits that changed the open file at the bottom of the project panel."),
+                field: Box::new(SettingField {
+                    json_path: Some("project_panel.timeline"),
+                    pick: |settings_content| {
+                        settings_content
+                            .project_panel
+                            .as_ref()?
+                            .timeline
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .project_panel
+                            .get_or_insert_default()
+                            .timeline = value;
                     },
                 }),
                 metadata: None,

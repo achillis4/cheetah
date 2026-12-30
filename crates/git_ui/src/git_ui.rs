@@ -64,6 +64,7 @@ pub mod solo_diff_view;
 pub mod staged_diff;
 pub mod stash_picker;
 pub mod text_diff_view;
+mod timeline;
 pub mod unstaged_diff;
 
 pub use blame_ui::GitBlameStatus;
@@ -106,6 +107,14 @@ pub fn init(cx: &mut App) {
             git_graph::open_or_reuse_graph(
                 workspace, repo_id, git_store, log_source, None, window, cx,
             );
+        },
+        cx,
+    );
+
+    git_ui_core::set_timeline_builder(
+        |workspace, window, cx| {
+            cx.new(|cx| timeline::Timeline::new(workspace, window, cx))
+                .into()
         },
         cx,
     );

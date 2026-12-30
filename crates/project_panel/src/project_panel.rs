@@ -19,7 +19,7 @@ use git;
 use git::status::GitSummary;
 use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
-    Action, Anchor, AnyElement, App, AsyncWindowContext, Bounds, ClipboardItem, Context,
+    Action, Anchor, AnyElement, AnyView, App, AsyncWindowContext, Bounds, ClipboardItem, Context,
     CursorStyle, DismissEvent, Div, DragMoveEvent, Entity, EventEmitter, ExternalDragPayload,
     ExternalPaths, FileDragPaths, FileDropEvent, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, KeyContext, ListHorizontalSizingBehavior, ListSizingBehavior, Modifiers,
@@ -165,6 +165,7 @@ pub struct ProjectPanel {
     selection: Option<SelectedEntry>,
     context_menu: Option<DeployedContextMenu>,
     filename_editor: Entity<Editor>,
+    timeline: Option<AnyView>,
     clipboard: Option<ClipboardEntry>,
     _dragged_entry_destination: Option<Arc<Path>>,
     workspace: WeakEntity<Workspace>,
@@ -931,6 +932,7 @@ impl ProjectPanel {
                 selection: None,
                 context_menu: None,
                 filename_editor,
+                timeline: git_ui_core::build_timeline(workspace, window, cx),
                 clipboard: None,
                 _dragged_entry_destination: None,
                 workspace: workspace.weak_handle(),
@@ -7891,6 +7893,29 @@ fn item_width_estimate(depth: usize, item_text_chars: usize, is_symlink: bool) -
 
 impl Render for ProjectPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let timeline = self
+            .timeline
+            .clone()
+            .filter(|_| ProjectPanelSettings::get_global(cx).timeline);
+        v_flex()
+            .size_full()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(self.render_entries(window, cx)),
+            )
+            .children(timeline)
+    }
+}
+
+impl ProjectPanel {
+    fn render_entries(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         if !cx.has_active_drag() {
             self.clear_drag_state(cx);
         }

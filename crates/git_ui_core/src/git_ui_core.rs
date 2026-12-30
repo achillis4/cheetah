@@ -114,3 +114,23 @@ pub fn open_file_history(
     };
     opener(workspace, path, window, cx);
 }
+
+type TimelineBuilder = dyn Fn(&Workspace, &mut Window, &mut App) -> AnyView;
+
+struct TimelineBuilderGlobal(Rc<TimelineBuilder>);
+
+impl Global for TimelineBuilderGlobal {}
+
+pub fn set_timeline_builder(
+    builder: impl Fn(&Workspace, &mut Window, &mut App) -> AnyView + 'static,
+    cx: &mut App,
+) {
+    cx.set_global(TimelineBuilderGlobal(Rc::new(builder)));
+}
+
+/// Builds the list of commits that changed the open file, if a builder was installed via
+/// [`set_timeline_builder`].
+pub fn build_timeline(workspace: &Workspace, window: &mut Window, cx: &mut App) -> Option<AnyView> {
+    let builder = cx.try_global::<TimelineBuilderGlobal>()?.0.clone();
+    Some(builder(workspace, window, cx))
+}
