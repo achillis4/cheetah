@@ -17,7 +17,8 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use askpass::{AskPassDelegate, EncryptedPassword, IKnowWhatIAmDoingAndIHaveReadTheDocs};
 use async_lock::Semaphore;
 use buffer_diff::{
-    BufferDiff, DiffHunk, DiffHunkSecondaryStatus, DiffOperations, PendingHunk, PendingSense,
+    BufferDiff, BufferDiffEvent, DiffHunk, DiffHunkSecondaryStatus, DiffOperations, PendingHunk,
+    PendingSense,
 };
 use client::ProjectId;
 use collections::HashMap;
@@ -192,6 +193,13 @@ struct BufferGitState {
     head_text_buffer: WeakEntity<Buffer>,
     index_text_buffer: WeakEntity<Buffer>,
     index_text_buffer_language_enabled: bool,
+    /// Parsing a base text costs as much memory as parsing the file itself, so
+    /// it waits until a view shows its deleted lines, as in VS Code.
+    head_text_buffer_language_enabled: bool,
+    unstaged_diff_subscription: Option<Subscription>,
+    staged_diff_subscription: Option<Subscription>,
+    uncommitted_diff_subscription: Option<Subscription>,
+    oid_diff_subscriptions: HashMap<Option<git::Oid>, Subscription>,
     head_changed: bool,
     index_changed: bool,
     language_changed: bool,
@@ -1325,16 +1333,6 @@ impl GitStore {
                 .as_ref()
                 .and_then(|weak| weak.upgrade())
         {
-            // If this unstaged diff was first opened as the uncommitted diff's
-            // secondary, its index text wasn't highlighted. Enable it now and
-            // recalc so the language gets applied to the deleted (base) side.
-            diff_state.update(cx, |diff_state, cx| {
-                if !diff_state.index_text_buffer_language_enabled {
-                    diff_state.index_text_buffer_language_enabled = true;
-                    let buffer_snapshot = buffer.read(cx).text_snapshot();
-                    diff_state.recalculate_diffs(buffer_snapshot, cx);
-                }
-            });
             if let Some(task) =
                 diff_state.update(cx, |diff_state, _| diff_state.wait_for_recalculation())
             {
@@ -1741,12 +1739,10 @@ impl GitStore {
                     });
                     let buffer_version = buffer_snapshot.version.clone();
                     let buffer_diff = cx.new(|cx| {
-                        BufferDiff::new(
-                            &buffer_snapshot,
-                            buffer_snapshot.language().cloned(),
-                            language_registry,
-                            cx,
-                        )
+                        let mut diff =
+                            BufferDiff::new(&buffer_snapshot, None, language_registry, cx);
+                        diff.set_language(buffer_snapshot.language().cloned());
+                        diff
                     });
 
                     buffer_diff
@@ -1765,10 +1761,10 @@ impl GitStore {
                         this.loading_diffs.remove(&(buffer_id, diff_kind));
 
                         let git_store = cx.weak_entity();
-                        let diff_state = this
-                            .diffs
-                            .entry(buffer_id)
-                            .or_insert_with(|| cx.new(|cx| BufferGitState::new(git_store, cx)));
+                        let diff_state = this.diffs.entry(buffer_id).or_insert_with({
+                            let git_store = git_store.clone();
+                            || cx.new(|cx| BufferGitState::new(git_store, cx))
+                        });
 
                         diff_state.update(cx, |state, cx| {
                             if let Some(oid) = oid {
@@ -1776,6 +1772,15 @@ impl GitStore {
                                     state.oid_texts.insert(oid, content);
                                 }
                             }
+                            state.oid_diff_subscriptions.insert(
+                                oid,
+                                BufferGitState::subscribe_to_diff(
+                                    git_store,
+                                    &buffer_diff,
+                                    DiffKind::SinceOid(oid),
+                                    cx,
+                                ),
+                            );
                             state.oid_diffs.insert(oid, buffer_diff.downgrade());
                             let buffer = buffer.read(cx);
                             if buffer.version() != buffer_version {
@@ -2015,14 +2020,18 @@ impl GitStore {
 
                 match kind {
                     DiffKind::Unstaged => {
+                        diff_state.unstaged_diff_subscription = Some(
+                            BufferGitState::subscribe_to_diff(git_store.clone(), &diff, kind, cx),
+                        );
                         diff_state.unstaged_diff = Some(diff.downgrade());
-                        // The deleted (base) side of a standalone unstaged diff
-                        // is the index, so highlight it. The recalc kicked off by
-                        // `diff_bases_changed` below applies the language.
-                        diff_state.index_text_buffer_language_enabled = true;
                     }
                     DiffKind::Staged => {
+                        // The index text is the main text of a staged diff, not
+                        // its deleted lines, so it is always highlighted.
                         diff_state.index_text_buffer_language_enabled = true;
+                        diff_state.staged_diff_subscription = Some(
+                            BufferGitState::subscribe_to_diff(git_store.clone(), &diff, kind, cx),
+                        );
                         let index_text_buffer = staged_index_text_buffer
                             .take()
                             .context("index text buffer was not created for staged diff")?;
@@ -2048,11 +2057,21 @@ impl GitStore {
                                 }
                                 diff
                             });
+                            diff_state.unstaged_diff_subscription =
+                                Some(BufferGitState::subscribe_to_diff(
+                                    git_store.clone(),
+                                    &unstaged_diff,
+                                    DiffKind::Unstaged,
+                                    cx,
+                                ));
                             diff_state.unstaged_diff = Some(unstaged_diff.downgrade());
                             unstaged_diff
                         };
 
                         diff.update(cx, |diff, _| diff.set_secondary_diff(unstaged_diff));
+                        diff_state.uncommitted_diff_subscription = Some(
+                            BufferGitState::subscribe_to_diff(git_store.clone(), &diff, kind, cx),
+                        );
                         diff_state.uncommitted_diff = Some(diff.downgrade())
                     }
                     DiffKind::SinceOid(_) => {
@@ -5555,6 +5574,11 @@ impl BufferGitState {
             head_text_buffer: WeakEntity::new_invalid(),
             index_text_buffer: WeakEntity::new_invalid(),
             index_text_buffer_language_enabled: Default::default(),
+            head_text_buffer_language_enabled: Default::default(),
+            unstaged_diff_subscription: None,
+            staged_diff_subscription: None,
+            uncommitted_diff_subscription: None,
+            oid_diff_subscriptions: HashMap::default(),
             head_changed: Default::default(),
             index_changed: Default::default(),
             language_changed: Default::default(),
@@ -5562,6 +5586,61 @@ impl BufferGitState {
             conflict_set: Default::default(),
             reparse_conflict_markers_task: Default::default(),
         }
+    }
+
+    fn subscribe_to_diff(
+        git_store: WeakEntity<GitStore>,
+        diff: &Entity<BufferDiff>,
+        kind: DiffKind,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(diff, move |this, diff, event, cx| {
+            if !matches!(event, BufferDiffEvent::BaseTextHighlightingRequested) {
+                return;
+            }
+            let buffer_id = diff.read(cx).buffer_id;
+            let Some(buffer) = git_store
+                .upgrade()
+                .and_then(|git_store| git_store.read(cx).buffer_store.read(cx).get(buffer_id))
+            else {
+                return;
+            };
+            let enabled = match kind {
+                DiffKind::Unstaged => &mut this.index_text_buffer_language_enabled,
+                DiffKind::Staged | DiffKind::Uncommitted => {
+                    &mut this.head_text_buffer_language_enabled
+                }
+                DiffKind::SinceOid(_) => {
+                    // Each of these diffs has its own base text, which takes the
+                    // language here and keeps it in `recalculate_diffs`.
+                    let base_text_buffer = diff.read(cx).base_text_buffer().clone();
+                    let language = buffer.read(cx).language().cloned();
+                    let language_registry = buffer.read(cx).language_registry();
+                    base_text_buffer.update(cx, |base_text_buffer, cx| {
+                        if let Some(language_registry) = language_registry {
+                            base_text_buffer.set_language_registry(language_registry);
+                        }
+                        base_text_buffer.set_language_async(language, cx);
+                    });
+                    let parsed = base_text_buffer.read(cx).parsing_idle();
+                    cx.spawn(async move |this, cx| {
+                        parsed.await;
+                        this.update(cx, |this, cx| {
+                            this.recalculate_diffs(buffer.read(cx).text_snapshot(), cx);
+                        })
+                    })
+                    .detach_and_log_err(cx);
+                    return;
+                }
+            };
+            if *enabled {
+                return;
+            }
+            *enabled = true;
+            this.language_changed = true;
+            let buffer_snapshot = buffer.read(cx).text_snapshot();
+            this.recalculate_diffs(buffer_snapshot, cx);
+        })
     }
 
     fn get_or_create_head_text_buffer(&mut self, cx: &mut Context<Self>) -> Entity<Buffer> {
@@ -5894,6 +5973,7 @@ impl BufferGitState {
         let head_text_buffer = self.head_text_buffer.upgrade();
         let index_text_buffer = self.index_text_buffer.upgrade();
         let index_text_buffer_language_enabled = self.index_text_buffer_language_enabled;
+        let head_text_buffer_language_enabled = self.head_text_buffer_language_enabled;
         let index_changed = self.index_changed;
         let head_changed = self.head_changed;
         let language_changed = self.language_changed;
@@ -5925,6 +6005,7 @@ impl BufferGitState {
                 if let Some(oid) = oid {
                     self.oid_texts.remove(oid);
                 }
+                self.oid_diff_subscriptions.remove(oid);
             }
             alive
         });
@@ -5951,7 +6032,7 @@ impl BufferGitState {
                     index_text_buffer.set_language_async(language.clone(), cx);
                 });
             }
-            if let Some(head_text_buffer) = &head_text_buffer {
+            if head_text_buffer_language_enabled && let Some(head_text_buffer) = &head_text_buffer {
                 head_text_buffer.update(cx, |head_text_buffer, cx| {
                     if let Some(language_registry) = language_registry.clone() {
                         head_text_buffer.set_language_registry(language_registry);
@@ -5959,9 +6040,18 @@ impl BufferGitState {
                     head_text_buffer.set_language_async(language.clone(), cx);
                 });
             }
+            if let Some(uncommitted_diff) = &uncommitted_diff {
+                uncommitted_diff.update(cx, |diff, _| diff.set_language(language.clone()));
+            }
+            if let Some(unstaged_diff) = &unstaged_diff {
+                unstaged_diff.update(cx, |diff, _| diff.set_language(language.clone()));
+            }
 
             for (_, _, base_text_buffer, _) in &oid_diffs {
                 base_text_buffer.update(cx, |base_text_buffer, cx| {
+                    if base_text_buffer.language().is_none() || language.is_none() {
+                        return;
+                    }
                     if let Some(language_registry) = language_registry.clone() {
                         base_text_buffer.set_language_registry(language_registry);
                     }

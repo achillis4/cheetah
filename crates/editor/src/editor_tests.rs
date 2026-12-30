@@ -31621,6 +31621,102 @@ async fn test_display_diff_hunks(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_multi_file_diff_parses_base_text_of_visible_files_only(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let long_file = |marker: &str| {
+        let mut text = format!("fn {marker}() {{}}\n");
+        for line in 0..300 {
+            text.push_str(&format!("// line {line}\n"));
+        }
+        text
+    };
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/test"),
+        json!({
+            ".git": {},
+            "a.rs": long_file("a_new"),
+            "b.rs": long_file("b_new"),
+            "c.rs": long_file("c_new"),
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(
+        path!("/test/.git").as_ref(),
+        &[
+            ("a.rs", long_file("a_old")),
+            ("b.rs", long_file("b_old")),
+            ("c.rs", long_file("c_old")),
+        ],
+        "deadbeef",
+    );
+
+    let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+    project.read_with(cx, |project, _| project.languages().add(rust_lang()));
+    let mut buffers = vec![];
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(format!(path!("/test/{}"), name), cx)
+            })
+            .await
+            .unwrap();
+        buffers.push(buffer);
+    }
+    cx.run_until_parked();
+
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::new(Capability::ReadWrite);
+        multibuffer.set_all_diff_hunks_expanded(cx);
+        for buffer in &buffers {
+            let snapshot = buffer.read(cx).snapshot();
+            multibuffer.set_excerpts_for_path(
+                PathKey::with_sort_prefix(0, buffer.read(cx).file().unwrap().path().clone()),
+                buffer.clone(),
+                vec![Point::zero()..snapshot.max_point()],
+                0,
+                cx,
+            );
+        }
+        multibuffer
+    });
+    let editor = cx.add_window(|window, cx| {
+        Editor::new(EditorMode::full(), multibuffer, Some(project), window, cx)
+    });
+    cx.run_until_parked();
+
+    let base_text_has_language = |cx: &mut TestAppContext| {
+        editor
+            .update(cx, |editor, _, cx| {
+                buffers
+                    .iter()
+                    .map(|buffer| {
+                        let diff = editor
+                            .buffer()
+                            .read(cx)
+                            .diff_for(buffer.read(cx).remote_id())
+                            .expect("diff");
+                        diff.read(cx).base_text(cx).language().is_some()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+    };
+    assert_eq!(base_text_has_language(cx), [true, false, false]);
+
+    editor
+        .update(cx, |editor, window, cx| {
+            editor.move_to_end(&MoveToEnd, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(base_text_has_language(cx), [true, false, true]);
+}
+
+#[gpui::test]
 async fn test_partially_staged_hunk(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
 
@@ -35487,6 +35583,80 @@ async fn test_clearing_bookmark_store_notifies_editor(cx: &mut TestAppContext) {
             editor.active_bookmarks(DisplayRow(0)..DisplayRow(4), window, cx)
         });
     assert!(active.is_empty());
+}
+
+#[gpui::test]
+async fn test_background_tabs_parse_once_shown(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/a"),
+        json!({
+            "one.rs": "fn one() {}\n",
+            "two.rs": "fn two() {}\n",
+        }),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/a").as_ref()], cx).await;
+    project.read_with(cx, |project, _| project.languages().add(rust_lang()));
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let mut cx = VisualTestContext::from_window(*window, cx);
+    let workspace = window
+        .read_with(&mut cx, |multi_workspace, _| multi_workspace.workspace().clone())
+        .unwrap();
+    let worktree_id = workspace.update_in(&mut cx, |workspace, _, cx| {
+        workspace.project().update(cx, |project, cx| {
+            project.worktrees(cx).next().unwrap().read(cx).id()
+        })
+    });
+
+    let mut editors = Vec::new();
+    for (name, activate) in [("two.rs", true), ("one.rs", false)] {
+        let editor = workspace
+            .update_in(&mut cx, |workspace, window, cx| {
+                workspace.open_path_preview(
+                    (worktree_id, rel_path(name)),
+                    None,
+                    activate,
+                    false,
+                    activate,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        editors.push(editor);
+        cx.run_until_parked();
+    }
+    editors.reverse();
+
+    let syntax_layers = |editor: &Entity<Editor>, cx: &mut VisualTestContext| {
+        editor.update(cx, |editor, cx| {
+            let buffer = editor.buffer().read(cx).as_singleton().unwrap();
+            let buffer = buffer.read(cx);
+            assert_eq!(
+                buffer.language().map(|language| language.name()),
+                Some("Rust".into())
+            );
+            buffer.snapshot().syntax_layers().count()
+        })
+    };
+    assert_eq!(
+        syntax_layers(&editors[0], &mut cx),
+        0,
+        "a tab in the background is not parsed"
+    );
+    assert_eq!(syntax_layers(&editors[1], &mut cx), 1);
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.activate_item(&editors[0], true, true, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(syntax_layers(&editors[0], &mut cx), 1);
 }
 
 #[gpui::test]

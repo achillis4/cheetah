@@ -2430,6 +2430,23 @@ impl Project {
         })
     }
 
+    /// Opens a buffer for a tab. Its syntax is parsed once an editor draws it, so
+    /// tabs in the background cost no parse, as VS Code only tokenizes a file
+    /// while an editor shows it.
+    pub fn open_buffer_for_tab(
+        &mut self,
+        path: impl Into<ProjectPath>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Buffer>>> {
+        if self.is_disconnected(cx) {
+            return Task::ready(Err(anyhow!(ErrorCode::Disconnected)));
+        }
+
+        self.buffer_store.update(cx, |buffer_store, cx| {
+            buffer_store.open_buffer_without_parsing(path.into(), cx)
+        })
+    }
+
     #[cfg(feature = "test-support")]
     pub fn open_buffer_with_lsp(
         &mut self,
@@ -5321,7 +5338,9 @@ impl ProjectItem for Buffer {
         path: &ProjectPath,
         cx: &mut App,
     ) -> Option<Task<Result<Entity<Self>>>> {
-        Some(project.update(cx, |project, cx| project.open_buffer(path.clone(), cx)))
+        Some(project.update(cx, |project, cx| {
+            project.open_buffer_for_tab(path.clone(), cx)
+        }))
     }
 
     fn entry_id(&self, _cx: &App) -> Option<ProjectEntryId> {

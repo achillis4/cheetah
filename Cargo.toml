@@ -844,6 +844,10 @@ split-debuginfo = "unpacked"
 incremental = true
 codegen-units = 16
 debug = 0
+# Cargo strips by default when there is no debuginfo, and the strip in Xcode 27 can leave a
+# dylib's string table 4-byte aligned, which the macOS 27 dyld refuses to load: rustc then
+# reports "can't find crate" for a proc macro. Stripping a debug build saves nothing anyway.
+strip = "none"
 
 # mirror configuration for crates compiled for the build platform
 # (without this cargo will compile ~400 crates twice)
@@ -851,6 +855,7 @@ debug = 0
 codegen-units = 16
 split-debuginfo = "unpacked"
 debug = 0
+strip = "none"
 
 # "debug" is a reserved profile name.
 [profile.dbg]
@@ -862,12 +867,13 @@ debug = "full"
 
 [profile.dev.package]
 # proc-macros start
-gpui_macros = { opt-level = 3 }
-derive_refineable = { opt-level = 3 }
-settings_macros = { opt-level = 3 }
-sqlez_macros = { opt-level = 3, codegen-units = 1 }
-ui_macros = { opt-level = 3 }
-util_macros = { opt-level = 3 }
+# These settings replace the `strip` above, so it is repeated for each.
+gpui_macros = { opt-level = 3, strip = "none" }
+derive_refineable = { opt-level = 3, strip = "none" }
+settings_macros = { opt-level = 3, strip = "none" }
+sqlez_macros = { opt-level = 3, codegen-units = 1, strip = "none" }
+ui_macros = { opt-level = 3, strip = "none" }
+util_macros = { opt-level = 3, strip = "none" }
 quote = { opt-level = 3 }
 syn = { opt-level = 3 }
 proc-macro2 = { opt-level = 3 }

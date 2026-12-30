@@ -2,7 +2,16 @@
 
 All notable user-facing changes to Cheetah are listed here, newest first. Versions up to 1.8.1 were released as Wu.
 
-## Unreleased
+## 1.9.1 - 2026-12-30
+
+- Fix the file tree being covered when the Outline and Timeline sections are both open.
+- Fix unreadable branch labels on yellow and other bright colors in the Graph.
+- Fix `cheetah` refusing several `ssh://` paths on the same host in one command.
+- Use less memory and CPU for open files in a git repository: the committed version is parsed only when its deleted lines are shown.
+- Open a diff of many files with half the memory and a third less CPU: each file and its committed version are parsed only once the file is on screen.
+- Use about half the memory with many tabs open: a file is parsed once its tab is shown, not when it opens in the background.
+
+## 1.9.0 - 2026-12-29
 
 - Rename the app to Cheetah, with its own icon, settings folder and `cheetah` command.
 - Fix reversed Arabic text on Windows.
@@ -33,6 +42,9 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - - Added a merge editor: the incoming and current versions of a file with conflicts are shown side by side above the result. Open it from the conflict in the file or from the Git panel.
 - - Added reviewing GitHub pull requests: "Review Pull Request…" in the Git panel shows the changes with their comments, where you can comment on lines, reply, resolve, and approve or request changes. It uses the account of the GitHub command line tool (`gh`).
 - Free memory after closing a Git diff on Linux.
+- Keep commit messages next to the graph in the Graph section, as in VS Code, instead of leaving room for every lane in the history.
+- Show the outline as a section of the file explorer, above the Timeline, instead of as a panel of its own.
+- Use VS Code's font sizes by default: 13px in the sidebar and 12px in the editor.
 
 ## 1.8.1 - 2026-12-22
 

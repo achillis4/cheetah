@@ -9821,6 +9821,7 @@ impl Editor {
                         .detach();
                 }
                 self.register_visible_buffers(cx);
+                self.request_visible_base_text_highlighting(cx);
                 self.update_lsp_data(Some(buffer_id), window, cx);
                 self.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
                 self.refresh_runnables(None, window, cx);
@@ -9927,7 +9928,9 @@ impl Editor {
                 cx.emit(EditorEvent::CapabilityChanged);
                 cx.notify();
             }
-            multi_buffer::Event::Reloaded | multi_buffer::Event::BufferDiffChanged => {
+            multi_buffer::Event::Reloaded => cx.emit(EditorEvent::TitleChanged),
+            multi_buffer::Event::BufferDiffChanged => {
+                self.request_visible_base_text_highlighting(cx);
                 cx.emit(EditorEvent::TitleChanged)
             }
             multi_buffer::Event::DiagnosticsUpdated => {
@@ -11109,6 +11112,24 @@ impl Editor {
         }
     }
 
+    /// A diff that shows every hunk expanded parses a file's base text only once
+    /// the file is on screen, as VS Code's multi-file diff only tokenizes the
+    /// files it shows.
+    pub(crate) fn request_visible_base_text_highlighting(&mut self, cx: &mut Context<Self>) {
+        let all_diff_hunks_expanded = self.buffer.read(cx).all_diff_hunks_expanded();
+        for buffer in self.visible_buffers(cx) {
+            let buffer_id = buffer.read(cx).remote_id();
+            let Some(diff) = self.buffer.read(cx).diff_for(buffer_id) else {
+                continue;
+            };
+            let shows_base_text =
+                diff.read(cx).base_text_buffer().read(cx).remote_id() == buffer_id;
+            if all_diff_hunks_expanded || shows_base_text {
+                diff.update(cx, |diff, cx| diff.request_base_text_highlighting(cx));
+            }
+        }
+    }
+
     fn register_buffer(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
         if !self.lsp_data_enabled() {
             return;
@@ -11263,6 +11284,7 @@ impl Editor {
 
     fn do_update_data_on_scroll(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.register_visible_buffers(cx);
+        self.request_visible_base_text_highlighting(cx);
         self.colorize_brackets(false, cx);
         self.refresh_inlay_hints(InlayHintRefreshReason::NewLinesShown, cx);
         self.resolve_visible_code_lenses(cx);

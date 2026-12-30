@@ -643,7 +643,8 @@ impl DiffState {
                     this.buffer_diff_changed(diff, range, cx);
                     cx.emit(Event::BufferDiffChanged);
                 }
-                BufferDiffEvent::BaseTextChanged => {}
+                BufferDiffEvent::BaseTextChanged
+                | BufferDiffEvent::BaseTextHighlightingRequested => {}
             }),
             diff,
             main_buffer: None,
@@ -677,7 +678,8 @@ impl DiffState {
                             );
                             cx.emit(Event::BufferDiffChanged);
                         }
-                        BufferDiffEvent::BaseTextChanged => {}
+                        BufferDiffEvent::BaseTextChanged
+                        | BufferDiffEvent::BaseTextHighlightingRequested => {}
                     }
                 }
             }),
@@ -2498,8 +2500,15 @@ impl MultiBuffer {
         let mut snapshot = self.snapshot.get_mut();
         let mut excerpt_edits = Vec::new();
         let mut last_hunk_row = None;
+        // Editors request highlighting for the files they show when every hunk is
+        // expanded, so that files scrolled out of view are not parsed.
+        let request_highlighting = expand && !snapshot.all_diff_hunks_expanded;
+        let mut expanded_buffer_ids = HashSet::default();
         for (range, end_anchor) in ranges {
             for diff_hunk in snapshot.diff_hunks_in_range(range) {
+                if request_highlighting {
+                    expanded_buffer_ids.insert(diff_hunk.buffer_id);
+                }
                 if let Some(end_anchor) = &end_anchor
                     && let Some(hunk_end_anchor) =
                         snapshot.anchor_in_excerpt(diff_hunk.excerpt_range.context.end)
@@ -2534,11 +2543,17 @@ impl MultiBuffer {
             }
         }
 
-        Self::sync_diff_transforms(
+        let edits = Self::sync_diff_transforms(
             &mut snapshot,
             excerpt_edits,
             DiffChangeKind::ExpandOrCollapseHunks { expand },
-        )
+        );
+        for buffer_id in expanded_buffer_ids {
+            if let Some(diff) = self.diff_for(buffer_id) {
+                diff.update(cx, |diff, cx| diff.request_base_text_highlighting(cx));
+            }
+        }
+        edits
     }
 
     pub fn expand_or_collapse_diff_hunks(

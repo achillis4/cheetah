@@ -396,8 +396,10 @@ impl DiffBufferList {
             let cx = &mut cx;
             let buffer = git_store
                 .update(cx, |git_store, cx| {
+                    // A diff of many files shows few at a time, and the editor parses
+                    // a file once it draws it.
                     git_store.buffer_store.update(cx, |buffer_store, cx| {
-                        buffer_store.open_buffer(project_path, cx)
+                        buffer_store.open_buffer_without_parsing(project_path, cx)
                     })
                 })
                 .await?;

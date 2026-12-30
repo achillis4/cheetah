@@ -185,13 +185,18 @@ impl Render for OutlineSection {
             .border_color(cx.theme().colors().border)
             .child(self.render_header(cx))
             .when(!self.collapsed, |this| {
+                // Shrinks with the Timeline section when both don't fit, so the
+                // file tree above keeps its share.
                 this.h(self.height)
                     .max_h(relative(0.8))
+                    .flex_shrink_1()
+                    .min_h(MIN_HEIGHT)
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .w_full()
+                            .overflow_hidden()
                             .child(self.outline_panel.to_any()),
                     )
                     .child(self.render_resize_handle(cx))

@@ -13170,6 +13170,11 @@ async fn test_staged_diff_for_buffer(cx: &mut gpui::TestAppContext) {
         .unwrap();
     cx.run_until_parked();
     unstaged_diff.read_with(cx, |diff, cx| {
+        assert_eq!(diff.base_text(cx).language().cloned(), None);
+    });
+    unstaged_diff.update(cx, |diff, cx| diff.request_base_text_highlighting(cx));
+    cx.run_until_parked();
+    unstaged_diff.read_with(cx, |diff, cx| {
         assert_eq!(
             diff.base_text(cx).language().cloned(),
             Some(language.clone())
@@ -13491,10 +13496,22 @@ async fn test_uncommitted_diff_for_buffer(cx: &mut gpui::TestAppContext) {
         })
         .await
         .unwrap();
-    diff_1.read_with(cx, |diff, cx| {
-        assert_eq!(diff.base_text(cx).language().cloned(), Some(language))
-    });
     cx.run_until_parked();
+    diff_1.read_with(cx, |diff, cx| {
+        assert_eq!(diff.base_text(cx).language().cloned(), None)
+    });
+    diff_1.update(cx, |diff, cx| diff.request_base_text_highlighting(cx));
+    cx.run_until_parked();
+    diff_1.read_with(cx, |diff, cx| {
+        assert_eq!(
+            diff.base_text(cx).language().cloned(),
+            Some(language.clone())
+        );
+        assert_eq!(
+            diff.snapshot(cx).base_text().language().cloned(),
+            Some(language)
+        );
+    });
     diff_1.update(cx, |diff, cx| {
         let snapshot = buffer_1.read(cx).snapshot();
         assert_hunks(
