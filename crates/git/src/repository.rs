@@ -567,7 +567,11 @@ impl CommitFile {
 
 impl CommitDetails {
     pub fn short_sha(&self) -> SharedString {
-        self.sha[..SHORT_SHA_LENGTH].to_string().into()
+        self.sha
+            .get(..SHORT_SHA_LENGTH)
+            .unwrap_or(&self.sha)
+            .to_string()
+            .into()
     }
 }
 

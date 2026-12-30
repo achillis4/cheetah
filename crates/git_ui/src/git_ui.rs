@@ -53,6 +53,7 @@ pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;
 mod git_runtime_diagnostics;
+mod git_status_item;
 mod history_graph;
 pub mod multi_diff_view;
 pub mod picker_prompt;
@@ -66,6 +67,7 @@ pub mod text_diff_view;
 pub mod unstaged_diff;
 
 pub use blame_ui::GitBlameStatus;
+pub use git_status_item::GitStatusItem;
 
 const WINDOW_ACTIVATION_RESCAN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
 

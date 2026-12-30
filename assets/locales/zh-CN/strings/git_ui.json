@@ -33,6 +33,7 @@
   "Blame Previous Revision": "逐行追溯上一版本",
   "Blame Revision": "逐行追溯此版本",
   "Branch \"{branch_name}\" is not fully merged. Force delete it?": "分支“{branch_name}”尚未完全合并。要强制删除吗？",
+  "Branch & Stash": "分支和储藏",
   "Branches": "分支",
   "Buffer Search": "缓冲区搜索",
   "Cancel": "取消",
@@ -225,6 +226,7 @@
   "Pull From": "从指定远程仓库拉取",
   "Pull from the remote, then push local commits": "从远程仓库拉取，然后推送本地提交",
   "Pull in Progress…": "正在拉取…",
+  "Pull, then Push": "先拉取，再推送",
   "Pull: Already up to date": "拉取：已是最新",
   "Push": "推送",
   "Push To": "推送到指定远程仓库",
@@ -372,6 +374,7 @@
   "and {count} more…": "以及另外 {count} 个…",
   "failed to stage file": "暂存文件失败",
   "failed to unstage file": "取消暂存文件失败",
+  "{behind} to pull, {ahead} to push": "{behind} 个待拉取，{ahead} 个待推送",
   "{count} Changed Files": "{count} 个已更改的文件",
   "{count} Commits": "{count} 个提交"
 }
