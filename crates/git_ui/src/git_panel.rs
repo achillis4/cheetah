@@ -9,6 +9,7 @@ use crate::commit_tooltip::{CommitAvatar, CommitTooltip};
 use crate::commit_view::{CommitView, open_file_at_commit};
 use crate::git_panel_settings::GitPanelScrollbarAccessor;
 use crate::history_graph::{GraphPalette, HistoryGraph, HistorySync};
+use crate::merge_editor::MergeEditor;
 use crate::project_diff::{DeployBranchDiff, Diff, ProjectDiff};
 use crate::remote_output::{self, RemoteAction, SuccessMessage};
 use crate::solo_diff_view::{SoloDiffBase, SoloDiffView};
@@ -70,6 +71,7 @@ use project::{
     },
     project_settings::{GitPathStyle, ProjectSettings},
 };
+use wu_actions::git::OpenMergeEditor;
 
 use serde::{Deserialize, Serialize};
 use settings::{
@@ -3052,6 +3054,29 @@ impl GitPanel {
 
             Some(())
         });
+    }
+
+    fn open_merge_editor(
+        &mut self,
+        _: &OpenMergeEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self
+            .selected_entry
+            .and_then(|ix| self.entries.get(ix)?.status_entry())
+        else {
+            return;
+        };
+        if let Some(repository) = self.active_repository.clone() {
+            MergeEditor::open(
+                repository,
+                entry.repo_path.clone(),
+                self.workspace.clone(),
+                window,
+                cx,
+            );
+        }
     }
 
     fn view_file(&mut self, _: &ViewFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -10065,6 +10090,9 @@ impl GitPanel {
                     git::AddToGitInfoExclude.boxed_clone(),
                 )
                 .separator()
+                .when(entry.status.is_conflicted() && !is_bulk, |context_menu| {
+                    context_menu.action(t!("Open Merge Editor"), OpenMergeEditor.boxed_clone())
+                })
                 .action(t!("Open Diff"), menu::Confirm.boxed_clone())
                 .action(t!("Open File Diff"), menu::SecondaryConfirm.boxed_clone())
                 .action(t!("View File"), ViewFile.boxed_clone())
@@ -11224,6 +11252,7 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::open_diff))
             .on_action(cx.listener(Self::open_solo_diff))
             .on_action(cx.listener(Self::view_file))
+            .on_action(cx.listener(Self::open_merge_editor))
             .on_action(cx.listener(Self::copy_path))
             .on_action(cx.listener(Self::copy_relative_path))
             .on_action(cx.listener(Self::view_unstaged_changes))

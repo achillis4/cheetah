@@ -143,6 +143,10 @@
     "name": "打开文件永久链接",
     "description": "在 Git 托管平台上打开所选文件的永久链接。"
   },
+  "git::OpenMergeEditor": {
+    "name": "打开合并编辑器",
+    "description": "并排打开有合并冲突的文件的双方版本，结果显示在下方。"
+  },
   "git::OpenModifiedFiles": {
     "name": "打开已修改的文件",
     "description": "在编辑器中打开所有已修改的文件。"

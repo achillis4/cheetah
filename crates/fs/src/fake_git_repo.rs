@@ -61,6 +61,8 @@ pub struct FakeGitRepositoryState {
     pub commit_history: Vec<FakeCommitSnapshot>,
     pub event_emitter: async_channel::Sender<PathBuf>,
     pub unmerged_paths: HashMap<RepoPath, UnmergedStatus>,
+    /// The base, ours and theirs, which are the stages 1 to 3 of the index
+    pub conflict_sides: HashMap<RepoPath, [Option<String>; 3]>,
     pub head_contents: HashMap<RepoPath, Vec<u8>>,
     pub index_contents: HashMap<RepoPath, Vec<u8>>,
     // everything in commit contents is in oids
@@ -93,6 +95,7 @@ impl FakeGitRepositoryState {
             head_contents: Default::default(),
             index_contents: Default::default(),
             unmerged_paths: Default::default(),
+            conflict_sides: Default::default(),
             blames: Default::default(),
             blames_at_revision: Default::default(),
             current_branch_name: Default::default(),
@@ -384,6 +387,13 @@ impl GitRepository for FakeGitRepository {
                 .into_iter()
                 .map(|rev| {
                     let (prefix, path) = rev.split_once(':')?;
+                    if prefix.is_empty()
+                        && let Some((stage, path)) = path.split_once(':')
+                    {
+                        let sides = state.conflict_sides.get(&RepoPath::new(path).ok()?)?;
+                        let side = stage.parse::<usize>().ok()?.checked_sub(1)?;
+                        return sides.get(side)?.clone().map(String::into_bytes);
+                    }
                     let repo_path = RepoPath::new(path).ok()?;
                     match prefix {
                         "" => state.index_contents.get(&repo_path).cloned(),

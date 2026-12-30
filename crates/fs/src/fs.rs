@@ -2323,6 +2323,17 @@ impl FakeFs {
         .unwrap();
     }
 
+    pub fn set_conflict_sides_for_repo(
+        &self,
+        dot_git: &Path,
+        conflict_sides: impl IntoIterator<Item = (RepoPath, [Option<String>; 3])>,
+    ) {
+        self.with_git_state(dot_git, true, |state| {
+            state.conflict_sides = conflict_sides.into_iter().collect();
+        })
+        .unwrap();
+    }
+
     pub fn set_index_for_repo(&self, dot_git: &Path, index_state: &[(&str, String)]) {
         self.with_git_state(dot_git, true, |state| {
             state.index_contents.clear();

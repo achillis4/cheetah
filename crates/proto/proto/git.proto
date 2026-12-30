@@ -647,6 +647,18 @@ message GetBlobContentResponse {
   string content = 1;
 }
 
+message LoadConflictSides {
+  uint64 project_id = 1;
+  uint64 repository_id = 2;
+  string path = 3;
+}
+
+message LoadConflictSidesResponse {
+  optional string base = 1;
+  optional string ours = 2;
+  optional string theirs = 3;
+}
+
 message LoadCommitTemplate {
   uint64 project_id = 1;
   uint64 repository_id = 2;

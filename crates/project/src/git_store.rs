@@ -219,6 +219,15 @@ fn decode_git_text(bytes: Vec<u8>) -> Result<String> {
     Ok(decode_text(bytes)?.text)
 }
 
+/// The versions of a file that a merge could not combine. A side is missing if it deleted the file,
+/// and the base is if both sides added it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConflictSides {
+    pub base: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+}
+
 #[derive(Debug)]
 pub struct CommitDiff {
     pub files: Vec<CommitFile>,
@@ -1127,6 +1136,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_git_diff);
         client.add_entity_request_handler(Self::handle_tree_diff);
         client.add_entity_request_handler(Self::handle_get_blob_content);
+        client.add_entity_request_handler(Self::handle_load_conflict_sides);
         client.add_entity_request_handler(Self::handle_load_commit_template);
         client.add_entity_request_handler(Self::handle_open_unstaged_diff);
         client.add_entity_request_handler(Self::handle_open_uncommitted_diff);
@@ -5009,6 +5019,27 @@ impl GitStore {
             .context("missing repository")?
             .await?;
         Ok(proto::GetBlobContentResponse { content })
+    }
+
+    async fn handle_load_conflict_sides(
+        this: Entity<Self>,
+        request: TypedEnvelope<proto::LoadConflictSides>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::LoadConflictSidesResponse> {
+        let repository_id = RepositoryId(request.payload.repository_id);
+        let path = RepoPath::from_proto(&request.payload.path)?;
+        let sides = this
+            .update(&mut cx, |this, cx| {
+                let repository = this.repositories().get(&repository_id)?;
+                Some(repository.update(cx, |repo, cx| repo.load_conflict_sides(path, cx)))
+            })
+            .context("missing repository")?
+            .await?;
+        Ok(proto::LoadConflictSidesResponse {
+            base: sides.base,
+            ours: sides.ours,
+            theirs: sides.theirs,
+        })
     }
 
     async fn handle_load_commit_template(
@@ -10950,6 +10981,48 @@ impl Repository {
                         })
                         .await?;
                     Ok(response.content)
+                }
+            }
+        })
+    }
+
+    pub fn load_conflict_sides(&self, path: RepoPath, cx: &App) -> Task<Result<ConflictSides>> {
+        let repository_id = self.snapshot.id;
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let _permit = object_read_limiter.acquire_arc().await;
+            match repository_state.await.map_err(|err| anyhow::anyhow!(err))? {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    // While a file is unmerged, the index has the base as 1, ours as 2, theirs as 3.
+                    let revisions = (1..=3)
+                        .map(|stage| format!(":{stage}:{}", path.as_unix_str()))
+                        .collect();
+                    let mut sides = backend
+                        .load_revisions(revisions)
+                        .await?
+                        .into_iter()
+                        .map(|contents| contents.map(decode_git_text).transpose());
+                    let mut next_side = || anyhow::Ok(sides.next().transpose()?.flatten());
+                    Ok(ConflictSides {
+                        base: next_side()?,
+                        ours: next_side()?,
+                        theirs: next_side()?,
+                    })
+                }
+                RepositoryState::Remote(RemoteRepositoryState { client, project_id }) => {
+                    let response = client
+                        .request(proto::LoadConflictSides {
+                            project_id: project_id.to_proto(),
+                            repository_id: repository_id.0,
+                            path: path.as_unix_str().to_string(),
+                        })
+                        .await?;
+                    Ok(ConflictSides {
+                        base: response.base,
+                        ours: response.ours,
+                        theirs: response.theirs,
+                    })
                 }
             }
         })

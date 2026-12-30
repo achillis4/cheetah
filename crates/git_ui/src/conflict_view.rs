@@ -15,6 +15,15 @@ use std::{ops::Range, sync::Arc};
 use ui::prelude::*;
 use util::debug_panic;
 
+/// Marks an editor whose surroundings already show both sides of its conflicts.
+pub(crate) struct InMergeEditor;
+
+impl editor::Addon for InMergeEditor {
+    fn to_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 pub(crate) struct ConflictAddon {
     buffers: HashMap<BufferId, BufferConflicts>,
 }
@@ -228,6 +237,7 @@ fn conflicts_updated(
 
     // Add new highlights and blocks
     let editor_handle = cx.weak_entity();
+    let offers_merge_editor = editor.addon::<InMergeEditor>().is_none();
     let new_conflicts = &conflict_set.conflicts[event.new_range.clone()];
     let mut converted_ranges = snapshot
         .ordered_buffer_anchor_ranges_to_anchor_ranges(new_conflicts.iter().flat_map(|conflict| {
@@ -257,7 +267,14 @@ fn conflicts_updated(
                 style: BlockStyle::Sticky,
                 render: Arc::new({
                     let conflict = conflict.clone();
-                    move |cx| render_conflict_buttons(&conflict, editor_handle.clone(), cx)
+                    move |cx| {
+                        render_conflict_buttons(
+                            &conflict,
+                            offers_merge_editor,
+                            editor_handle.clone(),
+                            cx,
+                        )
+                    }
                 }),
                 priority: 0,
             })
@@ -326,6 +343,7 @@ fn update_conflict_highlighting(
 
 fn render_conflict_buttons(
     conflict: &ConflictRegion,
+    offers_merge_editor: bool,
     editor: WeakEntity<Editor>,
     cx: &mut BlockContext,
 ) -> AnyElement {
@@ -398,6 +416,15 @@ fn render_conflict_buttons(
                     }
                 }),
         )
+        .when(offers_merge_editor, |this| {
+            this.child(
+                Button::new("merge-editor", t!("Open Merge Editor"))
+                    .label_size(LabelSize::Small)
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(wu_actions::git::OpenMergeEditor), cx)
+                    }),
+            )
+        })
         .into_any()
 }
 

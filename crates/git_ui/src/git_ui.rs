@@ -56,6 +56,7 @@ pub mod git_picker;
 mod git_runtime_diagnostics;
 mod git_status_item;
 mod history_graph;
+mod merge_editor;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
@@ -135,6 +136,7 @@ pub fn init(cx: &mut App) {
         git_panel::register(workspace);
         repository_selector::register(workspace);
         file_versions::register(workspace);
+        merge_editor::register(workspace);
         saved_versions::register(workspace);
         git_picker::register(workspace);
 

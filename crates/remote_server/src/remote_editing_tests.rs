@@ -4004,6 +4004,47 @@ async fn test_remote_git_history_in_pages(cx: &mut TestAppContext, server_cx: &m
 }
 
 #[gpui::test]
+async fn test_remote_conflict_sides(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree("/code", json!({ "project1": { ".git": {}, "a.txt": "a" } }))
+        .await;
+    let path = RepoPath::new("a.txt").unwrap();
+    fs.set_conflict_sides_for_repo(
+        Path::new("/code/project1/.git"),
+        [(
+            path.clone(),
+            [None, Some("ours".to_string()), Some("theirs".to_string())],
+        )],
+    );
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree("/code/project1", true, cx)
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+    let repository = project.read_with(cx, |project, cx| {
+        project.active_repository(cx).expect("no repository")
+    });
+    let sides = repository
+        .read_with(cx, |repository, cx| {
+            repository.load_conflict_sides(path, cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        sides,
+        project::git_store::ConflictSides {
+            base: None,
+            ours: Some("ours".to_string()),
+            theirs: Some("theirs".to_string()),
+        }
+    );
+}
+
+#[gpui::test]
 async fn test_remote_git_diffs(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let text_2 = "
         fn one() -> usize {

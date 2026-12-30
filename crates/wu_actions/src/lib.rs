@@ -336,6 +336,8 @@ pub mod git {
             ViewStagedChanges,
             /// Opens the git stash selector.
             ViewStash,
+            /// Opens both sides of a file with merge conflicts next to each other, above the result.
+            OpenMergeEditor,
             /// Restores a deleted file from the versions that were kept when it was saved.
             RestoreDeletedFile,
             /// Opens the git worktree selector.
