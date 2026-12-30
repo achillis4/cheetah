@@ -337,18 +337,18 @@ impl MergeEditor {
             theirs,
             match &first_conflict {
                 Some(conflict) => {
-                    t!("Incoming: {branch}", branch = conflict.theirs_branch_name).into()
+                    t!("Incoming: {branch}", branch = conflict.theirs_branch_name)
                 }
-                None => t!("Incoming").into(),
+                None => t!("Incoming"),
             },
         );
         let ours = side(
             ours,
             match &first_conflict {
                 Some(conflict) => {
-                    t!("Current: {branch}", branch = conflict.ours_branch_name).into()
+                    t!("Current: {branch}", branch = conflict.ours_branch_name)
                 }
-                None => t!("Current").into(),
+                None => t!("Current"),
             },
         );
 
@@ -901,7 +901,7 @@ impl Render for MergeEditor {
                             .child(self.render_side(&self.ours, cx)),
                     )
                     .child(self.render_divider(cx))
-                    .child(render_title(t!("Result").into(), cx))
+                    .child(render_title(t!("Result"), cx))
                     .child(div().flex_1().min_h_0().child(self.result.clone())),
             )
     }
@@ -916,7 +916,7 @@ impl Item for MergeEditor {
 
     fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
         let name = self.repo_path.file_name().unwrap_or_default();
-        t!("Merging: {file}", file = name).into()
+        t!("Merging: {file}", file = name)
     }
 
     fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {

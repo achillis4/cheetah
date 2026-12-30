@@ -512,7 +512,7 @@ impl Timeline {
                     .size(IconSize::Small)
                     .color(Color::Muted),
             )
-            .child(render_title_and_time(title.into(), time))
+            .child(render_title_and_time(title, time))
             .tooltip({
                 let time = saved_versions::absolute_time(&version);
                 move |_, cx| Tooltip::simple(time.clone(), cx)

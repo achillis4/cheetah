@@ -32,7 +32,7 @@ pub struct LocalHistorySettings {
 
 impl Settings for LocalHistorySettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
-        let content = content.workspace.local_history.clone().unwrap_or_default();
+        let content = content.workspace.local_history.unwrap_or_default();
         Self {
             enabled: content.enabled.unwrap_or(true),
             max_file_size: content.max_file_size.unwrap_or(256),
@@ -348,7 +348,7 @@ mod tests {
         let original = (VersionKind::BeforeEditing, "one\r\ntwo\r\n".to_string());
         assert_eq!(
             contents(path!("/project/a.txt"), cx).await,
-            [original.clone()],
+            std::slice::from_ref(&original),
             "the original is kept before it is overwritten"
         );
 

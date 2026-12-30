@@ -174,7 +174,7 @@ impl File {
     pub(crate) fn delete(&self, version: Version, window: &mut Window, cx: &mut App) {
         let path = self.path.clone();
         self.confirm_and_delete(
-            t!("Are you sure you want to delete this version?").into(),
+            t!("Are you sure you want to delete this version?"),
             move |history, cx| history.delete(path, version.id, cx),
             window,
             cx,
@@ -187,8 +187,7 @@ impl File {
             t!(
                 "Are you sure you want to delete all saved versions of {file}?",
                 file = self.name()
-            )
-            .into(),
+            ),
             move |history, cx| history.delete_all(path, cx),
             window,
             cx,

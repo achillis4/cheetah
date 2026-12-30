@@ -105,6 +105,14 @@ impl PreviewServer {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "The server answers real connections, which the timers of GPUI's tests do not know."
+)]
+async fn wait(duration: Duration) {
+    Timer::after(duration).await;
+}
+
 async fn serve(listener: TcpListener, shared: Arc<Shared>) {
     let mut connections = FuturesUnordered::new();
     loop {
@@ -118,7 +126,7 @@ async fn serve(listener: TcpListener, shared: Arc<Shared>) {
                 Ok((stream, _)) => connections.push(answer(stream, shared.clone())),
                 Err(error) => {
                     log::warn!("HTML preview could not accept a connection: {error}");
-                    Timer::after(CHECK_INTERVAL).await;
+                    wait(CHECK_INTERVAL).await;
                 }
             },
         }
@@ -128,7 +136,7 @@ async fn serve(listener: TcpListener, shared: Arc<Shared>) {
 async fn answer(mut stream: TcpStream, shared: Arc<Shared>) -> Result<()> {
     let request = select_biased! {
         request = read_request(&mut stream).fuse() => request?,
-        _ = FutureExt::fuse(Timer::after(REQUEST_TIMEOUT)) => anyhow::bail!("no request arrived"),
+        _ = FutureExt::fuse(wait(REQUEST_TIMEOUT)) => anyhow::bail!("no request arrived"),
     };
     let Some(request) = request else {
         return respond(&mut stream, "400 Bad Request", &[], b"Bad request", false).await;
@@ -404,7 +412,7 @@ async fn send_changes(mut stream: TcpStream, shared: &Shared) -> Result<()> {
             stream.write_all(b":\n\n").await?;
             stream.flush().await?;
         }
-        Timer::after(CHECK_INTERVAL).await;
+        wait(CHECK_INTERVAL).await;
     }
 }
 
@@ -513,7 +521,7 @@ mod tests {
         smol::block_on(async {
             select_biased! {
                 result = std::pin::pin!(test.fuse()) => result,
-                _ = FutureExt::fuse(Timer::after(Duration::from_secs(20))) => panic!("timed out"),
+                _ = FutureExt::fuse(wait(Duration::from_secs(20))) => panic!("timed out"),
             }
         })
     }
@@ -641,7 +649,7 @@ mod tests {
             write("unused.css", "b { color: red }");
             let unrelated = select_biased! {
                 _ = events.read(&mut buffer).fuse() => true,
-                _ = FutureExt::fuse(Timer::after(CHECK_INTERVAL * 3)) => false,
+                _ = FutureExt::fuse(wait(CHECK_INTERVAL * 3)) => false,
             };
             assert!(!unrelated, "a file that no page uses should not reload it");
 
