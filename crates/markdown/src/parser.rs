@@ -1370,7 +1370,7 @@ mod tests {
             BTreeMap::from_iter([(
                 0,
                 ParsedMetadataBlock {
-                    content_range: 4..27,
+                    content_range: 4..32,
                     rows: Some(vec![
                         MetadataRow {
                             key: 4..9,
@@ -1378,7 +1378,7 @@ mod tests {
                         },
                         MetadataRow {
                             key: 16..22,
-                            value: 24..26,
+                            value: 24..31,
                         },
                     ]),
                 },
