@@ -351,6 +351,7 @@ impl MarkdownElement {
 
                 builder.push_text_style(TextStyleRefinement {
                     text_align: Some(text_align),
+                    font_weight: cell.is_header.then_some(FontWeight::SEMIBOLD),
                     ..Default::default()
                 });
                 builder.push_div(cell_div, &table.source_range, markdown_end);
