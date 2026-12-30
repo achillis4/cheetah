@@ -40,7 +40,7 @@
     // "calt": false
   },
   // The default font size for text in the editor
-  "buffer_font_size": 15,
+  "buffer_font_size": 12,
   // The weight of the editor font in standard CSS units from 100 to 900.
   "buffer_font_weight": 400,
   // Set the buffer's line height.
@@ -71,8 +71,9 @@
   },
   // The weight of the UI font in standard CSS units from 100 to 900.
   "ui_font_weight": 350,
-  // The default font size for text in the UI
-  "ui_font_size": 15,
+  // The default font size for text in the UI. List text is drawn at 0.875 of it, so 14.86
+  // gives VS Code's 13px sidebar text.
+  "ui_font_size": 14.86,
   // The default font size for the commit editor in the git panel and commit modal.
   "git_commit_buffer_font_size": 12,
   // How much to fade out unused code.
