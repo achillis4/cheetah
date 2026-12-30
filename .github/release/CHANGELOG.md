@@ -2,7 +2,7 @@
 
 All notable user-facing changes to Cheetah are listed here, newest first. Versions up to 1.8.1 were released as Wu.
 
-## Unreleased
+## 1.9.0 - 2026-12-29
 
 - Rename the app to Cheetah, with its own icon, settings folder and `cheetah` command.
 - Fix reversed Arabic text on Windows.
@@ -25,6 +25,9 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Load large diffs faster on Linux computers without a graphics card.
 - Load a long commit history in the Graph section in pages, as you scroll.
 - Free memory after closing a Git diff on Linux.
+- Keep commit messages next to the graph in the Graph section, as in VS Code, instead of leaving room for every lane in the history.
+- Show the outline as a section of the file explorer, above the Timeline, instead of as a panel of its own.
+- Use VS Code's font sizes by default: 13px in the sidebar and 12px in the editor.
 
 ## 1.8.1 - 2026-12-22
 
