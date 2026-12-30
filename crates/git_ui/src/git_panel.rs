@@ -847,7 +847,9 @@ fn text_on_accent(accent: gpui::Hsla) -> gpui::Hsla {
 }
 
 fn readable_on(background: gpui::Hsla, candidates: [gpui::Hsla; 2]) -> gpui::Hsla {
-    let contrast = |color: &gpui::Hsla| (color.l - background.l).abs();
+    // HSL lightness ignores how bright each hue looks: it rates a strong yellow
+    // darker than light grey, which then gets picked as its text color.
+    let contrast = |color: &gpui::Hsla| ui::utils::calculate_contrast_ratio(*color, background);
     if contrast(&candidates[0]) >= contrast(&candidates[1]) {
         candidates[0]
     } else {
@@ -11980,6 +11982,19 @@ mod tests {
     use theme::LoadThemes;
     use util::path;
     use util::rel_path::rel_path;
+
+    #[test]
+    fn test_readable_on_bright_yellow() {
+        let yellow = gpui::rgb(0xcca700).into();
+        let panel_background = gpui::rgb(0x181818).into();
+        let text = gpui::rgb(0xcccccc).into();
+        assert_eq!(
+            super::readable_on(yellow, [panel_background, text]),
+            panel_background
+        );
+        let blue = gpui::rgb(0x264f78).into();
+        assert_eq!(super::readable_on(blue, [panel_background, text]), text);
+    }
 
     use workspace::{
         ActivatePaneLeft, ActivatePaneRight, ItemHandle as _, MultiWorkspace, ToolbarItemEvent,
