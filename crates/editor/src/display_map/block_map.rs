@@ -26,7 +26,7 @@ use std::{
     },
 };
 use sum_tree::{Bias, ContextLessSummary, Dimensions, SumTree, TreeMap};
-use text::{BufferId, Edit};
+use text::{BufferId, Edit, ToPoint as _};
 use ui::{ElementId, IntoElement};
 
 const NEWLINES: &[u8; rope::Chunk::MASK_BITS] = &[b'\n'; _];
@@ -646,6 +646,19 @@ impl<'a> CompanionViewMut<'a> {
             companion_block_map,
         }
     }
+}
+
+/// Without a buffer header, nothing else would show that the file starts earlier.
+fn hides_first_rows(
+    excerpt: &ExcerptBoundaryInfo,
+    snapshot: &multi_buffer::MultiBufferSnapshot,
+) -> bool {
+    snapshot.show_hidden_lines()
+        && excerpt
+            .start_text_anchor()
+            .to_point(excerpt.buffer(snapshot))
+            .row
+            > 0
 }
 
 impl BlockMap {
@@ -1281,7 +1294,9 @@ impl BlockMap {
                         excerpt: excerpt_boundary.next,
                         height,
                     }
-                } else if excerpt_boundary.prev.is_some() {
+                } else if excerpt_boundary.prev.is_some()
+                    || hides_first_rows(&excerpt_boundary.next, buffer)
+                {
                     height += self.excerpt_header_height;
                     Block::ExcerptBoundary {
                         excerpt: excerpt_boundary.next,

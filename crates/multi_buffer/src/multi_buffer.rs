@@ -724,6 +724,7 @@ pub struct MultiBufferSnapshot {
     use_extended_diff_range: bool,
     ignore_whitespace_in_diffs: bool,
     show_headers: bool,
+    show_hidden_lines: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1269,6 +1270,13 @@ impl MultiBuffer {
                 ..MultiBufferSnapshot::default()
             },
         )
+    }
+
+    /// Marks where lines of a buffer are left out, for a multibuffer without headers. Has to be
+    /// set before the first excerpt is added.
+    pub fn show_hidden_lines(mut self) -> Self {
+        self.snapshot.get_mut().show_hidden_lines = true;
+        self
     }
 
     pub fn singleton(buffer: Entity<Buffer>, cx: &mut Context<Self>) -> Self {
@@ -1894,6 +1902,7 @@ impl MultiBuffer {
             use_extended_diff_range: _,
             ignore_whitespace_in_diffs: _,
             show_headers: _,
+            show_hidden_lines: _,
             path_keys: _,
             buffers,
         } = self.snapshot.get_mut();
@@ -2619,6 +2628,7 @@ impl MultiBuffer {
             use_extended_diff_range: _,
             ignore_whitespace_in_diffs,
             show_headers: _,
+            show_hidden_lines: _,
         } = snapshot;
         *is_dirty = false;
         *has_deleted_file = false;
@@ -6715,6 +6725,10 @@ impl MultiBufferSnapshot {
                         })
                     })
             })
+    }
+
+    pub fn show_hidden_lines(&self) -> bool {
+        self.show_hidden_lines
     }
 
     pub fn show_headers(&self) -> bool {

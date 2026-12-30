@@ -58,8 +58,8 @@ use language::{
 };
 use markdown::Markdown;
 use multi_buffer::{
-    Anchor, ExcerptRange, ExpandExcerptDirection, ExpandInfo, MultiBufferOffset, MultiBufferPoint,
-    MultiBufferRow, MultiBufferSnapshot, RowInfo, ToOffset,
+    Anchor, ExcerptBoundaryInfo, ExcerptRange, ExpandExcerptDirection, ExpandInfo,
+    MultiBufferOffset, MultiBufferPoint, MultiBufferRow, MultiBufferSnapshot, RowInfo, ToOffset,
 };
 
 use project::{
@@ -360,6 +360,38 @@ pub struct EditorElement {
 pub enum SplitSide {
     Left,
     Right,
+}
+
+/// Unchanged lines left out between two parts of a file, or before the first one.
+struct HiddenLines {
+    count: u32,
+    /// The part of the file above the hidden lines.
+    above: Option<Anchor>,
+    /// The part of the file below the hidden lines.
+    below: Anchor,
+}
+
+impl HiddenLines {
+    fn before(excerpt: &ExcerptBoundaryInfo, snapshot: &EditorSnapshot) -> Option<Self> {
+        let snapshot = snapshot.buffer_snapshot();
+        if !snapshot.show_hidden_lines() {
+            return None;
+        }
+        let buffer = excerpt.buffer(snapshot);
+        let start_row = excerpt.range.context.start.to_point(buffer).row;
+        let previous = snapshot
+            .excerpt_before(excerpt.start_anchor)
+            .filter(|previous| previous.context.start.buffer_id == excerpt.buffer_id());
+        let first_hidden_row = previous
+            .as_ref()
+            .map_or(0, |previous| previous.context.end.to_point(buffer).row + 1);
+        let count = start_row.saturating_sub(first_hidden_row);
+        (count > 0).then(|| Self {
+            count,
+            above: previous.and_then(|previous| snapshot.anchor_in_buffer(previous.context.start)),
+            below: excerpt.start_anchor,
+        })
+    }
 }
 
 impl EditorElement {
@@ -2655,7 +2687,8 @@ impl EditorElement {
                     .width(width)
                     .on_click(move |_, window, cx| {
                         editor.update(cx, |editor, cx| {
-                            editor.expand_excerpt(start_anchor, direction, window, cx);
+                            let lines = EditorSettings::get_global(cx).expand_excerpt_lines;
+                            editor.expand_excerpt(start_anchor, lines, direction, window, cx);
                         });
                     })
                     .tooltip(Tooltip::for_action_title(
@@ -3111,6 +3144,82 @@ impl EditorElement {
         line_elements
     }
 
+    fn render_hidden_lines(
+        &self,
+        block_id: BlockId,
+        hidden_lines: HiddenLines,
+        editor_margins: &EditorMargins,
+        line_height: Pixels,
+        cx: &App,
+    ) -> AnyElement {
+        let HiddenLines {
+            count,
+            above,
+            below,
+        } = hidden_lines;
+        let step = EditorSettings::get_global(cx).expand_excerpt_lines;
+        let reveal = |anchor: Anchor, lines: u32, direction: ExpandExcerptDirection| {
+            let editor = self.editor.clone();
+            move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                editor.update(cx, |editor, cx| {
+                    editor.expand_excerpt(anchor, lines, direction, window, cx);
+                });
+            }
+        };
+        let step_tooltip = if step == 1 {
+            t!("Show 1 More Line")
+        } else {
+            t!("Show {count} More Lines", count = step)
+        };
+        let label = if count == 1 {
+            t!("1 hidden line")
+        } else {
+            t!("{count} hidden lines", count = count)
+        };
+        let button = |name: &'static str, icon: IconName| {
+            IconButton::new(name, icon)
+                .icon_size(IconSize::Small)
+                .icon_color(Color::Muted)
+                .shape(ui::IconButtonShape::Square)
+        };
+
+        h_flex()
+            .id(block_id)
+            .debug_selector(|| "hidden-lines".into())
+            .h(line_height)
+            .w_full()
+            .bg(cx.theme().colors().editor_subheader_background)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .justify_end()
+                    .w(editor_margins.gutter.full_width())
+                    .when(count > step, |this| {
+                        this.children(above.map(|above| {
+                            button("show-lines-below-previous-change", IconName::ExpandDown)
+                                .tooltip(Tooltip::text(step_tooltip.clone()))
+                                .on_click(reveal(above, step, ExpandExcerptDirection::Down))
+                        }))
+                        .child(
+                            button("show-lines-above-next-change", IconName::ExpandUp)
+                                .tooltip(Tooltip::text(step_tooltip))
+                                .on_click(reveal(below, step, ExpandExcerptDirection::Up)),
+                        )
+                    }),
+            )
+            .child(
+                div().debug_selector(|| "show-hidden-lines".into()).child(
+                    Button::new("show-hidden-lines", label)
+                        .size(ButtonSize::None)
+                        .label_size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .tooltip(Tooltip::text(t!("Show All")))
+                        .on_click(reveal(below, count, ExpandExcerptDirection::Up)),
+                ),
+            )
+            .into_any_element()
+    }
+
     fn render_block(
         &self,
         block: &Block,
@@ -3246,6 +3355,12 @@ impl EditorElement {
                 }
 
                 result.into_any_element()
+            }
+
+            Block::ExcerptBoundary { excerpt, .. }
+                if let Some(hidden_lines) = HiddenLines::before(excerpt, snapshot) =>
+            {
+                self.render_hidden_lines(block_id, hidden_lines, editor_margins, line_height, cx)
             }
 
             Block::ExcerptBoundary { .. } => {

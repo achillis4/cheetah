@@ -256,7 +256,8 @@ impl SoloDiffView {
         let (ranges, context_line_count) =
             Self::excerpt_ranges(&buffer, &diff, showing_full_file, cx);
 
-        let mut multibuffer = MultiBuffer::without_headers(buffer.read(cx).capability());
+        let mut multibuffer =
+            MultiBuffer::without_headers(buffer.read(cx).capability()).show_hidden_lines();
         multibuffer.set_excerpts_for_buffer(buffer, ranges, context_line_count, cx);
         multibuffer.add_diff(diff, cx);
         multibuffer

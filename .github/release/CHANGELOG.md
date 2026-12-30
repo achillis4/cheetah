@@ -17,6 +17,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Show commits that are not pulled yet in the Graph section, in their own color.
 - Add a button and the `diff_ignore_whitespace` setting to leave whitespace changes out of diffs.
 - Peek at the definition or references of a symbol inside the current file.
+- Show how many unchanged lines a file diff leaves out, with buttons to reveal them a few at a time.
 - Free memory after closing a Git diff on Linux.
 
 ## 1.8.1 - 2026-12-22

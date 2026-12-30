@@ -752,13 +752,18 @@ impl SplittableEditor {
             return;
         }
 
-        let rhs_has_headers = self.rhs_multibuffer.read(cx).snapshot(cx).show_headers();
+        let rhs_snapshot = self.rhs_multibuffer.read(cx).snapshot(cx);
+        let rhs_has_headers = rhs_snapshot.show_headers();
+        let rhs_shows_hidden_lines = rhs_snapshot.show_hidden_lines();
         let lhs_multibuffer = cx.new(|cx| {
             let mut multibuffer = if !rhs_has_headers {
                 MultiBuffer::without_headers(Capability::ReadOnly)
             } else {
                 MultiBuffer::new(Capability::ReadOnly)
             };
+            if rhs_shows_hidden_lines {
+                multibuffer = multibuffer.show_hidden_lines();
+            }
             multibuffer.set_all_diff_hunks_expanded(cx);
             multibuffer.set_ignore_whitespace_in_diffs(self.ignore_whitespace, cx);
             multibuffer

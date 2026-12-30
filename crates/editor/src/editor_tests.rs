@@ -32876,6 +32876,79 @@ async fn test_find_all_references_editor_reuse(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn test_hidden_lines_are_revealed_in_steps(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let text = (0..60).map(|row| format!("line {row}")).join("\n");
+    let buffer = cx.new(|cx| Buffer::local(text, cx));
+    let multibuffer = cx.new(|cx| {
+        let mut multibuffer = MultiBuffer::without_headers(ReadWrite).show_hidden_lines();
+        multibuffer.set_excerpts_for_buffer(
+            buffer,
+            [
+                Point::new(10, 0)..Point::new(12, 0),
+                Point::new(40, 0)..Point::new(42, 0),
+            ],
+            0,
+            cx,
+        );
+        multibuffer
+    });
+    let (editor, cx) = cx.add_window_view(|window, cx| build_editor(multibuffer, window, cx));
+    cx.run_until_parked();
+
+    let shown_rows = |cx: &mut VisualTestContext| {
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            snapshot
+                .excerpts()
+                .map(|excerpt| {
+                    let buffer = snapshot
+                        .buffer_for_id(excerpt.context.start.buffer_id)
+                        .expect("buffer is in the multibuffer");
+                    let range = excerpt.context.to_point(buffer);
+                    range.start.row..range.end.row
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    let boundary_rows = |cx: &mut VisualTestContext| {
+        editor.update_in(cx, |editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            snapshot
+                .blocks_in_range(DisplayRow(0)..DisplayRow(100))
+                .map(|(row, _)| row.0)
+                .collect::<Vec<_>>()
+        })
+    };
+    let click = |name: &'static str, cx: &mut VisualTestContext| {
+        let bounds = cx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} is not drawn"));
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+    };
+
+    assert_eq!(shown_rows(cx), [10..12, 40..42]);
+    assert_eq!(boundary_rows(cx), [0, 4]);
+
+    // The selectors find the last bar, between the two parts.
+    click("ICON-ExpandDown", cx);
+    assert_eq!(shown_rows(cx), [10..17, 40..42]);
+    click("ICON-ExpandUp", cx);
+    assert_eq!(shown_rows(cx), [10..17, 35..42]);
+    click("show-hidden-lines", cx);
+    assert_eq!(shown_rows(cx), [10..42]);
+    // Revealing lines downwards scrolled the first bar out of view.
+    editor.update_in(cx, |editor, window, cx| {
+        editor.set_scroll_position(gpui::Point::default(), window, cx)
+    });
+    cx.run_until_parked();
+    click("show-hidden-lines", cx);
+    assert_eq!(shown_rows(cx), [0..42]);
+    assert_eq!(boundary_rows(cx), Vec::<u32>::new());
+}
+
+#[gpui::test]
 async fn test_peek(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     cx.update(|cx| {

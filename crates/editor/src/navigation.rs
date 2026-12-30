@@ -1566,12 +1566,11 @@ impl Editor {
     pub(super) fn expand_excerpt(
         &mut self,
         excerpt_anchor: Anchor,
+        lines_to_expand: u32,
         direction: ExpandExcerptDirection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let lines_to_expand = EditorSettings::get_global(cx).expand_excerpt_lines;
-
         if self.delegate_expand_excerpts {
             cx.emit(EditorEvent::ExpandExcerptsRequested {
                 excerpt_anchors: vec![excerpt_anchor],
