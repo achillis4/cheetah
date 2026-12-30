@@ -336,6 +336,8 @@ pub mod git {
             ViewStagedChanges,
             /// Opens the git stash selector.
             ViewStash,
+            /// Restores a deleted file from the versions that were kept when it was saved.
+            RestoreDeletedFile,
             /// Opens the git worktree selector.
             Worktree,
             /// Creates a pull request for the current branch.

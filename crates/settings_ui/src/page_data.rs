@@ -222,7 +222,9 @@ fn general_page(cx: &App) -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: n!("CLI Default Open Behavior"),
-                description: n!("How `cheetah <path>` opens directories when no flag is specified."),
+                description: n!(
+                    "How `cheetah <path>` opens directories when no flag is specified."
+                ),
                 field: Box::new(SettingField {
                     json_path: Some("cli_default_open_behavior"),
                     pick: |settings_content| {
@@ -1634,6 +1636,37 @@ fn editor_page() -> SettingsPage {
         ]
     }
 
+    fn local_history_section() -> [SettingsPageItem; 2] {
+        [
+            SettingsPageItem::SectionHeader(n!("Local History")),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Keep Saved Versions"),
+                description: n!(
+                    "Whether to keep copies of files when they are saved, to compare or restore them from the Timeline."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("local_history.enabled"),
+                    pick: |settings_content| {
+                        settings_content
+                            .workspace
+                            .local_history
+                            .as_ref()
+                            .and_then(|local_history| local_history.enabled.as_ref())
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .workspace
+                            .local_history
+                            .get_or_insert_default()
+                            .enabled = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
     fn multibuffer_section() -> [SettingsPageItem; 8] {
         [
             SettingsPageItem::SectionHeader(n!("Multibuffer")),
@@ -2792,6 +2825,7 @@ fn editor_page() -> SettingsPage {
 
     let items = concat_sections!(
         auto_save_section(),
+        local_history_section(),
         multibuffer_section(),
         scrolling_section(),
         signature_help_section(),
@@ -3697,7 +3731,9 @@ fn window_and_layout_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: n!("Git Branch Button"),
-                description: n!("Show the current Git branch, and the commits to pull and push, in the status bar."),
+                description: n!(
+                    "Show the current Git branch, and the commits to pull and push, in the status bar."
+                ),
                 field: Box::new(SettingField {
                     json_path: Some("status_bar.git_branch_button"),
                     pick: |settings_content| {
@@ -3920,16 +3956,17 @@ fn window_and_layout_page() -> SettingsPage {
                         "(Linux only) choose how window control buttons are laid out in the titlebar."
                     ),
                     field: Box::new(SettingField {
-                            json_path: Some("title_bar.button_layout$"),
+                        json_path: Some("title_bar.button_layout$"),
                         pick: |settings_content| {
                             Some(
-                                &dynamic_variants::<settings::WindowButtonLayoutContent>()[settings_content
-                                    .title_bar
-                                    .as_ref()?
-                                    .button_layout
-                                    .as_ref()?
-                                    .discriminant()
-                                    as usize],
+                                &dynamic_variants::<settings::WindowButtonLayoutContent>()
+                                    [settings_content
+                                        .title_bar
+                                        .as_ref()?
+                                        .button_layout
+                                        .as_ref()?
+                                        .discriminant()
+                                        as usize],
                             )
                         },
                         write: |settings_content, value, _| {
@@ -3993,15 +4030,15 @@ fn window_and_layout_page() -> SettingsPage {
                             vec![]
                         }
                         settings::WindowButtonLayoutContentDiscriminants::Standard => vec![],
-                        settings::WindowButtonLayoutContentDiscriminants::Custom => vec![
-                            SettingItem {
+                        settings::WindowButtonLayoutContentDiscriminants::Custom => {
+                            vec![SettingItem {
                                 files: USER,
                                 title: n!("Custom Button Layout"),
                                 description: n!(
                                     "GNOME-style layout string such as \"close:minimize,maximize\"."
                                 ),
                                 field: Box::new(SettingField {
-                                                    json_path: Some("title_bar.button_layout"),
+                                    json_path: Some("title_bar.button_layout"),
                                     pick: |settings_content| match settings_content
                                         .title_bar
                                         .as_ref()?
@@ -4017,16 +4054,16 @@ fn window_and_layout_page() -> SettingsPage {
                                         settings_content
                                             .title_bar
                                             .get_or_insert_default()
-                                            .button_layout = value
-                                            .map(settings::WindowButtonLayoutContent::Custom);
+                                            .button_layout =
+                                            value.map(settings::WindowButtonLayoutContent::Custom);
                                     },
                                 }),
                                 metadata: Some(Box::new(SettingsFieldMetadata {
                                     placeholder: Some("close:minimize,maximize"),
                                     ..Default::default()
                                 })),
-                            },
-                        ],
+                            }]
+                        }
                     })
                     .collect(),
             }),
@@ -4525,7 +4562,9 @@ fn window_and_layout_page() -> SettingsPage {
             SettingsPageItem::SectionHeader(n!("Window")),
             SettingsPageItem::SettingItem(SettingItem {
                 title: n!("Title Format"),
-                description: n!("Window title template. Available variables are `${projectName}`, `${fileName}`, `${filePath}`, `${relativePath}`, `${fileStem}`, `${remoteName}`, `${remoteHost}`, `${appName}`, `${branch}`, and `${separator}`. `${separator}` is omitted when adjacent variables are empty, but literal text is preserved. If the template renders to nothing, the default template is used instead."),
+                description: n!(
+                    "Window title template. Available variables are `${projectName}`, `${fileName}`, `${filePath}`, `${relativePath}`, `${fileStem}`, `${remoteName}`, `${remoteHost}`, `${appName}`, `${branch}`, and `${separator}`. `${separator}` is omitted when adjacent variables are empty, but literal text is preserved. If the template renders to nothing, the default template is used instead."
+                ),
                 field: Box::new(SettingField {
                     json_path: Some("window_title_format"),
                     pick: |settings_content| {
@@ -4544,7 +4583,9 @@ fn window_and_layout_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: n!("Title Separator"),
-                description: n!("String substituted for `${separator}` in the window title format. Include any surrounding whitespace in the value."),
+                description: n!(
+                    "String substituted for `${separator}` in the window title format. Include any surrounding whitespace in the value."
+                ),
                 field: Box::new(SettingField {
                     json_path: Some("window_title_separator"),
                     pick: |settings_content| {
@@ -5262,15 +5303,13 @@ fn panels_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: n!("Timeline"),
-                description: n!("Whether to list the commits that changed the open file at the bottom of the project panel."),
+                description: n!(
+                    "Whether to list the commits that changed the open file at the bottom of the project panel."
+                ),
                 field: Box::new(SettingField {
                     json_path: Some("project_panel.timeline"),
                     pick: |settings_content| {
-                        settings_content
-                            .project_panel
-                            .as_ref()?
-                            .timeline
-                            .as_ref()
+                        settings_content.project_panel.as_ref()?.timeline.as_ref()
                     },
                     write: |settings_content, value, _| {
                         settings_content
@@ -6368,7 +6407,9 @@ fn debugger_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: n!("Log DAP Communications"),
-                description: n!("Whether to log messages between active debug adapters and Cheetah."),
+                description: n!(
+                    "Whether to log messages between active debug adapters and Cheetah."
+                ),
                 field: Box::new(SettingField {
                     json_path: Some("debugger.log_dap_communications"),
                     pick: |settings_content| {
@@ -6424,98 +6465,147 @@ fn debugger_page() -> SettingsPage {
 fn terminal_page() -> SettingsPage {
     fn environment_section() -> [SettingsPageItem; 5] {
         [
-                SettingsPageItem::SectionHeader(n!("Environment")),
-                SettingsPageItem::DynamicItem(DynamicItem {
-                    discriminant: SettingItem {
-                        files: USER | PROJECT,
-                        title: n!("Shell"),
-                        description: n!("What shell to use when opening a terminal."),
-                        field: Box::new(SettingField {
-                                    json_path: Some("terminal.shell$"),
-                            pick: |settings_content| {
-                                Some(&dynamic_variants::<settings::Shell>()[
-                                    settings_content
-                                        .terminal
-                                        .as_ref()?
-                                        .project
-                                        .shell
-                                        .as_ref()?
-                                        .discriminant() as usize
-                                ])
-                            },
-                            write: |settings_content, value, _| {
-                                let Some(value) = value else {
-                                    if let Some(terminal) = settings_content.terminal.as_mut() {
-                                        terminal.project.shell = None;
-                                    }
-                                    return;
-                                };
-                                let settings_value = settings_content
+            SettingsPageItem::SectionHeader(n!("Environment")),
+            SettingsPageItem::DynamicItem(DynamicItem {
+                discriminant: SettingItem {
+                    files: USER | PROJECT,
+                    title: n!("Shell"),
+                    description: n!("What shell to use when opening a terminal."),
+                    field: Box::new(SettingField {
+                        json_path: Some("terminal.shell$"),
+                        pick: |settings_content| {
+                            Some(
+                                &dynamic_variants::<settings::Shell>()[settings_content
                                     .terminal
-                                    .get_or_insert_default()
+                                    .as_ref()?
                                     .project
                                     .shell
-                                    .get_or_insert_with(|| settings::Shell::default());
-                                let default_shell = if cfg!(target_os = "windows") {
-                                    "powershell.exe"
-                                } else {
-                                    "sh"
-                                };
-                                *settings_value = match value {
-                                    settings::ShellDiscriminants::System => settings::Shell::System,
-                                    settings::ShellDiscriminants::Program => {
-                                        let program = match settings_value {
-                                            settings::Shell::Program(program) => program.clone(),
-                                            settings::Shell::WithArguments { program, .. } => program.clone(),
-                                            _ => String::from(default_shell),
-                                        };
-                                        settings::Shell::Program(program)
-                                    }
-                                    settings::ShellDiscriminants::WithArguments => {
-                                        let (program, args, title_override) = match settings_value {
-                                            settings::Shell::Program(program) => (program.clone(), vec![], None),
-                                            settings::Shell::WithArguments {
-                                                program,
-                                                args,
-                                                title_override,
-                                            } => (program.clone(), args.clone(), title_override.clone()),
-                                            _ => (String::from(default_shell), vec![], None),
-                                        };
+                                    .as_ref()?
+                                    .discriminant()
+                                    as usize],
+                            )
+                        },
+                        write: |settings_content, value, _| {
+                            let Some(value) = value else {
+                                if let Some(terminal) = settings_content.terminal.as_mut() {
+                                    terminal.project.shell = None;
+                                }
+                                return;
+                            };
+                            let settings_value = settings_content
+                                .terminal
+                                .get_or_insert_default()
+                                .project
+                                .shell
+                                .get_or_insert_with(|| settings::Shell::default());
+                            let default_shell = if cfg!(target_os = "windows") {
+                                "powershell.exe"
+                            } else {
+                                "sh"
+                            };
+                            *settings_value = match value {
+                                settings::ShellDiscriminants::System => settings::Shell::System,
+                                settings::ShellDiscriminants::Program => {
+                                    let program = match settings_value {
+                                        settings::Shell::Program(program) => program.clone(),
+                                        settings::Shell::WithArguments { program, .. } => {
+                                            program.clone()
+                                        }
+                                        _ => String::from(default_shell),
+                                    };
+                                    settings::Shell::Program(program)
+                                }
+                                settings::ShellDiscriminants::WithArguments => {
+                                    let (program, args, title_override) = match settings_value {
+                                        settings::Shell::Program(program) => {
+                                            (program.clone(), vec![], None)
+                                        }
                                         settings::Shell::WithArguments {
                                             program,
                                             args,
                                             title_override,
+                                        } => {
+                                            (program.clone(), args.clone(), title_override.clone())
                                         }
+                                        _ => (String::from(default_shell), vec![], None),
+                                    };
+                                    settings::Shell::WithArguments {
+                                        program,
+                                        args,
+                                        title_override,
                                     }
-                                };
-                            },
-                        }),
-                        metadata: None,
-                    },
-                    pick_discriminant: |settings_content| {
-                        Some(
-                            settings_content
-                                .terminal
-                                .as_ref()?
-                                .project
-                                .shell
-                                .as_ref()?
-                                .discriminant() as usize,
-                        )
-                    },
-                    fields: dynamic_variants::<settings::Shell>()
-                        .into_iter()
-                        .map(|variant| match variant {
-                            settings::ShellDiscriminants::System => vec![],
-                            settings::ShellDiscriminants::Program => vec![SettingItem {
+                                }
+                            };
+                        },
+                    }),
+                    metadata: None,
+                },
+                pick_discriminant: |settings_content| {
+                    Some(
+                        settings_content
+                            .terminal
+                            .as_ref()?
+                            .project
+                            .shell
+                            .as_ref()?
+                            .discriminant() as usize,
+                    )
+                },
+                fields: dynamic_variants::<settings::Shell>()
+                    .into_iter()
+                    .map(|variant| match variant {
+                        settings::ShellDiscriminants::System => vec![],
+                        settings::ShellDiscriminants::Program => vec![SettingItem {
+                            files: USER | PROJECT,
+                            title: n!("Program"),
+                            description: n!("The shell program to use."),
+                            field: Box::new(SettingField {
+                                json_path: Some("terminal.shell"),
+                                pick: |settings_content| match settings_content
+                                    .terminal
+                                    .as_ref()?
+                                    .project
+                                    .shell
+                                    .as_ref()
+                                {
+                                    Some(settings::Shell::Program(program)) => Some(program),
+                                    _ => None,
+                                },
+                                write: |settings_content, value, _| {
+                                    let Some(value) = value else {
+                                        return;
+                                    };
+                                    match settings_content
+                                        .terminal
+                                        .get_or_insert_default()
+                                        .project
+                                        .shell
+                                        .as_mut()
+                                    {
+                                        Some(settings::Shell::Program(program)) => *program = value,
+                                        _ => return,
+                                    }
+                                },
+                            }),
+                            metadata: None,
+                        }],
+                        settings::ShellDiscriminants::WithArguments => vec![
+                            SettingItem {
                                 files: USER | PROJECT,
                                 title: n!("Program"),
-                                description: n!("The shell program to use."),
+                                description: n!("The shell program to run."),
                                 field: Box::new(SettingField {
-                                                    json_path: Some("terminal.shell"),
-                                    pick: |settings_content| match settings_content.terminal.as_ref()?.project.shell.as_ref()
+                                    json_path: Some("terminal.shell.program"),
+                                    pick: |settings_content| match settings_content
+                                        .terminal
+                                        .as_ref()?
+                                        .project
+                                        .shell
+                                        .as_ref()
                                     {
-                                        Some(settings::Shell::Program(program)) => Some(program),
+                                        Some(settings::Shell::WithArguments {
+                                            program, ..
+                                        }) => Some(program),
                                         _ => None,
                                     },
                                     write: |settings_content, value, _| {
@@ -6529,25 +6619,34 @@ fn terminal_page() -> SettingsPage {
                                             .shell
                                             .as_mut()
                                         {
-                                            Some(settings::Shell::Program(program)) => *program = value,
+                                            Some(settings::Shell::WithArguments {
+                                                program,
+                                                ..
+                                            }) => *program = value,
                                             _ => return,
                                         }
                                     },
                                 }),
                                 metadata: None,
-                            }],
-                            settings::ShellDiscriminants::WithArguments => vec![
-                                SettingItem {
-                                    files: USER | PROJECT,
-                                    title: n!("Program"),
-                                    description: n!("The shell program to run."),
-                                    field: Box::new(SettingField {
-                                                            json_path: Some("terminal.shell.program"),
-                                        pick: |settings_content| {
-                                            match settings_content.terminal.as_ref()?.project.shell.as_ref() {
-                                                Some(settings::Shell::WithArguments { program, .. }) => Some(program),
-                                                _ => None,
-                                            }
+                            },
+                            SettingItem {
+                                files: USER | PROJECT,
+                                title: n!("Arguments"),
+                                description: n!("The arguments to pass to the shell program."),
+                                field: Box::new(
+                                    SettingField {
+                                        json_path: Some("terminal.shell.args"),
+                                        pick: |settings_content| match settings_content
+                                            .terminal
+                                            .as_ref()?
+                                            .project
+                                            .shell
+                                            .as_ref()
+                                        {
+                                            Some(settings::Shell::WithArguments {
+                                                args, ..
+                                            }) => Some(args),
+                                            _ => None,
                                         },
                                         write: |settings_content, value, _| {
                                             let Some(value) = value else {
@@ -6560,119 +6659,94 @@ fn terminal_page() -> SettingsPage {
                                                 .shell
                                                 .as_mut()
                                             {
-                                                Some(settings::Shell::WithArguments { program, .. }) => {
-                                                    *program = value
-                                                }
+                                                Some(settings::Shell::WithArguments {
+                                                    args,
+                                                    ..
+                                                }) => *args = value,
                                                 _ => return,
                                             }
                                         },
-                                    }),
-                                    metadata: None,
-                                },
-                                SettingItem {
-                                    files: USER | PROJECT,
-                                    title: n!("Arguments"),
-                                    description: n!("The arguments to pass to the shell program."),
-                                    field: Box::new(
-                                        SettingField {
-                                                                    json_path: Some("terminal.shell.args"),
-                                            pick: |settings_content| {
-                                                match settings_content.terminal.as_ref()?.project.shell.as_ref() {
-                                                    Some(settings::Shell::WithArguments { args, .. }) => Some(args),
-                                                    _ => None,
-                                                }
-                                            },
-                                            write: |settings_content, value, _| {
-                                                let Some(value) = value else {
-                                                    return;
-                                                };
-                                                match settings_content
-                                                    .terminal
-                                                    .get_or_insert_default()
-                                                    .project
-                                                    .shell
-                                                    .as_mut()
-                                                {
-                                                    Some(settings::Shell::WithArguments { args, .. }) => *args = value,
-                                                    _ => return,
-                                                }
-                                            },
-                                        }
-                                        .unimplemented(),
-                                    ),
-                                    metadata: None,
-                                },
-                                SettingItem {
-                                    files: USER | PROJECT,
-                                    title: n!("Title Override"),
-                                    description: n!(
-                                        "An optional string to override the title of the terminal tab."
-                                    ),
-                                    field: Box::new(SettingField {
-                                                            json_path: Some("terminal.shell.title_override"),
-                                        pick: |settings_content| {
-                                            match settings_content.terminal.as_ref()?.project.shell.as_ref() {
-                                                Some(settings::Shell::WithArguments { title_override, .. }) => {
-                                                    title_override.as_ref().or(DEFAULT_EMPTY_STRING)
-                                                }
-                                                _ => None,
-                                            }
-                                        },
-                                        write: |settings_content, value, _| {
-                                            match settings_content
-                                                .terminal
-                                                .get_or_insert_default()
-                                                .project
-                                                .shell
-                                                .as_mut()
-                                            {
-                                                Some(settings::Shell::WithArguments { title_override, .. }) => {
-                                                    *title_override = value.filter(|s| !s.is_empty())
-                                                }
-                                                _ => return,
-                                            }
-                                        },
-                                    }),
-                                    metadata: None,
-                                },
-                            ],
-                        })
-                        .collect(),
-                }),
-                SettingsPageItem::DynamicItem(DynamicItem {
-                    discriminant: SettingItem {
-                        files: USER | PROJECT,
-                        title: n!("Working Directory"),
-                        description: n!(
-                            "What working directory to use when launching the terminal."
-                        ),
-                        field: Box::new(SettingField {
-                                    json_path: Some("terminal.working_directory$"),
-                            pick: |settings_content| {
-                                Some(&dynamic_variants::<settings::WorkingDirectory>()[
-                                    settings_content
+                                    }
+                                    .unimplemented(),
+                                ),
+                                metadata: None,
+                            },
+                            SettingItem {
+                                files: USER | PROJECT,
+                                title: n!("Title Override"),
+                                description: n!(
+                                    "An optional string to override the title of the terminal tab."
+                                ),
+                                field: Box::new(SettingField {
+                                    json_path: Some("terminal.shell.title_override"),
+                                    pick: |settings_content| match settings_content
                                         .terminal
                                         .as_ref()?
                                         .project
-                                        .working_directory
-                                        .as_ref()?
-                                        .discriminant() as usize
-                                ])
+                                        .shell
+                                        .as_ref()
+                                    {
+                                        Some(settings::Shell::WithArguments {
+                                            title_override,
+                                            ..
+                                        }) => title_override.as_ref().or(DEFAULT_EMPTY_STRING),
+                                        _ => None,
+                                    },
+                                    write: |settings_content, value, _| match settings_content
+                                        .terminal
+                                        .get_or_insert_default()
+                                        .project
+                                        .shell
+                                        .as_mut()
+                                    {
+                                        Some(settings::Shell::WithArguments {
+                                            title_override,
+                                            ..
+                                        }) => *title_override = value.filter(|s| !s.is_empty()),
+                                        _ => return,
+                                    },
+                                }),
+                                metadata: None,
                             },
-                            write: |settings_content, value, _| {
-                                let Some(value) = value else {
-                                    if let Some(terminal) = settings_content.terminal.as_mut() {
-                                        terminal.project.working_directory = None;
-                                    }
-                                    return;
-                                };
-                                let settings_value = settings_content
+                        ],
+                    })
+                    .collect(),
+            }),
+            SettingsPageItem::DynamicItem(DynamicItem {
+                discriminant: SettingItem {
+                    files: USER | PROJECT,
+                    title: n!("Working Directory"),
+                    description: n!("What working directory to use when launching the terminal."),
+                    field: Box::new(SettingField {
+                        json_path: Some("terminal.working_directory$"),
+                        pick: |settings_content| {
+                            Some(
+                                &dynamic_variants::<settings::WorkingDirectory>()[settings_content
                                     .terminal
-                                    .get_or_insert_default()
+                                    .as_ref()?
                                     .project
                                     .working_directory
-                                    .get_or_insert_with(|| settings::WorkingDirectory::CurrentProjectDirectory);
-                                *settings_value = match value {
+                                    .as_ref()?
+                                    .discriminant()
+                                    as usize],
+                            )
+                        },
+                        write: |settings_content, value, _| {
+                            let Some(value) = value else {
+                                if let Some(terminal) = settings_content.terminal.as_mut() {
+                                    terminal.project.working_directory = None;
+                                }
+                                return;
+                            };
+                            let settings_value = settings_content
+                                .terminal
+                                .get_or_insert_default()
+                                .project
+                                .working_directory
+                                .get_or_insert_with(|| {
+                                    settings::WorkingDirectory::CurrentProjectDirectory
+                                });
+                            *settings_value = match value {
                                     settings::WorkingDirectoryDiscriminants::CurrentFileDirectory => {
                                         settings::WorkingDirectory::CurrentFileDirectory
                                     },
@@ -6693,100 +6767,119 @@ fn terminal_page() -> SettingsPage {
                                         settings::WorkingDirectory::Always { directory }
                                     }
                                 };
-                            },
-                        }),
-                        metadata: None,
-                    },
-                    pick_discriminant: |settings_content| {
-                        Some(
+                        },
+                    }),
+                    metadata: None,
+                },
+                pick_discriminant: |settings_content| {
+                    Some(
+                        settings_content
+                            .terminal
+                            .as_ref()?
+                            .project
+                            .working_directory
+                            .as_ref()?
+                            .discriminant() as usize,
+                    )
+                },
+                fields: dynamic_variants::<settings::WorkingDirectory>()
+                    .into_iter()
+                    .map(|variant| match variant {
+                        settings::WorkingDirectoryDiscriminants::CurrentFileDirectory => vec![],
+                        settings::WorkingDirectoryDiscriminants::CurrentProjectDirectory => vec![],
+                        settings::WorkingDirectoryDiscriminants::FirstProjectDirectory => vec![],
+                        settings::WorkingDirectoryDiscriminants::AlwaysHome => vec![],
+                        settings::WorkingDirectoryDiscriminants::Always => vec![SettingItem {
+                            files: USER | PROJECT,
+                            title: n!("Directory"),
+                            description: n!("The directory path to use (will be shell expanded)."),
+                            field: Box::new(SettingField {
+                                json_path: Some("terminal.working_directory.always"),
+                                pick: |settings_content| match settings_content
+                                    .terminal
+                                    .as_ref()?
+                                    .project
+                                    .working_directory
+                                    .as_ref()
+                                {
+                                    Some(settings::WorkingDirectory::Always { directory }) => {
+                                        Some(directory)
+                                    }
+                                    _ => None,
+                                },
+                                write: |settings_content, value, _| {
+                                    let value = value.unwrap_or_default();
+                                    match settings_content
+                                        .terminal
+                                        .get_or_insert_default()
+                                        .project
+                                        .working_directory
+                                        .as_mut()
+                                    {
+                                        Some(settings::WorkingDirectory::Always { directory }) => {
+                                            *directory = value
+                                        }
+                                        _ => return,
+                                    }
+                                },
+                            }),
+                            metadata: None,
+                        }],
+                    })
+                    .collect(),
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Environment Variables"),
+                description: n!("Key-value pairs to add to the terminal's environment."),
+                field: Box::new(
+                    SettingField {
+                        json_path: Some("terminal.env"),
+                        pick: |settings_content| {
+                            settings_content.terminal.as_ref()?.project.env.as_ref()
+                        },
+                        write: |settings_content, value, _| {
+                            settings_content
+                                .terminal
+                                .get_or_insert_default()
+                                .project
+                                .env = value;
+                        },
+                    }
+                    .unimplemented(),
+                ),
+                metadata: None,
+                files: USER | PROJECT,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Detect Virtual Environment"),
+                description: n!(
+                    "Activates the Python virtual environment, if one is found, in the terminal's working directory."
+                ),
+                field: Box::new(
+                    SettingField {
+                        json_path: Some("terminal.detect_venv"),
+                        pick: |settings_content| {
                             settings_content
                                 .terminal
                                 .as_ref()?
                                 .project
-                                .working_directory
-                                .as_ref()?
-                                .discriminant() as usize,
-                        )
-                    },
-                    fields: dynamic_variants::<settings::WorkingDirectory>()
-                        .into_iter()
-                        .map(|variant| match variant {
-                            settings::WorkingDirectoryDiscriminants::CurrentFileDirectory => vec![],
-                            settings::WorkingDirectoryDiscriminants::CurrentProjectDirectory => vec![],
-                            settings::WorkingDirectoryDiscriminants::FirstProjectDirectory => vec![],
-                            settings::WorkingDirectoryDiscriminants::AlwaysHome => vec![],
-                            settings::WorkingDirectoryDiscriminants::Always => vec![SettingItem {
-                                files: USER | PROJECT,
-                                title: n!("Directory"),
-                                description: n!(
-                                    "The directory path to use (will be shell expanded)."
-                                ),
-                                field: Box::new(SettingField {
-                                                    json_path: Some("terminal.working_directory.always"),
-                                    pick: |settings_content| {
-                                        match settings_content.terminal.as_ref()?.project.working_directory.as_ref() {
-                                            Some(settings::WorkingDirectory::Always { directory }) => Some(directory),
-                                            _ => None,
-                                        }
-                                    },
-                                    write: |settings_content, value, _| {
-                                        let value = value.unwrap_or_default();
-                                        match settings_content
-                                            .terminal
-                                            .get_or_insert_default()
-                                            .project
-                                            .working_directory
-                                            .as_mut()
-                                        {
-                                            Some(settings::WorkingDirectory::Always { directory }) => *directory = value,
-                                            _ => return,
-                                        }
-                                    },
-                                }),
-                                metadata: None,
-                            }],
-                        })
-                        .collect(),
-                }),
-                SettingsPageItem::SettingItem(SettingItem {
-                    title: n!("Environment Variables"),
-                    description: n!("Key-value pairs to add to the terminal's environment."),
-                    field: Box::new(
-                        SettingField {
-                                    json_path: Some("terminal.env"),
-                            pick: |settings_content| settings_content.terminal.as_ref()?.project.env.as_ref(),
-                            write: |settings_content, value, _| {
-                                settings_content.terminal.get_or_insert_default().project.env = value;
-                            },
-                        }
-                        .unimplemented(),
-                    ),
-                    metadata: None,
-                    files: USER | PROJECT,
-                }),
-                SettingsPageItem::SettingItem(SettingItem {
-                    title: n!("Detect Virtual Environment"),
-                    description: n!(
-                        "Activates the Python virtual environment, if one is found, in the terminal's working directory."
-                    ),
-                    field: Box::new(
-                        SettingField {
-                                    json_path: Some("terminal.detect_venv"),
-                            pick: |settings_content| settings_content.terminal.as_ref()?.project.detect_venv.as_ref(),
-                            write: |settings_content, value, _| {
-                                settings_content
-                                    .terminal
-                                    .get_or_insert_default()
-                                    .project
-                                    .detect_venv = value;
-                            },
-                        }
-                        .unimplemented(),
-                    ),
-                    metadata: None,
-                    files: USER | PROJECT,
-                }),
-            ]
+                                .detect_venv
+                                .as_ref()
+                        },
+                        write: |settings_content, value, _| {
+                            settings_content
+                                .terminal
+                                .get_or_insert_default()
+                                .project
+                                .detect_venv = value;
+                        },
+                    }
+                    .unimplemented(),
+                ),
+                metadata: None,
+                files: USER | PROJECT,
+            }),
+        ]
     }
 
     fn font_section() -> [SettingsPageItem; 6] {
@@ -7880,10 +7973,17 @@ fn agent_chat_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     json_path: Some("agent_chat.chat_panel_dock"),
                     pick: |settings_content| {
-                        settings_content.agent_chat.as_ref()?.chat_panel_dock.as_ref()
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .chat_panel_dock
+                            .as_ref()
                     },
                     write: |settings_content, value, _| {
-                        settings_content.agent_chat.get_or_insert_default().chat_panel_dock = value;
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .chat_panel_dock = value;
                     },
                 }),
                 metadata: None,
@@ -7904,7 +8004,10 @@ fn agent_chat_page() -> SettingsPage {
                         settings_content.agent_chat.as_ref()?.send_with.as_ref()
                     },
                     write: |settings_content, value, _| {
-                        settings_content.agent_chat.get_or_insert_default().send_with = value;
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .send_with = value;
                     },
                 }),
                 metadata: None,
@@ -7938,10 +8041,17 @@ fn agent_chat_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     json_path: Some("agent_chat.compact_transcript"),
                     pick: |settings_content| {
-                        settings_content.agent_chat.as_ref()?.compact_transcript.as_ref()
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .compact_transcript
+                            .as_ref()
                     },
                     write: |settings_content, value, _| {
-                        settings_content.agent_chat.get_or_insert_default().compact_transcript = value;
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .compact_transcript = value;
                     },
                 }),
                 metadata: None,
@@ -7956,7 +8066,10 @@ fn agent_chat_page() -> SettingsPage {
                         settings_content.agent_chat.as_ref()?.model_picker.as_ref()
                     },
                     write: |settings_content, value, _| {
-                        settings_content.agent_chat.get_or_insert_default().model_picker = value;
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .model_picker = value;
                     },
                 }),
                 metadata: None,
@@ -7971,7 +8084,10 @@ fn agent_chat_page() -> SettingsPage {
                         settings_content.agent_chat.as_ref()?.dictation.as_ref()
                     },
                     write: |settings_content, value, _| {
-                        settings_content.agent_chat.get_or_insert_default().dictation = value;
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .dictation = value;
                     },
                 }),
                 metadata: None,
@@ -8035,10 +8151,17 @@ fn agent_chat_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     json_path: Some("agent_chat.sound_when_done"),
                     pick: |settings_content| {
-                        settings_content.agent_chat.as_ref()?.sound_when_done.as_ref()
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .sound_when_done
+                            .as_ref()
                     },
                     write: |settings_content, value, _| {
-                        settings_content.agent_chat.get_or_insert_default().sound_when_done = value;
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .sound_when_done = value;
                     },
                 }),
                 metadata: None,
@@ -8050,10 +8173,17 @@ fn agent_chat_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     json_path: Some("agent_chat.sound_when_needs_input"),
                     pick: |settings_content| {
-                        settings_content.agent_chat.as_ref()?.sound_when_needs_input.as_ref()
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .sound_when_needs_input
+                            .as_ref()
                     },
                     write: |settings_content, value, _| {
-                        settings_content.agent_chat.get_or_insert_default().sound_when_needs_input = value;
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .sound_when_needs_input = value;
                     },
                 }),
                 metadata: None,
@@ -8065,10 +8195,17 @@ fn agent_chat_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     json_path: Some("agent_chat.sound_on_error"),
                     pick: |settings_content| {
-                        settings_content.agent_chat.as_ref()?.sound_on_error.as_ref()
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .sound_on_error
+                            .as_ref()
                     },
                     write: |settings_content, value, _| {
-                        settings_content.agent_chat.get_or_insert_default().sound_on_error = value;
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .sound_on_error = value;
                     },
                 }),
                 metadata: None,
@@ -8089,7 +8226,10 @@ fn agent_chat_page() -> SettingsPage {
                         settings_content.agent_chat.as_ref()?.notifications.as_ref()
                     },
                     write: |settings_content, value, cx| {
-                        settings_content.agent_chat.get_or_insert_default().notifications = value;
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .notifications = value;
                         if cfg!(target_os = "macos") && value == Some(true) {
                             ask_to_allow_notifications(cx);
                         }
@@ -8104,10 +8244,17 @@ fn agent_chat_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     json_path: Some("agent_chat.notify_only_in_background"),
                     pick: |settings_content| {
-                        settings_content.agent_chat.as_ref()?.notify_only_in_background.as_ref()
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .notify_only_in_background
+                            .as_ref()
                     },
                     write: |settings_content, value, _| {
-                        settings_content.agent_chat.get_or_insert_default().notify_only_in_background = value;
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .notify_only_in_background = value;
                     },
                 }),
                 metadata: None,

@@ -194,6 +194,10 @@
     "name": "还原并转到下一个",
     "description": "将所选差异块还原为原始状态，并转到下一个差异块。"
   },
+  "git::RestoreDeletedFile": {
+    "name": "恢复已删除的文件",
+    "description": "从保存文件时保留的版本中恢复已删除的文件。"
+  },
   "git::RestoreFile": {
     "name": "还原文件",
     "description": "将文件还原为上次提交时的状态，放弃本地更改。"

@@ -49,6 +49,8 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: off
     pub autosave: Option<AutosaveSetting>,
+    /// Copies of files that are kept when they are saved, to look at or restore them later.
+    pub local_history: Option<LocalHistorySettingsContent>,
     /// Controls previous session restoration in freshly launched Cheetah instance.
     /// Values: empty_tab, last_workspace, last_session, launchpad
     /// Default: last_session
@@ -731,6 +733,24 @@ pub enum PaneSplitDirectionHorizontal {
 pub enum PaneSplitDirectionVertical {
     Left,
     Right,
+}
+
+#[with_fallible_options]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq, Default)]
+pub struct LocalHistorySettingsContent {
+    /// Whether to keep versions of the files that are saved. Files that match `private_files` are
+    /// never kept.
+    ///
+    /// Default: true
+    pub enabled: Option<bool>,
+    /// The size in KB above which a file is not kept.
+    ///
+    /// Default: 256
+    pub max_file_size: Option<usize>,
+    /// How many versions to keep of each file. Older ones are deleted.
+    ///
+    /// Default: 50
+    pub max_file_entries: Option<usize>,
 }
 
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq, Default)]

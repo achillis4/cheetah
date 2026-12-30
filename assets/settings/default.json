@@ -1229,6 +1229,16 @@
   // 4. Save when idle for a certain amount of time:
   //     "autosave": { "after_delay": {"milliseconds": 500} },
   "autosave": "off",
+  // Copies of files that are kept when they are saved in Cheetah. They are listed in the Timeline
+  // below the file tree, where they can be compared and restored.
+  "local_history": {
+    // Whether to keep versions. Files that match `private_files` are never kept.
+    "enabled": true,
+    // The size in KB above which a file is not kept.
+    "max_file_size": 256,
+    // How many versions to keep of each file. Older ones are deleted.
+    "max_file_entries": 50,
+  },
   // Maximum number of tabs per pane. Unset for unlimited.
   "max_tabs": null,
   // Settings related to the editor's tab bar.

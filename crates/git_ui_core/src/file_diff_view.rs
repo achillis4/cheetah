@@ -35,6 +35,8 @@ pub struct FileDiffView {
     editor: Entity<SplittableEditor>,
     old_buffer: Entity<Buffer>,
     new_buffer: Entity<Buffer>,
+    /// Replaces the file names in the tab for contents that are not in a file.
+    titles: Option<(SharedString, SharedString)>,
     buffer_changes_tx: watch::Sender<()>,
     _recalculate_diff_task: Task<Result<()>>,
 }
@@ -183,6 +185,7 @@ impl FileDiffView {
             buffer_changes_tx,
             old_buffer,
             new_buffer,
+            titles: None,
             _recalculate_diff_task: cx.spawn(async move |this, cx| {
                 while buffer_changes_rx.recv().await.is_ok() {
                     loop {
@@ -217,6 +220,24 @@ impl FileDiffView {
                 Ok(())
             }),
         }
+    }
+}
+
+impl FileDiffView {
+    pub fn with_titles(
+        mut self,
+        old_title: SharedString,
+        new_title: SharedString,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let header = format!("{old_title} ↔ {new_title}");
+        self.editor.update(cx, |editor, cx| {
+            editor
+                .rhs_editor()
+                .update(cx, |editor, _| editor.set_breadcrumb_header(header));
+        });
+        self.titles = Some((old_title, new_title));
+        self
     }
 }
 
@@ -269,6 +290,9 @@ impl Item for FileDiffView {
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
+        if let Some((old_title, new_title)) = &self.titles {
+            return format!("{old_title} ↔ {new_title}").into();
+        }
         let title_text = |buffer: &Entity<Buffer>| {
             buffer
                 .read(cx)
@@ -290,6 +314,9 @@ impl Item for FileDiffView {
     }
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<ui::SharedString> {
+        if self.titles.is_some() {
+            return Some(self.tab_content_text(0, cx));
+        }
         let path = |buffer: &Entity<Buffer>| {
             buffer
                 .read(cx)

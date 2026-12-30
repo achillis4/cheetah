@@ -1006,6 +1006,11 @@ impl VsCodeSettings {
                 "onWindowChange" => Some(AutosaveSetting::OnWindowChange),
                 _ => None,
             }),
+            local_history: skip_default(LocalHistorySettingsContent {
+                enabled: self.read_bool("workbench.localHistory.enabled"),
+                max_file_size: self.read_usize("workbench.localHistory.maxFileSize"),
+                max_file_entries: self.read_usize("workbench.localHistory.maxFileEntries"),
+            }),
             bottom_dock_layout: None,
             centered_layout: None,
             cli_default_open_behavior: None,

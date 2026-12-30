@@ -61,6 +61,7 @@ pub mod picker_prompt;
 pub mod project_diff;
 pub(crate) mod remote_output;
 pub mod repository_selector;
+mod saved_versions;
 pub mod solo_diff_view;
 pub mod staged_diff;
 pub mod stash_picker;
@@ -134,6 +135,7 @@ pub fn init(cx: &mut App) {
         git_panel::register(workspace);
         repository_selector::register(workspace);
         file_versions::register(workspace);
+        saved_versions::register(workspace);
         git_picker::register(workspace);
 
         workspace.register_action(

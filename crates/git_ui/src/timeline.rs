@@ -1,6 +1,7 @@
 use crate::{
     commit_view::CommitView,
     git_panel::GitStatusEntry,
+    saved_versions,
     solo_diff_view::{SoloDiffBase, SoloDiffView},
 };
 use db::kvp::KeyValueStore;
@@ -13,13 +14,17 @@ use gpui::{
     WeakEntity, Window, uniform_list,
 };
 use i18n::t;
+use local_history::{HistoryChanged, LocalHistory, Version, VersionKind};
 use project::{
     Project, ProjectPath,
     git_store::{CommitDataState, GitGraphEvent, GitStoreEvent, Repository, RepositoryEvent},
 };
 use serde::{Deserialize, Serialize};
-use std::ops::Range;
-use ui::{ListItem, ListItemSpacing, ScrollAxes, Scrollbars, Tooltip, WithScrollbar, prelude::*};
+use std::{ops::Range, path::PathBuf, rc::Rc};
+use ui::{
+    ContextMenu, ListItem, ListItemSpacing, ScrollAxes, Scrollbars, Tooltip, WithScrollbar,
+    prelude::*, right_click_menu,
+};
 use util::ResultExt as _;
 use workspace::{SERIALIZATION_THROTTLE_TIME, Workspace};
 
@@ -28,6 +33,8 @@ const DEFAULT_HEIGHT: Pixels = px(200.);
 const MIN_HEIGHT: Pixels = px(80.);
 const MAX_HEIGHT: Pixels = px(800.);
 const RESIZE_HANDLE_HEIGHT: Pixels = px(6.);
+/// How many commits to ask for the dates of at once, to place the saved versions between them.
+const DATES_PER_PASS: usize = 50;
 
 struct DraggedTimelineEdge;
 
@@ -43,13 +50,25 @@ enum History {
     Failed,
 }
 
-/// A section below the file tree that lists the commits which changed the open file.
+enum Row {
+    Uncommitted(GitStatusEntry),
+    /// A saved version, and the one before it
+    Version(Version, Option<Version>),
+    Commit(usize, Oid),
+}
+
+/// A section below the file tree that lists the commits which changed the open file, and the
+/// versions of it that were saved.
 pub struct Timeline {
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
     project_path: Option<ProjectPath>,
     file: Option<(Entity<Repository>, RepoPath)>,
     history: History,
+    /// The place of the file on this computer, if it has one
+    local_path: Option<PathBuf>,
+    versions: Vec<Version>,
+    _load_versions: Task<()>,
     /// The history is only read while the section is drawn, as it can take a while.
     needs_reload: bool,
     collapsed: bool,
@@ -84,6 +103,17 @@ impl Timeline {
                 },
             ));
         }
+        if let Some(local_history) = LocalHistory::try_global(cx) {
+            subscriptions.push(cx.subscribe(
+                &local_history,
+                |this, _, HistoryChanged(path), cx| {
+                    if this.local_path.as_ref() == Some(path) {
+                        this.needs_reload = true;
+                        cx.notify();
+                    }
+                },
+            ));
+        }
         let serialized = KeyValueStore::global(cx)
             .read_kvp(TIMELINE_KEY)
             .log_err()
@@ -97,6 +127,9 @@ impl Timeline {
                 .and_then(|item| item.project_path(cx)),
             file: None,
             history: History::Loading,
+            local_path: None,
+            versions: Vec::new(),
+            _load_versions: Task::ready(()),
             needs_reload: false,
             collapsed: serialized.as_ref().is_none_or(|state| state.collapsed),
             height: serialized.map_or(DEFAULT_HEIGHT, |state| {
@@ -117,9 +150,15 @@ impl Timeline {
             .project_path
             .as_ref()
             .and_then(|path| git_store.repository_and_path_for_project_path(path, cx));
-        if file == self.file {
+        let local_path = self
+            .project_path
+            .as_ref()
+            .and_then(|path| saved_versions::local_path(&self.project, path, cx));
+        if file == self.file && local_path == self.local_path {
             return;
         }
+        self.local_path = local_path;
+        self.versions.clear();
         // The details of a commit arrive after its row is first drawn.
         self.repository_observation = file
             .as_ref()
@@ -173,6 +212,7 @@ impl Timeline {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.needs_reload = false;
+        self.load_versions(cx);
         let Some((repository, path)) = self.file.clone() else {
             return;
         };
@@ -191,6 +231,64 @@ impl Timeline {
                 History::Loaded(response.commits.iter().map(|commit| commit.sha).collect())
             }
         });
+    }
+
+    fn load_versions(&mut self, cx: &mut Context<Self>) {
+        let Some((local_history, path)) = LocalHistory::try_global(cx).zip(self.local_path.clone())
+        else {
+            return;
+        };
+        let versions = local_history.read(cx).versions(path, cx);
+        self._load_versions = cx.spawn(async move |this, cx| {
+            if let Some(versions) = versions.await.log_err() {
+                this.update(cx, |this, cx| {
+                    this.versions = versions;
+                    cx.notify();
+                })
+                .log_err();
+            }
+        });
+    }
+
+    fn rows(&self, cx: &mut Context<Self>) -> Vec<Row> {
+        let mut rows = Vec::with_capacity(self.commits().len() + self.versions.len() + 1);
+        rows.extend(self.uncommitted_entry(cx).map(Row::Uncommitted));
+        let mut versions = self
+            .versions
+            .iter()
+            .enumerate()
+            .map(|(index, version)| (version, self.versions.get(index + 1)))
+            .peekable();
+        let mut missing_dates = 0;
+        for (index, sha) in self.commits().iter().enumerate() {
+            if versions.peek().is_some() && missing_dates < DATES_PER_PASS {
+                match self.commit_time(*sha, cx) {
+                    Some(time) => {
+                        while let Some((version, previous)) =
+                            versions.next_if(|(version, _)| version.saved_at / 1000 >= time)
+                        {
+                            rows.push(Row::Version(version.clone(), previous.cloned()));
+                        }
+                    }
+                    None => missing_dates += 1,
+                }
+            }
+            rows.push(Row::Commit(index, *sha));
+        }
+        rows.extend(
+            versions.map(|(version, previous)| Row::Version(version.clone(), previous.cloned())),
+        );
+        rows
+    }
+
+    fn commit_time(&self, sha: Oid, cx: &mut Context<Self>) -> Option<i64> {
+        let (repository, _) = self.file.as_ref()?;
+        repository.update(cx, |repository, cx| {
+            match repository.fetch_commit_data(sha, false, cx) {
+                CommitDataState::Loaded(commit) => Some(commit.commit_timestamp),
+                CommitDataState::Loading(_) => None,
+            }
+        })
     }
 
     fn set_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
@@ -280,8 +378,12 @@ impl Timeline {
         let file_name = self
             .file
             .as_ref()
-            .and_then(|(_, path)| path.file_name())
-            .map(|name| SharedString::from(name.to_string()));
+            .and_then(|(_, path)| Some(path.file_name()?.to_string()))
+            .or_else(|| {
+                let name = self.local_path.as_ref()?.file_name()?;
+                Some(name.to_string_lossy().into_owned())
+            })
+            .map(SharedString::from);
         h_flex()
             .id("timeline-header")
             .debug_selector(|| "timeline-header".into())
@@ -315,10 +417,14 @@ impl Timeline {
     }
 
     fn render_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let row_count = self.commits().len() + usize::from(self.uncommitted_entry(cx).is_some());
-        if self.file.is_none() || row_count == 0 {
+        let rows = Rc::new(self.rows(cx));
+        if rows.is_empty() {
             let message = if self.file.is_none() {
-                t!("Open a file in a Git repository to see its history")
+                if self.local_path.is_none() {
+                    t!("Open a file to see its history")
+                } else {
+                    t!("No saved versions yet")
+                }
             } else {
                 match self.history {
                     History::Loading => t!("Loading Commit History…"),
@@ -344,10 +450,10 @@ impl Timeline {
             .child(
                 uniform_list(
                     "timeline-entries",
-                    row_count,
-                    cx.processor(|this, range: Range<usize>, _, cx| {
+                    rows.len(),
+                    cx.processor(move |this, range: Range<usize>, _, cx| {
                         range
-                            .filter_map(|row| this.render_row(row, cx))
+                            .filter_map(|row| this.render_row(rows.get(row)?, cx))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -362,30 +468,113 @@ impl Timeline {
             .into_any_element()
     }
 
-    fn render_row(&self, row: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let uncommitted = self.uncommitted_entry(cx);
-        let commit_index = match &uncommitted {
-            Some(_) => row.checked_sub(1),
-            None => Some(row),
-        };
-        let Some(commit_index) = commit_index else {
-            return uncommitted.map(|entry| {
-                ListItem::new("timeline-uncommitted")
-                    .spacing(ListItemSpacing::Dense)
-                    .start_slot(
-                        Icon::new(IconName::Pencil)
-                            .size(IconSize::Small)
-                            .color(Color::Muted),
-                    )
-                    .child(Label::new(t!("Uncommitted Changes")).size(LabelSize::Small))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_uncommitted_changes(entry.clone(), window, cx)
-                    }))
-                    .into_any_element()
-            });
-        };
+    fn render_row(&self, row: &Row, cx: &mut Context<Self>) -> Option<AnyElement> {
+        match row {
+            Row::Uncommitted(entry) => {
+                let entry = entry.clone();
+                Some(
+                    ListItem::new("timeline-uncommitted")
+                        .spacing(ListItemSpacing::Dense)
+                        .start_slot(
+                            Icon::new(IconName::Pencil)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(Label::new(t!("Uncommitted Changes")).size(LabelSize::Small))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_uncommitted_changes(entry.clone(), window, cx)
+                        }))
+                        .into_any_element(),
+                )
+            }
+            Row::Version(version, previous) => {
+                self.render_version(version.clone(), previous.clone())
+            }
+            Row::Commit(index, sha) => self.render_commit(*index, *sha, cx),
+        }
+    }
 
-        let sha = *self.commits().get(commit_index)?;
+    fn render_version(&self, version: Version, previous: Option<Version>) -> Option<AnyElement> {
+        let file = saved_versions::File {
+            project_path: self.project_path.clone()?,
+            path: self.local_path.clone()?,
+            workspace: self.workspace.clone(),
+        };
+        let title = match version.kind {
+            VersionKind::Saved => t!("File Saved"),
+            VersionKind::BeforeEditing => t!("Before Editing"),
+        };
+        let time = relative_time(version.saved_at / 1000);
+        let item = ListItem::new(("timeline-version", version.id.as_u128() as usize))
+            .spacing(ListItemSpacing::Dense)
+            .start_slot(
+                Icon::new(IconName::Clock)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(render_title_and_time(title.into(), time))
+            .tooltip({
+                let time = saved_versions::absolute_time(&version);
+                move |_, cx| Tooltip::simple(time.clone(), cx)
+            })
+            .on_click({
+                let file = file.clone();
+                let version = version.clone();
+                move |_, window, cx| file.compare_with_current(version.clone(), window, cx)
+            });
+        Some(
+            right_click_menu(("timeline-version-menu", version.id.as_u128() as usize))
+                .trigger(move |_, _, _| item)
+                .menu(move |window, cx| {
+                    let file = file.clone();
+                    let version = version.clone();
+                    let previous = previous.clone();
+                    ContextMenu::build(window, cx, move |menu, _, _| {
+                        menu.entry(t!("Compare with File"), None, {
+                            let file = file.clone();
+                            let version = version.clone();
+                            move |window, cx| file.compare_with_current(version.clone(), window, cx)
+                        })
+                        .when_some(previous, |menu, previous| {
+                            let file = file.clone();
+                            let version = version.clone();
+                            menu.entry(t!("Compare with Previous"), None, move |window, cx| {
+                                file.compare_with_previous(
+                                    previous.clone(),
+                                    version.clone(),
+                                    window,
+                                    cx,
+                                )
+                            })
+                        })
+                        .separator()
+                        .entry(t!("Restore Contents"), None, {
+                            let file = file.clone();
+                            let version = version.clone();
+                            move |window, cx| file.restore(version.clone(), window, cx)
+                        })
+                        .separator()
+                        .entry(t!("Delete Version"), None, {
+                            let file = file.clone();
+                            move |window, cx| file.delete(version.clone(), window, cx)
+                        })
+                        .entry(
+                            t!("Delete All Versions of This File"),
+                            None,
+                            move |window, cx| file.delete_all(window, cx),
+                        )
+                    })
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_commit(
+        &self,
+        commit_index: usize,
+        sha: Oid,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let (repository, _) = self.file.as_ref()?;
         let commit = repository.update(cx, |repository, cx| {
             match repository.fetch_commit_data(sha, false, cx) {
@@ -408,20 +597,7 @@ impl Timeline {
                         .size(IconSize::Small)
                         .color(Color::Muted),
                 )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_2()
-                        .justify_between()
-                        .child(Label::new(subject).size(LabelSize::Small).truncate())
-                        .children(time.map(|time| {
-                            Label::new(time)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted)
-                                .flex_none()
-                        })),
-                )
+                .child(render_title_and_time(subject, time))
                 .when_some(commit, |this, commit| {
                     this.tooltip(move |_, cx| {
                         Tooltip::with_meta(
@@ -456,6 +632,21 @@ impl Timeline {
                 cx.stop_propagation();
             }))
     }
+}
+
+fn render_title_and_time(title: SharedString, time: Option<String>) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .justify_between()
+        .child(Label::new(title).size(LabelSize::Small).truncate())
+        .children(time.map(|time| {
+            Label::new(time)
+                .size(LabelSize::XSmall)
+                .color(Color::Muted)
+                .flex_none()
+        }))
 }
 
 fn relative_time(timestamp: i64) -> Option<String> {
@@ -626,6 +817,128 @@ mod tests {
             timeline.set_height(px(5.), cx);
             assert_eq!(timeline.height, MIN_HEIGHT);
         });
+    }
+
+    #[gpui::test]
+    async fn test_saved_versions_are_listed_compared_and_restored(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+        });
+        let _directory = cx.update(local_history::init_test);
+        let (workspace, editor, cx) = open_file(cx).await;
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        fs.as_fake().set_commit_data(
+            Path::new(path!("/project/.git")),
+            [("1", 1_000_000_000), ("2", 1_000_000_100)].map(|(digit, commit_timestamp)| {
+                let commit = git::repository::CommitData {
+                    sha: sha(digit),
+                    parents: smallvec![],
+                    author_name: "Author".into(),
+                    author_email: "author@example.com".into(),
+                    commit_timestamp,
+                    subject: "Subject".into(),
+                    message: "Subject".into(),
+                };
+                (commit, false)
+            }),
+        );
+        let timeline = workspace.update_in(cx, |workspace, window, cx| {
+            cx.new(|cx| Timeline::new(workspace, window, cx))
+        });
+        timeline.update(cx, |timeline, cx| timeline.set_collapsed(false, cx));
+        let original = "new\none\ntwo\nthree\n";
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("changed\n", window, cx)
+        });
+        let buffer = editor.read_with(cx, |editor, cx| {
+            editor.buffer().read(cx).as_singleton().expect("one buffer")
+        });
+        project
+            .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+            .await
+            .expect("saves");
+
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.draw(
+                gpui::point(px(0.), px(0.)),
+                gpui::size(px(300.), px(600.)),
+                |_, _| div().size_full().child(timeline.clone()),
+            );
+        }
+        let versions = timeline.update(cx, |timeline, cx| {
+            let rows = timeline.rows(cx);
+            // The original was written long before the commits, going by its time on disk.
+            assert!(
+                matches!(
+                    rows.as_slice(),
+                    [
+                        Row::Uncommitted(_),
+                        Row::Version(_, Some(_)),
+                        Row::Commit(0, _),
+                        Row::Commit(1, _),
+                        Row::Version(_, None),
+                    ]
+                ),
+                "{} rows",
+                rows.len()
+            );
+            timeline.versions.clone()
+        });
+        let [saved, before_editing] = versions.as_slice() else {
+            panic!("expected two versions");
+        };
+        assert_eq!(before_editing.kind, VersionKind::BeforeEditing);
+
+        let file = timeline.read_with(cx, |timeline, _| saved_versions::File {
+            project_path: timeline.project_path.clone().expect("a file is open"),
+            path: timeline.local_path.clone().expect("the file is local"),
+            workspace: timeline.workspace.clone(),
+        });
+        let active_title = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                let item = workspace.active_item(cx).expect("an item is open");
+                item.tab_content_text(0, cx).to_string()
+            })
+        };
+        cx.update(|window, cx| file.compare_with_current(before_editing.clone(), window, cx));
+        let title = active_title(cx);
+        assert!(title.starts_with("file.txt ("), "{title}");
+        assert!(title.ends_with(" ↔ file.txt"), "{title}");
+        cx.update(|window, cx| {
+            file.compare_with_previous(before_editing.clone(), saved.clone(), window, cx)
+        });
+        let title = active_title(cx);
+        assert_eq!(title.matches("file.txt (").count(), 2, "{title}");
+
+        cx.update(|window, cx| file.restore(before_editing.clone(), window, cx));
+        assert_eq!(active_title(cx), "file.txt");
+        let path = Path::new(path!("/project/file.txt"));
+        assert_eq!(fs.load(path).await.expect("the file exists"), original);
+        editor.update_in(cx, |editor, window, cx| {
+            editor.undo(&editor::actions::Undo, window, cx);
+            assert_eq!(editor.text(cx), "changed\n");
+        });
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.close_all_items_and_panes(&Default::default(), window, cx);
+                workspace.project().update(cx, |project, cx| {
+                    project.reload_buffers([buffer].into_iter().collect(), false, cx)
+                })
+            })
+            .await
+            .expect("reloads");
+        fs.remove_file(path, Default::default())
+            .await
+            .expect("removes");
+        cx.run_until_parked();
+        cx.dispatch_action(wu_actions::git::RestoreDeletedFile);
+        cx.run_until_parked();
+        assert_eq!(fs.load(path).await.expect("the file is back"), original);
     }
 
     #[gpui::test]

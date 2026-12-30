@@ -29,6 +29,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Collapse and expand `<details>` sections, and draw keys, raised and lowered text and line breaks from HTML, in the Markdown preview.
 - Draw TeX formulas between dollar signs in the Markdown preview.
 - - Added a preview for HTML files that opens in your browser and reloads when the page or a file it uses is saved.
+- - Added local file history: the Timeline lists earlier versions of a file each time it is saved, even without Git, to compare or restore, and `git: restore deleted file` brings back a deleted file.
 - Free memory after closing a Git diff on Linux.
 
 ## 1.8.1 - 2026-12-22
