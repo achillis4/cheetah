@@ -109,6 +109,16 @@ enum Command {
         forward: bool,
     },
     StopFinding,
+    /// The selection is in UTF-16 units.
+    ComposeText {
+        text: String,
+        selection_start: usize,
+        selection_end: usize,
+    },
+    CommitText {
+        text: String,
+    },
+    FinishComposing,
     Zoom {
         change: Zoom,
     },
@@ -215,6 +225,13 @@ enum Event {
     },
     ZoomLevel {
         percent: u32,
+    },
+    /// Where the text being composed starts, in logical pixels.
+    CompositionBounds {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
     },
     Download {
         id: u32,
@@ -678,6 +695,12 @@ fn create_tab(id: u64) -> Result<()> {
     Ok(())
 }
 
+/// How CEF is told that composed text replaces nothing but earlier composed text.
+const NO_RANGE: cef::Range = cef::Range {
+    from: u32::MAX,
+    to: u32::MAX,
+};
+
 fn handle(id: u64, command: Command) {
     match command {
         Command::Create => {
@@ -894,6 +917,39 @@ fn handle(id: u64, command: Command) {
                     Zoom::Reset => ZoomCommand::RESET,
                 });
                 send_zoom_level(id, &state, &host);
+            }
+        }
+        Command::ComposeText {
+            text,
+            selection_start,
+            selection_end,
+        } => {
+            if let Some(host) = host {
+                let range = |start: usize, end: usize| cef::Range {
+                    from: start.try_into().unwrap_or(u32::MAX),
+                    to: end.try_into().unwrap_or(u32::MAX),
+                };
+                let underline = CompositionUnderline {
+                    range: range(0, text.encode_utf16().count()),
+                    color: 0xFF00_0000,
+                    ..Default::default()
+                };
+                host.ime_set_composition(
+                    Some(&text.as_str().into()),
+                    Some(&[underline]),
+                    Some(&NO_RANGE),
+                    Some(&range(selection_start, selection_end)),
+                );
+            }
+        }
+        Command::CommitText { text } => {
+            if let Some(host) = host {
+                host.ime_commit_text(Some(&text.as_str().into()), Some(&NO_RANGE), 0);
+            }
+        }
+        Command::FinishComposing => {
+            if let Some(host) = host {
+                host.ime_finish_composing_text(0);
             }
         }
         Command::Edit { edit } => {
@@ -1149,6 +1205,25 @@ wrap_render_handler! {
     }
 
     impl RenderHandler {
+        fn on_ime_composition_range_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            _selected_range: Option<&cef::Range>,
+            character_bounds: Option<&[Rect]>,
+        ) {
+            if let Some(first) = character_bounds.and_then(|bounds| bounds.first()) {
+                send(
+                    self.tab,
+                    &Event::CompositionBounds {
+                        x: first.x,
+                        y: first.y,
+                        width: first.width,
+                        height: first.height,
+                    },
+                );
+            }
+        }
+
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(rect) = rect {
                 let (width, height, scale) =

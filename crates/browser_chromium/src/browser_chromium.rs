@@ -9,6 +9,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     fs::File,
+    ops::Range,
     os::unix::fs::{FileExt as _, OpenOptionsExt as _},
     path::PathBuf,
     process::Stdio,
@@ -29,7 +30,7 @@ use futures::{
 };
 use gpui::{
     App, AppContext as _, Bounds, CursorStyle, MouseButton, NavigationDirection, Pixels,
-    SurfaceFrame, SurfaceId, Task, Window, point, px,
+    SurfaceFrame, SurfaceId, Task, Window, point, px, size,
 };
 use serde::{Deserialize, Serialize};
 
@@ -106,6 +107,16 @@ enum HostCommand {
         forward: bool,
     },
     StopFinding,
+    /// The selection is in UTF-16 units.
+    ComposeText {
+        text: String,
+        selection_start: usize,
+        selection_end: usize,
+    },
+    CommitText {
+        text: String,
+    },
+    FinishComposing,
     Zoom {
         change: Zoom,
     },
@@ -231,6 +242,13 @@ enum HostEvent {
     },
     ZoomLevel {
         percent: u32,
+    },
+    /// Where the text being composed starts, in logical pixels.
+    CompositionBounds {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
     },
     OpenTab {
         url: String,
@@ -461,6 +479,15 @@ async fn read_events(
                 message,
             }),
             HostEvent::DialogClosed => BrowserEvent::DialogClosed,
+            HostEvent::CompositionBounds {
+                x,
+                y,
+                width,
+                height,
+            } => BrowserEvent::CompositionMoved(Bounds {
+                origin: point(px(x as f32), px(y as f32)),
+                size: size(px(width as f32), px(height as f32)),
+            }),
             HostEvent::ZoomLevel { percent } => BrowserEvent::ZoomChanged(percent),
             HostEvent::Matches { selected, count } => {
                 BrowserEvent::MatchesFound { selected, count }
@@ -707,6 +734,24 @@ impl BrowserEngine for ChromiumEngine {
         self.send(HostCommand::Download {
             url: url.to_string(),
         });
+    }
+
+    fn compose_text(&mut self, text: &str, selection: Range<usize>) {
+        self.send(HostCommand::ComposeText {
+            text: text.to_string(),
+            selection_start: selection.start,
+            selection_end: selection.end,
+        });
+    }
+
+    fn commit_text(&mut self, text: &str) {
+        self.send(HostCommand::CommitText {
+            text: text.to_string(),
+        });
+    }
+
+    fn finish_composing(&mut self) {
+        self.send(HostCommand::FinishComposing);
     }
 
     fn can_zoom(&self) -> bool {

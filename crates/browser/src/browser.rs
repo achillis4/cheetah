@@ -14,7 +14,7 @@ pub mod native_view;
 mod page_dialog;
 mod page_menu;
 
-use std::{collections::HashSet, path::PathBuf, rc::Rc};
+use std::{collections::HashSet, ops::Range, path::PathBuf, rc::Rc};
 
 pub use downloads::{Download, DownloadState};
 pub use page_dialog::{PageDialog, PageDialogKind};
@@ -25,10 +25,11 @@ use editor::Editor;
 use find_bar::FindBar;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
-    Action, Anchor, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle,
-    Focusable, Global, HitboxBehavior, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render,
-    ScrollWheelEvent, Subscription, Task, WeakEntity, Window, actions, anchored, canvas, deferred,
+    Action, Anchor, App, Bounds, Context, CursorStyle, ElementInputHandler, Entity,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Global, HitboxBehavior, KeyDownEvent,
+    KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathPromptOptions, Pixels, Point, Render, ScrollWheelEvent, Subscription, Task, UTF16Selection,
+    WeakEntity, Window, actions, anchored, canvas, deferred, size,
 };
 use i18n::t;
 use page_dialog::OpenDialog;
@@ -118,6 +119,8 @@ pub enum BrowserEvent {
     },
     /// The size pages of this site are shown at, in percent.
     ZoomChanged(u32),
+    /// Where the page shows the text an input method composes, relative to the content area.
+    CompositionMoved(Bounds<Pixels>),
     /// A download started or got further.
     DownloadChanged(Download),
     /// The page waits for files, through [`BrowserEngine::choose_files`].
@@ -200,6 +203,13 @@ pub trait BrowserEngine {
     fn choose_files(&mut self, _paths: Vec<PathBuf>) {}
     fn cancel_download(&mut self, _id: u32) {}
     fn download(&mut self, _url: &str) {}
+    /// Shows text that an input method is still composing, instead of what it had before. The
+    /// range within it is selected, in UTF-16.
+    fn compose_text(&mut self, _text: &str, _selection: Range<usize>) {}
+    /// Types text that an input method finished, instead of what it composed.
+    fn commit_text(&mut self, _text: &str) {}
+    /// Keeps the text as it was composed so far.
+    fn finish_composing(&mut self) {}
     fn can_zoom(&self) -> bool {
         false
     }
@@ -325,6 +335,10 @@ pub struct BrowserView {
     /// A new tooltip gets its own element, because one on screen keeps its text.
     tooltip_generation: usize,
     dialog: Option<OpenDialog>,
+    /// The text an input method is composing, in UTF-16 units.
+    composition_length: Option<usize>,
+    /// Where input methods show their candidates.
+    composition_bounds: Bounds<Pixels>,
     zoom_percent: u32,
     find_bar: Option<FindBar>,
     page_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
@@ -382,6 +396,8 @@ impl BrowserView {
             tooltip: SharedString::default(),
             tooltip_generation: 0,
             dialog: None,
+            composition_length: None,
+            composition_bounds: Bounds::default(),
             zoom_percent: 100,
             find_bar: None,
             page_menu: None,
@@ -520,6 +536,10 @@ impl BrowserView {
             }
             BrowserEvent::MatchesFound { selected, count } => self.show_matches(selected, count),
             BrowserEvent::ZoomChanged(percent) => self.zoom_percent = percent,
+            BrowserEvent::CompositionMoved(bounds) => {
+                self.composition_bounds = bounds;
+                window.invalidate_character_coordinates();
+            }
             BrowserEvent::DownloadChanged(download) => self.update_download(download),
             BrowserEvent::FilesRequested(request) => self.ask_for_files(request, window, cx),
             BrowserEvent::PageFocused => window.focus(&self.focus_handle, cx),
@@ -698,6 +718,12 @@ impl BrowserView {
         }
     }
 
+    fn shows_native_view(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|engine| engine.shows_native_view())
+    }
+
     fn send_input(&mut self, input: BrowserInput) {
         if let Some(engine) = self.engine.as_mut() {
             engine.handle_input(input);
@@ -786,11 +812,10 @@ impl Drop for BrowserView {
 impl Render for BrowserView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let frame = self.engine.as_mut().and_then(|engine| engine.frame());
-        let shows_native_view = self
-            .engine
-            .as_ref()
-            .is_some_and(|engine| engine.shows_native_view());
+        let shows_native_view = self.shows_native_view();
         let this = cx.weak_entity();
+        let view = cx.entity();
+        let focus_handle = self.focus_handle.clone();
         let content = canvas(
             move |bounds, window, _| {
                 shows_native_view
@@ -811,6 +836,9 @@ impl Render for BrowserView {
                 #[cfg(target_os = "macos")]
                 if let Some(hole) = &hole {
                     window.paint_native_view_hole(hole);
+                }
+                if !shows_native_view {
+                    window.handle_input(&focus_handle, ElementInputHandler::new(bounds, view), cx);
                 }
                 this.update(cx, |this, _| this.content_painted(bounds, window))
                     .log_err();
@@ -842,11 +870,19 @@ impl Render for BrowserView {
                 cx.listener(|this, action, window, cx| this.focus_address_bar(action, window, cx)),
             )
             // Keys go to the focused element and those around it, which includes the address bar's.
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, _| {
-                if this.focus_handle.is_focused(window) {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // A key that ends a composition, such as the one after a dead key, comes as
+                // committed text too.
+                let commits =
+                    this.composition_length.is_some() && event.keystroke.key_char.is_some();
+                if this.focus_handle.is_focused(window) && !commits {
                     this.send_input(BrowserInput::KeyDown {
                         keystroke: event.keystroke.clone(),
                     });
+                    // Or the platform would hand over the key's text again.
+                    if !this.shows_native_view() {
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, _| {
@@ -872,6 +908,10 @@ impl Render for BrowserView {
                         if let Some(engine) = this.engine.as_mut() {
                             engine.focus(window);
                         }
+                        this.composition_bounds = Bounds::new(
+                            this.content_position(event.position),
+                            size(px(1.), window.line_height()),
+                        );
                         this.send_input(BrowserInput::MouseDown {
                             position: this.content_position(event.position),
                             button: event.button,
@@ -926,6 +966,94 @@ impl Render for BrowserView {
                 )
                 .with_priority(1)
             }))
+    }
+}
+
+/// Text from input methods, for engines that draw frames. Keys go to the engine themselves, and
+/// what the page's fields contain isn't known here.
+impl EntityInputHandler for BrowserView {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.composition_length.unwrap_or_default();
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.composition_length.map(|length| 0..length)
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        if self.composition_length.take().is_some()
+            && let Some(engine) = self.engine.as_mut()
+        {
+            engine.finish_composing();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        let was_composing = self.composition_length.take().is_some();
+        if (was_composing || !text.is_empty())
+            && let Some(engine) = self.engine.as_mut()
+        {
+            engine.commit_text(text);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        selection: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        let length = text.encode_utf16().count();
+        self.composition_length = (length > 0).then_some(length);
+        if let Some(engine) = self.engine.as_mut() {
+            engine.compose_text(text, selection.unwrap_or(length..length));
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(self.composition_bounds + element_bounds.origin)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
     }
 }
 
@@ -1030,6 +1158,15 @@ mod tests {
         }
         fn choose_files(&mut self, paths: Vec<PathBuf>) {
             self.0.borrow_mut().calls.push(format!("files {paths:?}"));
+        }
+        fn compose_text(&mut self, text: &str, selection: Range<usize>) {
+            self.0
+                .borrow_mut()
+                .calls
+                .push(format!("compose {text} {selection:?}"));
+        }
+        fn commit_text(&mut self, text: &str) {
+            self.0.borrow_mut().calls.push(format!("commit {text}"));
         }
         fn can_zoom(&self) -> bool {
             true
@@ -1285,6 +1422,19 @@ mod tests {
         });
 
         take_calls(&log);
+        view.update_in(cx, |view, window, cx| {
+            view.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert_eq!(view.marked_text_range(window, cx), Some(0..2));
+            view.replace_text_in_range(None, "你", window, cx);
+            assert_eq!(view.marked_text_range(window, cx), None);
+        });
+        assert_eq!(take_calls(&log), ["compose ni 2..2", "commit 你"]);
+        view.update_in(cx, |view, window, cx| {
+            view.replace_and_mark_text_in_range(None, "´", None, window, cx);
+        });
+        cx.simulate_keystrokes("e x");
+        assert_eq!(take_calls(&log), ["compose ´ 1..1", "commit e", "key x"]);
+
         cx.dispatch_action(ZoomIn);
         cx.dispatch_action(ResetZoom);
         assert_eq!(take_calls(&log), ["zoom In", "zoom Reset"]);
