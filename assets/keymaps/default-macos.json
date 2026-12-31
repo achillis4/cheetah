@@ -1394,6 +1394,7 @@
       "cmd-f": "browser::Find",
       "cmd-g": "browser::FindNext",
       "cmd-shift-g": "browser::FindPrevious",
+      "cmd-alt-i": "browser::ToggleDevTools",
       "cmd-=": "browser::ZoomIn",
       "cmd-+": "browser::ZoomIn",
       "cmd--": "browser::ZoomOut",

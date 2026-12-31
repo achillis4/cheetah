@@ -109,6 +109,18 @@ enum Command {
         forward: bool,
     },
     StopFinding,
+    /// Shows the developer tools for this tab in a new one, `tools`. They select what is at a
+    /// position, in logical pixels.
+    OpenDevTools {
+        tools: u64,
+        x: Option<i32>,
+        y: Option<i32>,
+    },
+    /// Selects what is at a position in the developer tools, which are open.
+    Inspect {
+        x: i32,
+        y: i32,
+    },
     /// The selection is in UTF-16 units.
     ComposeText {
         text: String,
@@ -226,6 +238,8 @@ enum Event {
     ZoomLevel {
         percent: u32,
     },
+    /// The page these developer tools were for is gone.
+    Closed,
     /// Where the text being composed starts, in logical pixels.
     CompositionBounds {
         x: i32,
@@ -528,6 +542,7 @@ struct Tab {
     dialog: RefCell<Option<JsdialogCallback>>,
     file_dialog: RefCell<Option<FileDialogCallback>>,
     zoom_percent: Cell<u32>,
+    dev_tools: RefCell<Option<DevTools>>,
     /// What a new search looks for, until its first match is selected.
     new_search: RefCell<Option<CefString>>,
     /// Those in progress.
@@ -547,6 +562,7 @@ impl Default for Tab {
             dialog: RefCell::default(),
             file_dialog: RefCell::default(),
             zoom_percent: Cell::new(100),
+            dev_tools: RefCell::default(),
             new_search: RefCell::default(),
             downloads: RefCell::default(),
         }
@@ -618,6 +634,10 @@ wrap_app! {
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(HostBrowserProcessHandler::new())
+        }
+
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(HostRenderProcessHandler::new())
         }
     }
 }
@@ -729,6 +749,19 @@ fn handle(id: u64, command: Command) {
                 if let Some(callback) = download.callback {
                     callback.cancel();
                 }
+            }
+            let tools = TABS.with(|tabs| {
+                let tabs = tabs.borrow();
+                tabs.iter()
+                    .filter(|(_, tab)| {
+                        let tools = tab.dev_tools.borrow();
+                        tools.as_ref().is_some_and(|tools| tools.page == id)
+                    })
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>()
+            });
+            for tools in tools {
+                send(tools, &Event::Closed);
             }
             let browser = closed.and_then(|state| state.browser.borrow_mut().take());
             if let Some(host) = browser.and_then(|browser| browser.host()) {
@@ -952,6 +985,19 @@ fn handle(id: u64, command: Command) {
                 host.ime_finish_composing_text(0);
             }
         }
+        Command::OpenDevTools { tools, x, y } => {
+            if let Some(host) = host
+                && let Err(error) = open_dev_tools(id, &host, tools, x.zip(y))
+            {
+                let reason = format!("{error:#}");
+                send(tools, &Event::Crashed { reason });
+            }
+        }
+        Command::Inspect { x, y } => {
+            if let Some(host) = host {
+                inspect(&host, x, y);
+            }
+        }
         Command::Edit { edit } => {
             if let Some(frame) = browser.focused_frame().or_else(|| browser.main_frame()) {
                 match edit {
@@ -1151,12 +1197,235 @@ fn key_codes(key: &str) -> (i32, i32) {
     }
 }
 
+/// Developer tools are Chromium's own page for them, which talks to the inspected page through a
+/// WebSocket. CEF would show them in a window of their own, and a port for the WebSocket would be
+/// open to every program on the computer, so the page gets a stand-in for the WebSocket: its
+/// messages go through Chromium's processes to CEF, which acts as the inspected page's debugger.
+struct DevTools {
+    page: u64,
+    /// What to select once the tools have started.
+    inspect_at: Cell<Option<(i32, i32)>>,
+    _observer: Option<Registration>,
+}
+
+/// `inspector.html` is the same, with a copy of the page inside.
+const DEV_TOOLS_URL: &str = "devtools://devtools/bundled/devtools_app.html?ws=cheetah";
+const DEV_TOOLS_MESSAGE: &str = "cheetah-dev-tools";
+/// Far from the ids of the tools' own requests, which count up from 1.
+const INSPECT_REQUEST: i32 = 2_000_000_000;
+
+const DEV_TOOLS_SOCKET: &str = r#"
+(() => {
+  const send = window.cheetahSend;
+  window.WebSocket = class {
+    constructor() {
+      window.cheetahReceive = data => this.onmessage?.({ data });
+      setTimeout(() => this.onopen?.({}));
+    }
+    send(message) { send(message); }
+    close() {}
+  };
+})();
+"#;
+
+fn open_dev_tools(
+    page: u64,
+    page_host: &BrowserHost,
+    tools: u64,
+    inspect_at: Option<(i32, i32)>,
+) -> Result<()> {
+    create_tab(tools)?;
+    let state = tab(tools).context("the tab is gone")?;
+    *state.dev_tools.borrow_mut() = Some(DevTools {
+        page,
+        inspect_at: Cell::new(inspect_at),
+        _observer: page_host
+            .add_dev_tools_message_observer(Some(&mut HostDevToolsObserver::new(tools))),
+    });
+    let frame = state
+        .browser
+        .borrow()
+        .as_ref()
+        .and_then(|browser| browser.main_frame());
+    frame
+        .context("the tab has no page")?
+        .load_url(Some(&DEV_TOOLS_URL.into()));
+    Ok(())
+}
+
+fn message_from_dev_tools(tools: &Tab, message: &str) {
+    let dev_tools = tools.dev_tools.borrow();
+    let Some(dev_tools) = dev_tools.as_ref() else {
+        return;
+    };
+    let page_host = tab(dev_tools.page)
+        .and_then(|page| page.browser.borrow().clone())
+        .and_then(|browser| browser.host());
+    let Some(page_host) = page_host else {
+        return;
+    };
+    page_host.send_dev_tools_message(Some(message.as_bytes()));
+    if message.contains(r#""method":"Overlay.enable""#)
+        && let Some((x, y)) = dev_tools.inspect_at.take()
+    {
+        inspect(&page_host, x, y);
+    }
+}
+
+/// The observer turns the answer into an event for the tools.
+fn inspect(page_host: &BrowserHost, x: i32, y: i32) {
+    if let Some(mut parameters) = dictionary_value_create() {
+        parameters.set_int(Some(&"x".into()), x);
+        parameters.set_int(Some(&"y".into()), y);
+        page_host.execute_dev_tools_method(
+            INSPECT_REQUEST,
+            Some(&"DOM.getNodeForLocation".into()),
+            Some(&mut parameters),
+        );
+    }
+}
+
+/// Turns the answer about what is at a position into the event that makes the tools select it.
+fn inspect_event(message: &str) -> Option<String> {
+    let message: serde_json::Value = serde_json::from_str(message).ok()?;
+    if message.get("id")?.as_i64()? != i64::from(INSPECT_REQUEST) {
+        return None;
+    }
+    let node = message.get("result")?.get("backendNodeId")?;
+    Some(
+        serde_json::json!({
+            "method": "Overlay.inspectNodeRequested",
+            "params": { "backendNodeId": node },
+        })
+        .to_string(),
+    )
+}
+
+wrap_dev_tools_message_observer! {
+    struct HostDevToolsObserver {
+        tools: u64,
+    }
+
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_message(
+            &self,
+            _browser: Option<&mut Browser>,
+            message: Option<&[u8]>,
+        ) -> ::std::os::raw::c_int {
+            let frame = tab(self.tools)
+                .and_then(|tools| tools.browser.borrow().clone())
+                .and_then(|browser| browser.main_frame());
+            if let (Some(frame), Some(message)) = (frame, message) {
+                let message = String::from_utf8_lossy(message);
+                let message = inspect_event(&message).unwrap_or_else(|| message.into_owned());
+                let script = format!("window.cheetahReceive?.({})", serde_json::json!(message));
+                frame.execute_java_script(Some(&script.as_str().into()), None, 0);
+            }
+            1
+        }
+    }
+}
+
+// `cheetahSend` in the developer tools' page.
+wrap_v8_handler! {
+    struct DevToolsSend;
+
+    impl V8Handler {
+        fn execute(
+            &self,
+            _name: Option<&CefString>,
+            _object: Option<&mut V8Value>,
+            arguments: Option<&[Option<V8Value>]>,
+            _return_value: Option<&mut Option<V8Value>>,
+            _exception: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            let text = arguments
+                .and_then(|arguments| arguments.first())
+                .and_then(|argument| argument.as_ref())
+                .filter(|argument| argument.is_string() != 0)
+                .map(|argument| CefString::from(&argument.string_value()));
+            let frame = v8_context_get_current_context().and_then(|context| context.frame());
+            if let (Some(text), Some(frame)) = (text, frame)
+                && let Some(mut message) = process_message_create(Some(&DEV_TOOLS_MESSAGE.into()))
+                && let Some(arguments) = message.argument_list()
+            {
+                arguments.set_string(0, Some(&text));
+                frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            }
+            1
+        }
+    }
+}
+
+wrap_render_process_handler! {
+    struct HostRenderProcessHandler;
+
+    impl RenderProcessHandler {
+        fn on_context_created(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            context: Option<&mut V8Context>,
+        ) {
+            let (Some(frame), Some(context)) = (frame, context) else {
+                return;
+            };
+            // Only Chromium's own pages have this scheme, and sites can't open them.
+            if frame.is_main() == 0
+                || !CefString::from(&frame.url()).to_string().starts_with("devtools://")
+            {
+                return;
+            }
+            let name = CefString::from("cheetahSend");
+            let send = v8_value_create_function(Some(&name), Some(&mut DevToolsSend::new()));
+            if let (Some(global), Some(mut send)) = (context.global(), send) {
+                global.set_value_bykey(Some(&name), Some(&mut send), V8Propertyattribute::default());
+                // It runs nothing unless both can be returned.
+                let (mut value, mut exception) = (None, None);
+                context.eval(
+                    Some(&DEV_TOOLS_SOCKET.into()),
+                    None,
+                    0,
+                    Some(&mut value),
+                    Some(&mut exception),
+                );
+                if let Some(exception) = exception {
+                    eprintln!(
+                        "developer tools: {}",
+                        CefString::from(&exception.message())
+                    );
+                }
+            }
+        }
+    }
+}
+
 wrap_client! {
     struct HostClient {
         tab: u64,
     }
 
     impl Client {
+        fn on_process_message_received(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _source: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> ::std::os::raw::c_int {
+            let message = message
+                .filter(|message| {
+                    CefString::from(&message.name()).to_string() == DEV_TOOLS_MESSAGE
+                })
+                .and_then(|message| message.argument_list())
+                .map(|arguments| CefString::from(&arguments.string(0)).to_string());
+            if let (Some(state), Some(message)) = (tab(self.tab), message) {
+                message_from_dev_tools(&state, &message);
+                return 1;
+            }
+            0
+        }
+
         fn render_handler(&self) -> Option<RenderHandler> {
             Some(HostRenderHandler::new(self.tab))
         }
@@ -2177,6 +2446,20 @@ mod tests {
         assert_eq!(path("LICENSE", &["LICENSE"]), "/d/LICENSE (1)");
         assert_eq!(path("../../etc/passwd", &[]), "/d/passwd");
         assert_eq!(path("", &[]), "/d/download");
+    }
+
+    #[test]
+    fn test_dev_tools_select_the_inspected_node() {
+        let answer = format!(r#"{{"id":{INSPECT_REQUEST},"result":{{"backendNodeId":7}}}}"#);
+        assert_eq!(
+            inspect_event(&answer).as_deref(),
+            Some(r#"{"method":"Overlay.inspectNodeRequested","params":{"backendNodeId":7}}"#)
+        );
+        assert_eq!(
+            inspect_event(r#"{"id":7,"result":{"backendNodeId":7}}"#),
+            None
+        );
+        assert_eq!(inspect_event(r#"{"method":"DOM.documentUpdated"}"#), None);
     }
 
     #[test]

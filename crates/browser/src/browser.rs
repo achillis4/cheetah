@@ -7,6 +7,7 @@
 //! - Frames the engine renders offscreen, which the content area draws as a surface and to
 //!   which it forwards input. See [`BrowserEngine::frame`] and [`BrowserEngine::handle_input`].
 
+mod dev_tools;
 mod downloads;
 mod find_bar;
 #[cfg(target_os = "macos")]
@@ -68,6 +69,8 @@ actions!(
         ZoomOut,
         /// Shows the page at its normal size.
         ResetZoom,
+        /// Opens or closes the developer tools for the page.
+        ToggleDevTools,
     ]
 );
 
@@ -121,6 +124,8 @@ pub enum BrowserEvent {
     ZoomChanged(u32),
     /// Where the page shows the text an input method composes, relative to the content area.
     CompositionMoved(Bounds<Pixels>),
+    /// The engine has nothing to show anymore, like developer tools whose page was closed.
+    Closed,
     /// A download started or got further.
     DownloadChanged(Download),
     /// The page waits for files, through [`BrowserEngine::choose_files`].
@@ -210,6 +215,20 @@ pub trait BrowserEngine {
     fn commit_text(&mut self, _text: &str) {}
     /// Keeps the text as it was composed so far.
     fn finish_composing(&mut self) {}
+    fn can_open_dev_tools(&self) -> bool {
+        false
+    }
+    /// Developer tools for this page, in an engine of their own. They select what is at a
+    /// position in the content area.
+    fn open_dev_tools(
+        &mut self,
+        _inspect_at: Option<Point<Pixels>>,
+        _events: mpsc::UnboundedSender<BrowserEvent>,
+    ) -> Option<Box<dyn BrowserEngine>> {
+        None
+    }
+    /// Selects what is at a position in the developer tools that are open.
+    fn inspect(&mut self, _position: Point<Pixels>) {}
     fn can_zoom(&self) -> bool {
         false
     }
@@ -315,6 +334,7 @@ pub fn url_from_input(input: &str) -> String {
 
 pub enum BrowserViewEvent {
     TitleChanged,
+    Closed,
 }
 
 pub struct BrowserView {
@@ -339,6 +359,9 @@ pub struct BrowserView {
     composition_length: Option<usize>,
     /// Where input methods show their candidates.
     composition_bounds: Bounds<Pixels>,
+    /// Whether this shows the developer tools of another tab.
+    is_dev_tools: bool,
+    dev_tools: Option<WeakEntity<Self>>,
     zoom_percent: u32,
     find_bar: Option<FindBar>,
     page_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
@@ -354,14 +377,27 @@ pub struct BrowserView {
 
 impl BrowserView {
     pub fn new(url: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (engine, engine_error, event_task) = Self::start_engine(window, cx);
+        let mut this = Self::with_engine(engine, engine_error, event_task, window, cx);
+        if let Some(url) = url {
+            this.navigate(&url, window, cx);
+        }
+        this
+    }
+
+    fn with_engine(
+        engine: Option<Box<dyn BrowserEngine>>,
+        engine_error: Option<SharedString>,
+        event_task: Task<()>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         let address_bar = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
             editor.set_placeholder_text(&t!("Enter a URL or search"), window, cx);
             editor
         });
-
-        let (engine, engine_error, event_task) = Self::start_engine(window, cx);
 
         let subscriptions = vec![
             cx.on_blur(&focus_handle, window, |this, _, _| {
@@ -379,7 +415,7 @@ impl BrowserView {
             }),
         ];
 
-        let mut this = Self {
+        Self {
             focus_handle,
             workspace: None,
             address_bar,
@@ -398,6 +434,8 @@ impl BrowserView {
             dialog: None,
             composition_length: None,
             composition_bounds: Bounds::default(),
+            is_dev_tools: false,
+            dev_tools: None,
             zoom_percent: 100,
             find_bar: None,
             page_menu: None,
@@ -407,11 +445,7 @@ impl BrowserView {
             shown: false,
             _event_task: event_task,
             _subscriptions: subscriptions,
-        };
-        if let Some(url) = url {
-            this.navigate(&url, window, cx);
         }
-        this
     }
 
     fn start_engine(
@@ -422,7 +456,7 @@ impl BrowserView {
         Option<SharedString>,
         Task<()>,
     ) {
-        let (events, mut event_stream) = mpsc::unbounded();
+        let (events, event_stream) = mpsc::unbounded();
         let (engine, engine_error) = match cx.try_global::<GlobalEngineProvider>() {
             Some(provider) => {
                 let provider = provider.0.clone();
@@ -437,8 +471,16 @@ impl BrowserView {
             None => (None, Some(t!("This build has no browser engine."))),
         };
 
-        let event_task = cx.spawn_in(window, async move |this, cx| {
-            while let Some(event) = event_stream.next().await {
+        (engine, engine_error, Self::listen(event_stream, window, cx))
+    }
+
+    fn listen(
+        mut events: mpsc::UnboundedReceiver<BrowserEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = events.next().await {
                 if this
                     .update_in(cx, |this, window, cx| this.handle_event(event, window, cx))
                     .is_err()
@@ -446,8 +488,7 @@ impl BrowserView {
                     break;
                 }
             }
-        });
-        (engine, engine_error, event_task)
+        })
     }
 
     /// Replaces an engine that stopped or never started. The new one has no page yet.
@@ -540,6 +581,9 @@ impl BrowserView {
                 self.composition_bounds = bounds;
                 window.invalidate_character_coordinates();
             }
+            BrowserEvent::Closed => cx.emit(BrowserViewEvent::Closed),
+            // Reloading would give a page of its own to a tab without an address bar.
+            BrowserEvent::Crashed(_) if self.is_dev_tools => cx.emit(BrowserViewEvent::Closed),
             BrowserEvent::DownloadChanged(download) => self.update_download(download),
             BrowserEvent::FilesRequested(request) => self.ask_for_files(request, window, cx),
             BrowserEvent::PageFocused => window.focus(&self.focus_handle, cx),
@@ -863,6 +907,7 @@ impl Render for BrowserView {
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(ZoomChange::In, cx)))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(ZoomChange::Out, cx)))
             .on_action(cx.listener(|this, _: &ResetZoom, _, cx| this.zoom(ZoomChange::Reset, cx)))
+            .on_action(cx.listener(Self::toggle_dev_tools))
             .on_action(cx.listener(Self::open_find_bar))
             .on_action(cx.listener(Self::find_next))
             .on_action(cx.listener(Self::find_previous))
@@ -892,7 +937,9 @@ impl Render for BrowserView {
                     });
                 }
             }))
-            .child(self.render_toolbar(cx))
+            .when(!self.is_dev_tools, |this| {
+                this.child(self.render_toolbar(cx))
+            })
             .children(self.render_find_bar(cx))
             .child(div().h(px(2.)).w_full().children(progress))
             .child(
@@ -1071,11 +1118,14 @@ impl Item for BrowserView {
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
         match event {
             BrowserViewEvent::TitleChanged => f(ItemEvent::UpdateTab),
+            BrowserViewEvent::Closed => f(ItemEvent::CloseItem),
         }
     }
 
     fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
-        if !self.title.is_empty() {
+        if self.is_dev_tools {
+            t!("Developer Tools")
+        } else if !self.title.is_empty() {
             self.title.clone()
         } else if !self.url.is_empty() {
             self.url.clone()
@@ -1089,7 +1139,11 @@ impl Item for BrowserView {
     }
 
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::Public))
+        Some(Icon::new(if self.is_dev_tools {
+            IconName::Code
+        } else {
+            IconName::Public
+        }))
     }
 
     fn added_to_workspace(
@@ -1119,6 +1173,7 @@ mod tests {
     struct EngineLog {
         calls: Vec<String>,
         stopped: bool,
+        tools_events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         events: Option<mpsc::UnboundedSender<BrowserEvent>>,
     }
 
@@ -1167,6 +1222,22 @@ mod tests {
         }
         fn commit_text(&mut self, text: &str) {
             self.0.borrow_mut().calls.push(format!("commit {text}"));
+        }
+        fn can_open_dev_tools(&self) -> bool {
+            true
+        }
+        fn open_dev_tools(
+            &mut self,
+            inspect_at: Option<Point<Pixels>>,
+            events: mpsc::UnboundedSender<BrowserEvent>,
+        ) -> Option<Box<dyn BrowserEngine>> {
+            let mut log = self.0.borrow_mut();
+            log.calls.push(format!("tools {inspect_at:?}"));
+            log.tools_events = Some(events);
+            Some(Box::new(FakeEngine(Rc::default())))
+        }
+        fn inspect(&mut self, _: Point<Pixels>) {
+            self.0.borrow_mut().calls.push("inspect".into());
         }
         fn can_zoom(&self) -> bool {
             true
@@ -1434,6 +1505,41 @@ mod tests {
         });
         cx.simulate_keystrokes("e x");
         assert_eq!(take_calls(&log), ["compose ´ 1..1", "commit e", "key x"]);
+
+        cx.dispatch_action(ToggleDevTools);
+        cx.run_until_parked();
+        assert!(take_calls(&log).contains(&"tools None".to_string()));
+        let shown = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                (
+                    workspace.panes().len(),
+                    workspace
+                        .active_item(cx)
+                        .map(|item| item.tab_content_text(0, cx)),
+                )
+            })
+        };
+        assert_eq!(shown(cx), (2, Some("Developer Tools".into())));
+        view.update_in(cx, |view, window, cx| {
+            view.inspect(Point::default(), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shown(cx).0,
+            2,
+            "tools that are open are used again: {:?}",
+            take_calls(&log)
+        );
+        let tools_events = log.borrow().tools_events.clone().unwrap();
+        tools_events.unbounded_send(BrowserEvent::Closed).unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown(cx), (1, Some("Example Domain".into())));
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.dev_tools.as_ref().unwrap().upgrade().is_none());
+            window.focus(&view.focus_handle, cx);
+        });
+        cx.run_until_parked();
+        take_calls(&log);
 
         cx.dispatch_action(ZoomIn);
         cx.dispatch_action(ResetZoom);

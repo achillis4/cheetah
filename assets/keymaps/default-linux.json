@@ -1348,6 +1348,8 @@
       "ctrl-f": "browser::Find",
       "f3": "browser::FindNext",
       "shift-f3": "browser::FindPrevious",
+      "f12": "browser::ToggleDevTools",
+      "ctrl-shift-i": "browser::ToggleDevTools",
       "ctrl-=": "browser::ZoomIn",
       "ctrl-+": "browser::ZoomIn",
       "ctrl--": "browser::ZoomOut",

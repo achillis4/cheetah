@@ -14,7 +14,10 @@ pub(crate) struct FindBar {
 
 impl BrowserView {
     pub(crate) fn open_find_bar(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.engine.as_ref().is_some_and(|engine| engine.can_find()) {
+        // Developer tools have their own search for these keys.
+        let can_find =
+            !self.is_dev_tools && self.engine.as_ref().is_some_and(|engine| engine.can_find());
+        if !can_find {
             cx.propagate();
             return;
         }

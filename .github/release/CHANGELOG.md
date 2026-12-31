@@ -18,6 +18,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Show changed images before and after the change, from the Git panel and in commits, comparisons and pull requests.
 - Open web pages in a tab with `browser: open` on Linux. Pages are shown by Chromium, which comes with Cheetah and adds about 330 MB. Sign-ins are kept until you delete the `browser` folder in `~/.local/share/cheetah`.
 - Use more of the web in the browser on Linux: pages can ask questions, take uploads and download files to your Downloads folder, and you can find text, zoom, open a menu with the right mouse button, and type with an input method. Links that ask for a new window open in a new tab.
+- Inspect web pages in the browser on Linux: `browser: toggle dev tools` (F12) or "Inspect" in the page's menu opens Chromium's developer tools beside the page.
 
 ## 1.9.1 - 2026-12-30
 

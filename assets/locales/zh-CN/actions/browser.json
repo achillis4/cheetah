@@ -39,6 +39,10 @@
     "name": "重置缩放",
     "description": "以正常大小显示页面。"
   },
+  "browser::ToggleDevTools": {
+    "name": "切换开发者工具",
+    "description": "打开或关闭页面的开发者工具。"
+  },
   "browser::ZoomIn": {
     "name": "放大",
     "description": "放大页面。"

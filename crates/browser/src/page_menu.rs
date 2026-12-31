@@ -57,6 +57,15 @@ impl BrowserView {
             return;
         };
         let position = bounds.origin + menu.position;
+        let page_position = menu.position;
+        let can_open_dev_tools = self.can_open_dev_tools();
+        let inspect = {
+            let view = cx.weak_entity();
+            move |window: &mut Window, cx: &mut App| {
+                view.update(cx, |view, cx| view.inspect(page_position, window, cx))
+                    .log_err();
+            }
+        };
         let view = cx.weak_entity();
         // Menu items act on the page, which must have the keyboard again for the edits.
         let act = move |action: fn(&mut Self, &str, &mut Window, &mut Context<Self>),
@@ -88,7 +97,7 @@ impl BrowserView {
         let (can_go_back, can_go_forward) = (self.can_go_back, self.can_go_forward);
 
         let context_menu = ContextMenu::build(window, cx, move |mut context_menu, _, _| {
-            if let Some(word) = menu.misspelled_word {
+            if let Some(word) = menu.misspelled_word.clone() {
                 for suggestion in menu.spelling_suggestions {
                     context_menu = context_menu.entry(
                         suggestion.clone(),
@@ -103,23 +112,30 @@ impl BrowserView {
                         ),
                     );
                 }
-                context_menu = context_menu
-                    .entry(
-                        t!("Add to Dictionary"),
-                        None,
-                        act(
-                            |view, word, _, _| {
-                                if let Some(engine) = view.engine.as_mut() {
-                                    engine.add_to_dictionary(word);
-                                }
-                            },
-                            word,
-                        ),
-                    )
-                    .separator();
+                context_menu = context_menu.entry(
+                    t!("Add to Dictionary"),
+                    None,
+                    act(
+                        |view, word, _, _| {
+                            if let Some(engine) = view.engine.as_mut() {
+                                engine.add_to_dictionary(word);
+                            }
+                        },
+                        word,
+                    ),
+                );
             }
+            let mut has_items = menu.misspelled_word.is_some();
+            let mut start_group = |context_menu: ContextMenu| {
+                if std::mem::replace(&mut has_items, true) {
+                    context_menu.separator()
+                } else {
+                    context_menu
+                }
+            };
             let has_target = menu.link_url.is_some() || menu.image_url.is_some();
             if let Some(url) = menu.link_url {
+                context_menu = start_group(context_menu);
                 if is_web_url(&url) || url.starts_with("file:") {
                     context_menu = context_menu.entry(
                         t!("Open Link in New Tab"),
@@ -140,13 +156,12 @@ impl BrowserView {
                         move |_, cx| cx.open_url(&url),
                     );
                 }
-                context_menu = context_menu
-                    .entry(t!("Copy Link"), None, move |_, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
-                    })
-                    .separator();
+                context_menu = context_menu.entry(t!("Copy Link"), None, move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
+                });
             }
             if let Some(url) = menu.image_url {
+                context_menu = start_group(context_menu);
                 context_menu = context_menu
                     .entry(
                         t!("Save Image"),
@@ -162,21 +177,15 @@ impl BrowserView {
                     )
                     .entry(t!("Copy Image Address"), None, move |_, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
-                    })
-                    .separator();
+                    });
             }
             if menu.is_editable {
-                for (index, group) in [
+                for group in [
                     &[PageEdit::Undo, PageEdit::Redo][..],
                     &[PageEdit::Cut, PageEdit::Copy, PageEdit::Paste],
                     &[PageEdit::SelectAll],
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if index > 0 {
-                        context_menu = context_menu.separator();
-                    }
+                ] {
+                    context_menu = start_group(context_menu);
                     for &item in group {
                         context_menu = context_menu.item(
                             ContextMenuEntry::new(item.label())
@@ -186,9 +195,11 @@ impl BrowserView {
                     }
                 }
             } else if menu.edits.contains(&PageEdit::Copy) {
+                context_menu = start_group(context_menu);
                 context_menu =
                     context_menu.entry(PageEdit::Copy.label(), None, edit(PageEdit::Copy));
             } else if !has_target {
+                context_menu = start_group(context_menu);
                 context_menu = context_menu
                     .item(
                         ContextMenuEntry::new(t!("Back"))
@@ -216,6 +227,9 @@ impl BrowserView {
                             String::new(),
                         ),
                     );
+            }
+            if can_open_dev_tools {
+                context_menu = start_group(context_menu).entry(t!("Inspect"), None, inspect);
             }
             context_menu
         });

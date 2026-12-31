@@ -29,7 +29,7 @@ use futures::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, StreamExt as _, channel::mpsc,
 };
 use gpui::{
-    App, AppContext as _, Bounds, CursorStyle, MouseButton, NavigationDirection, Pixels,
+    App, AppContext as _, Bounds, CursorStyle, MouseButton, NavigationDirection, Pixels, Point,
     SurfaceFrame, SurfaceId, Task, Window, point, px, size,
 };
 use serde::{Deserialize, Serialize};
@@ -107,6 +107,15 @@ enum HostCommand {
         forward: bool,
     },
     StopFinding,
+    OpenDevTools {
+        tools: u64,
+        x: Option<i32>,
+        y: Option<i32>,
+    },
+    Inspect {
+        x: i32,
+        y: i32,
+    },
     /// The selection is in UTF-16 units.
     ComposeText {
         text: String,
@@ -243,6 +252,7 @@ enum HostEvent {
     ZoomLevel {
         percent: u32,
     },
+    Closed,
     /// Where the text being composed starts, in logical pixels.
     CompositionBounds {
         x: i32,
@@ -479,6 +489,7 @@ async fn read_events(
                 message,
             }),
             HostEvent::DialogClosed => BrowserEvent::DialogClosed,
+            HostEvent::Closed => BrowserEvent::Closed,
             HostEvent::CompositionBounds {
                 x,
                 y,
@@ -620,7 +631,9 @@ impl BrowserEngineProvider for ChromiumProvider {
         _: &mut Window,
         cx: &mut App,
     ) -> Result<Box<dyn BrowserEngine>> {
-        Ok(Box::new(ChromiumEngine::new(self.host(cx)?, events)))
+        let engine = ChromiumEngine::new(self.host(cx)?, events);
+        engine.send(HostCommand::Create);
+        Ok(Box::new(engine))
     }
 }
 
@@ -631,6 +644,7 @@ struct ChromiumEngine {
 }
 
 impl ChromiumEngine {
+    /// The host has no page for it yet.
     fn new(host: Rc<Host>, events: mpsc::UnboundedSender<BrowserEvent>) -> Self {
         static NEXT_TAB: AtomicU64 = AtomicU64::new(1);
         let tab = NEXT_TAB.fetch_add(1, Ordering::Relaxed);
@@ -645,7 +659,6 @@ impl ChromiumEngine {
                 },
             );
         }
-        host.send(tab, HostCommand::Create);
         Self {
             host,
             tab,
@@ -752,6 +765,31 @@ impl BrowserEngine for ChromiumEngine {
 
     fn finish_composing(&mut self) {
         self.send(HostCommand::FinishComposing);
+    }
+
+    fn can_open_dev_tools(&self) -> bool {
+        true
+    }
+
+    fn open_dev_tools(
+        &mut self,
+        inspect_at: Option<Point<Pixels>>,
+        events: mpsc::UnboundedSender<BrowserEvent>,
+    ) -> Option<Box<dyn BrowserEngine>> {
+        let tools = ChromiumEngine::new(self.host.clone(), events);
+        self.send(HostCommand::OpenDevTools {
+            tools: tools.tab,
+            x: inspect_at.map(|position| f32::from(position.x) as i32),
+            y: inspect_at.map(|position| f32::from(position.y) as i32),
+        });
+        Some(Box::new(tools))
+    }
+
+    fn inspect(&mut self, position: Point<Pixels>) {
+        self.send(HostCommand::Inspect {
+            x: f32::from(position.x) as i32,
+            y: f32::from(position.y) as i32,
+        });
     }
 
     fn can_zoom(&self) -> bool {
