@@ -131,6 +131,62 @@ pub(crate) fn mcp_servers_for(chat: &str, cx: &mut App) -> Vec<agent_harness::Mc
     server_for_chat(chat, cx).into_iter().collect()
 }
 
+/// Where a chat is: the window and workspace showing it, with its view, or else a workspace
+/// whose project holds the chat's folder.
+pub struct ChatLocation {
+    pub window: WindowHandle<MultiWorkspace>,
+    pub workspace: gpui::Entity<workspace::Workspace>,
+    pub view: Option<gpui::Entity<ChatView>>,
+}
+
+pub fn chat_location(chat: &str, cx: &App) -> Option<ChatLocation> {
+    let store = cx.try_global::<session::GlobalAgentStore>()?.0.read(cx);
+    let windows = cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>())
+        .collect::<Vec<_>>();
+    let workspaces = || {
+        windows.iter().flat_map(|window| {
+            window
+                .read(cx)
+                .into_iter()
+                .flat_map(|multi_workspace| multi_workspace.workspaces().cloned())
+                .map(move |workspace| (*window, workspace))
+        })
+    };
+    if let Some(session) = store.live_session(chat) {
+        for (window, workspace) in workspaces() {
+            if let Some(view) = agent_panel::chat_view_for(workspace.read(cx), session, cx) {
+                return Some(ChatLocation {
+                    window,
+                    workspace,
+                    view: Some(view),
+                });
+            }
+        }
+    }
+    let root = store
+        .sessions_metadata()
+        .find(|metadata| metadata.id == chat)?
+        .project_root()
+        .to_path_buf();
+    workspaces()
+        .find(|(_, workspace)| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .any(|worktree| root.starts_with(worktree.read(cx).abs_path()))
+        })
+        .map(|(window, workspace)| ChatLocation {
+            window,
+            workspace,
+            view: None,
+        })
+}
+
 pub fn init(shell_env_loaded: Option<futures::channel::oneshot::Receiver<()>>, cx: &mut App) {
     if let Some(loaded) = shell_env_loaded {
         cx.set_global(session::ShellEnvLoaded(loaded.shared()));

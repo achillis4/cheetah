@@ -1,0 +1,316 @@
+// Runs in the page's isolated world, as the body of an async function, with `request` set by
+// the host. Reading a page numbers its links, buttons and fields; actions take those numbers,
+// which stay valid until the next read. The elements are held strongly: a weak reference to an
+// element's wrapper in this world can be collected while the element is still on the page.
+const refs = globalThis.__cheetahRefs || (globalThis.__cheetahRefs = new Map());
+
+const SKIPPED = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD", "META", "LINK"]);
+const BLOCKS = new Set([
+  "ADDRESS", "ARTICLE", "ASIDE", "BLOCKQUOTE", "BR", "DD", "DETAILS", "DIALOG", "DIV", "DL", "DT",
+  "FIELDSET", "FIGCAPTION", "FIGURE", "FOOTER", "FORM", "H1", "H2", "H3", "H4", "H5", "H6",
+  "HEADER", "HR", "LI", "MAIN", "NAV", "OL", "P", "PRE", "SECTION", "SUMMARY", "TABLE", "TR", "UL",
+]);
+const TEXT_INPUTS = new Set([
+  "", "text", "search", "email", "url", "tel", "password", "number", "date", "datetime-local",
+  "month", "time", "week",
+]);
+
+function hidden(element) {
+  if (element.hidden || element.getAttribute("aria-hidden") === "true") {
+    return true;
+  }
+  const style = getComputedStyle(element);
+  return style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse";
+}
+
+function clean(text) {
+  return (text || "").replace(/\s+/g, " ").trim();
+}
+
+function quote(text, limit = 120) {
+  const cleaned = clean(text);
+  return JSON.stringify(cleaned.length > limit ? cleaned.slice(0, limit) + "…" : cleaned);
+}
+
+function labelOf(element) {
+  const labelledBy = element.getAttribute("aria-labelledby");
+  if (labelledBy) {
+    const text = labelledBy
+      .split(/\s+/)
+      .map((id) => document.getElementById(id)?.textContent || "")
+      .join(" ");
+    if (clean(text)) {
+      return text;
+    }
+  }
+  const aria = element.getAttribute("aria-label");
+  if (clean(aria)) {
+    return aria;
+  }
+  if (element.labels && element.labels.length) {
+    return Array.from(element.labels, (label) => label.textContent).join(" ");
+  }
+  return element.getAttribute("placeholder") || element.getAttribute("title") || element.getAttribute("name") || "";
+}
+
+function nameOf(element) {
+  return (
+    element.getAttribute("aria-label") ||
+    clean(element.innerText || element.textContent) ||
+    element.getAttribute("title") ||
+    element.querySelector("img[alt]")?.getAttribute("alt") ||
+    element.getAttribute("value") ||
+    ""
+  );
+}
+
+// What an element is to the agent, or null for plain content.
+function describe(element) {
+  const tag = element.tagName;
+  const role = element.getAttribute("role");
+  if (tag === "A" && element.hasAttribute("href")) {
+    return `link ${quote(nameOf(element))} -> ${element.href}`;
+  }
+  if (tag === "BUTTON" || role === "button" || (tag === "INPUT" && ["button", "submit", "reset", "image"].includes(element.type))) {
+    return `button ${quote(nameOf(element) || element.value)}${element.disabled ? " disabled" : ""}`;
+  }
+  if (tag === "INPUT" && (element.type === "checkbox" || element.type === "radio")) {
+    return `${element.type} ${quote(labelOf(element))}${element.checked ? " checked" : ""}`;
+  }
+  if (tag === "INPUT" && TEXT_INPUTS.has(element.type)) {
+    const value = element.type === "password" ? "•".repeat(element.value.length) : element.value;
+    return `textbox ${quote(labelOf(element))}${element.type && element.type !== "text" ? ` (${element.type})` : ""} value=${quote(value, 200)}`;
+  }
+  if (tag === "INPUT" && element.type === "file") {
+    return `file input ${quote(labelOf(element))}`;
+  }
+  if (tag === "TEXTAREA") {
+    return `textbox ${quote(labelOf(element))} (multiline) value=${quote(element.value, 200)}`;
+  }
+  if (tag === "SELECT") {
+    const options = Array.from(element.options, (option) => clean(option.label)).slice(0, 30);
+    return `select ${quote(labelOf(element))} value=${quote(element.selectedOptions[0]?.label || "")} options: ${options.join(" | ")}`;
+  }
+  if (element.isContentEditable && element.getAttribute("contenteditable") !== null) {
+    return `textbox ${quote(labelOf(element))} (rich text) value=${quote(element.innerText, 200)}`;
+  }
+  if (role && ["checkbox", "switch", "tab", "menuitem", "option", "radio", "link", "combobox", "textbox"].includes(role)) {
+    const checked = element.getAttribute("aria-checked") === "true" || element.getAttribute("aria-selected") === "true";
+    return `${role} ${quote(nameOf(element))}${checked ? " checked" : ""}`;
+  }
+  if (element.hasAttribute("onclick") || (element.tabIndex >= 0 && tag !== "BODY" && getComputedStyle(element).cursor === "pointer")) {
+    return `clickable ${quote(nameOf(element))}`;
+  }
+  return null;
+}
+
+function read() {
+  refs.clear();
+  let next = 1;
+  const lines = [];
+  let line = "";
+  const flush = () => {
+    const cleaned = clean(line);
+    if (cleaned) {
+      lines.push(cleaned);
+    }
+    line = "";
+  };
+  const walk = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      line += node.textContent;
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE || SKIPPED.has(node.tagName) || hidden(node)) {
+      return;
+    }
+    const description = describe(node);
+    if (description) {
+      flush();
+      const ref = next++;
+      refs.set(ref, node);
+      lines.push(`[${ref}] ${description}`);
+      return;
+    }
+    if (node.tagName === "IMG" && clean(node.alt)) {
+      line += ` [image ${quote(node.alt)}] `;
+      return;
+    }
+    const block = BLOCKS.has(node.tagName);
+    if (block) {
+      flush();
+    }
+    const heading = /^H([1-6])$/.exec(node.tagName);
+    if (heading) {
+      line += "#".repeat(Number(heading[1])) + " ";
+    }
+    if (node.tagName === "LI") {
+      line += "- ";
+    }
+    for (const child of node.shadowRoot ? node.shadowRoot.childNodes : node.childNodes) {
+      walk(child);
+    }
+    if (node.tagName === "IFRAME") {
+      line += " [frame] ";
+    }
+    if (block) {
+      flush();
+    }
+  };
+  if (document.body) {
+    walk(document.body);
+  }
+  flush();
+  const text = lines.join("\n");
+  const start = Math.max(0, request.start || 0);
+  const limit = request.limit || 20000;
+  const part = text.slice(start, start + limit);
+  const more = start + limit < text.length ? `\n\n…the page continues: read again with start=${start + limit}` : "";
+  return { title: document.title, url: location.href, text: part + more };
+}
+
+function element(ref) {
+  const found = refs.get(ref);
+  if (!found) {
+    throw new Error(`There is no element [${ref}]. Read the page again.`);
+  }
+  if (!found.isConnected) {
+    throw new Error(`Element [${ref}] is not on the page any more. Read the page again.`);
+  }
+  found.scrollIntoView({ block: "center", inline: "center" });
+  return found;
+}
+
+function pointer(target, type, init = {}) {
+  const rect = target.getBoundingClientRect();
+  const options = {
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    view: window,
+    clientX: rect.left + rect.width / 2,
+    clientY: rect.top + rect.height / 2,
+    ...init,
+  };
+  const Event = type.startsWith("pointer") ? PointerEvent : MouseEvent;
+  target.dispatchEvent(new Event(type, options));
+}
+
+function key(target, key, type) {
+  const named = { Enter: "Enter", Tab: "Tab", Escape: "Escape", Backspace: "Backspace", ArrowUp: "ArrowUp", ArrowDown: "ArrowDown", ArrowLeft: "ArrowLeft", ArrowRight: "ArrowRight", Space: " " };
+  const value = named[key] ?? key;
+  target.dispatchEvent(new KeyboardEvent(type, { key: value, code: key, bubbles: true, cancelable: true, composed: true }));
+}
+
+function setValue(target, value) {
+  const prototype = target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : target instanceof HTMLSelectElement ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(prototype, "value").set.call(target, value);
+  target.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "insertText", data: value }));
+  target.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+function act() {
+  switch (request.action) {
+    case "click": {
+      const target = element(request.ref);
+      for (const type of ["pointerover", "mouseover", "pointerdown", "mousedown"]) {
+        pointer(target, type);
+      }
+      target.focus?.({ preventScroll: true });
+      for (const type of ["pointerup", "mouseup"]) {
+        pointer(target, type);
+      }
+      target.click();
+      return `Clicked [${request.ref}].`;
+    }
+    case "hover": {
+      const target = element(request.ref);
+      for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]) {
+        pointer(target, type);
+      }
+      return `Hovering over [${request.ref}].`;
+    }
+    case "type": {
+      const target = element(request.ref);
+      target.focus?.({ preventScroll: true });
+      if (target.isContentEditable) {
+        if (!request.append) {
+          document.execCommand("selectAll", false);
+        }
+        document.execCommand("insertText", false, request.text);
+      } else if ("value" in target) {
+        setValue(target, (request.append ? target.value : "") + request.text);
+      } else {
+        throw new Error(`Element [${request.ref}] doesn't take text.`);
+      }
+      if (request.submit) {
+        key(target, "Enter", "keydown");
+        if (target.form) {
+          target.form.requestSubmit();
+        }
+        key(target, "Enter", "keyup");
+      }
+      return `Typed into [${request.ref}]${request.submit ? " and submitted" : ""}.`;
+    }
+    case "select": {
+      const target = element(request.ref);
+      if (!(target instanceof HTMLSelectElement)) {
+        throw new Error(`Element [${request.ref}] is not a select.`);
+      }
+      const wanted = String(request.value);
+      const option = Array.from(target.options).find((option) => option.value === wanted || clean(option.label) === clean(wanted));
+      if (!option) {
+        throw new Error(`[${request.ref}] has no option ${JSON.stringify(wanted)}.`);
+      }
+      setValue(target, option.value);
+      return `Selected ${JSON.stringify(clean(option.label))} in [${request.ref}].`;
+    }
+    case "press": {
+      const target = document.activeElement || document.body;
+      key(target, request.key, "keydown");
+      if (request.key.length === 1) {
+        key(target, request.key, "keypress");
+      }
+      if (request.key === "Enter" && target.form) {
+        target.form.requestSubmit();
+      }
+      key(target, request.key, "keyup");
+      return `Pressed ${request.key}.`;
+    }
+    default:
+      throw new Error(`Unknown action ${request.action}.`);
+  }
+}
+
+async function wait() {
+  const deadline = Date.now() + Math.min(request.timeout || 5000, 30000);
+  const found = () => {
+    if (request.selector) {
+      const match = document.querySelector(request.selector);
+      return Boolean(match && !hidden(match));
+    }
+    return (document.body?.innerText || "").includes(request.text);
+  };
+  while (Date.now() < deadline) {
+    if (found()) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return found();
+}
+
+try {
+  switch (request.kind) {
+    case "read":
+      return { ok: read() };
+    case "act":
+      return { ok: act() };
+    case "wait":
+      return { ok: await wait() };
+    default:
+      return { error: `Unknown request ${request.kind}.` };
+  }
+} catch (error) {
+  return { error: String(error.message || error) };
+}

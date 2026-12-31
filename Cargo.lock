@@ -1296,17 +1296,23 @@ dependencies = [
 name = "browser_tools"
 version = "0.1.0"
 dependencies = [
+ "agent_chat",
+ "agent_harness",
  "anyhow",
  "base64 0.22.1",
+ "browser",
  "collections",
  "futures",
  "gpui",
+ "i18n",
  "log",
  "net",
  "serde_json",
  "tempfile",
+ "url",
  "util",
  "uuid",
+ "workspace",
 ]
 
 [[package]]

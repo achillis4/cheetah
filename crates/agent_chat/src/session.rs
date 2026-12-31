@@ -2853,7 +2853,7 @@ fn shell_env_is_loaded(cx: &App) -> bool {
         .is_none_or(|loaded| loaded.0.peek().is_some())
 }
 
-struct GlobalAgentStore(Entity<AgentStore>);
+pub(crate) struct GlobalAgentStore(pub(crate) Entity<AgentStore>);
 
 impl Global for GlobalAgentStore {}
 
@@ -3887,6 +3887,10 @@ impl AgentStore {
             summaries.sort_by_key(|summary| std::cmp::Reverse(summary.created_at));
         }
         summaries
+    }
+
+    pub(crate) fn live_session(&self, id: &str) -> Option<&Entity<AgentSession>> {
+        self.live.get(id)
     }
 
     pub fn sessions_metadata(&self) -> impl Iterator<Item = &SessionMetadata> {

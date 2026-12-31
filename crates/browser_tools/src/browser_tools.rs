@@ -6,6 +6,7 @@
 //! tool calls act on the window and tabs of that chat.
 
 pub mod mcp;
+mod tools;
 
 use anyhow::{Context as _, Result};
 use collections::HashMap;
@@ -25,6 +26,29 @@ const INSTRUCTIONS: &str = "Cheetah's built-in browser. Pages you open show as t
 user's Cheetah window, next to this chat, and the user sees what you do in them. Use \
 browser_read to get a page's text and the reference numbers of its links, buttons and fields, \
 then act on those numbers.";
+
+/// Starts the browser tools, and offers them to agents while the built-in browser is on.
+pub fn init(cx: &mut App) {
+    if let Err(error) = ToolServer::start(Rc::new(tools::BrowserTools::new()), cx) {
+        log::error!("could not start the browser tools: {error:#}");
+        return;
+    }
+    agent_chat::set_browser_tools(
+        |chat, cx| {
+            if !browser::is_enabled(cx) {
+                return None;
+            }
+            let args = ToolServer::relay_args(chat, cx)?;
+            let command = std::env::current_exe().log_err()?;
+            Some(agent_harness::McpServer {
+                name: SERVER_NAME.into(),
+                command: command.to_string_lossy().into_owned(),
+                args,
+            })
+        },
+        cx,
+    );
+}
 
 /// A tool call, with the chat that made it.
 pub struct ToolCall {
