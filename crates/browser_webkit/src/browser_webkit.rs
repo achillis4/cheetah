@@ -103,8 +103,8 @@ mod macos {
 
     use block2::RcBlock;
     use browser::{
-        BrowserEngine, BrowserEvent, EngineChannels, ScriptResult, ScriptWorld, WebviewBootstrap,
-        WebviewOptions, native_view,
+        BrowserEngine, BrowserEvent, EngineChannels, ScriptResult, ScriptWorld, SnapshotResult,
+        WebviewBootstrap, WebviewOptions, native_view,
     };
     use futures::channel::oneshot;
     use futures::{StreamExt as _, channel::mpsc};
@@ -116,7 +116,8 @@ mod macos {
     };
     use objc2_app_kit::{
         NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameAqua,
-        NSAppearanceNameDarkAqua, NSView, NSWindow,
+        NSAppearanceNameDarkAqua, NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSView,
+        NSWindow,
     };
     use objc2_foundation::NSError;
     use objc2_foundation::{
@@ -589,6 +590,36 @@ mod macos {
             unsafe { self.webview.setPageZoom(f64::from(zoom)) };
         }
 
+        fn snapshot(&mut self) -> SnapshotResult {
+            let (done, result) = oneshot::channel();
+            let done = RefCell::new(Some(done));
+            let completion_handler =
+                RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
+                    let Some(done) = done.borrow_mut().take() else {
+                        return;
+                    };
+                    // SAFETY: WebKit passes an image or an error, alive for the call.
+                    let (image, error) = unsafe { (image.as_ref(), error.as_ref()) };
+                    let outcome = match image {
+                        Some(image) => png_data(image),
+                        None => Err(anyhow::anyhow!(
+                            "{}",
+                            error.map_or_else(
+                                || "the page couldn't be drawn".to_string(),
+                                |error| error.localizedDescription().to_string()
+                            )
+                        )),
+                    };
+                    done.send(outcome).ok();
+                });
+            // SAFETY: main-thread call on a live web view; WebKit calls the handler once.
+            unsafe {
+                self.webview
+                    .takeSnapshotWithConfiguration_completionHandler(None, &completion_handler)
+            };
+            result
+        }
+
         fn evaluate(&mut self, script: &str, world: ScriptWorld) -> ScriptResult {
             let (done, result) = oneshot::channel();
             let main_thread = self.webview.mtm();
@@ -641,6 +672,23 @@ mod macos {
     /// The content world Cheetah's own scripts run in, apart from the page's and from other
     /// clients'.
     const ISOLATED_WORLD_NAME: &str = "Cheetah";
+
+    fn png_data(image: &NSImage) -> anyhow::Result<Vec<u8>> {
+        let tiff = image
+            .TIFFRepresentation()
+            .context("the screenshot has no image data")?;
+        let bitmap = NSBitmapImageRep::imageRepWithData(&tiff)
+            .context("the screenshot's image data couldn't be read")?;
+        // SAFETY: an empty dictionary of properties is valid for every file type.
+        let png = unsafe {
+            bitmap.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                &objc2_foundation::NSDictionary::new(),
+            )
+        }
+        .context("the screenshot couldn't be made a PNG")?;
+        Ok(png.to_vec())
+    }
 
     fn script_outcome(
         value: Option<&AnyObject>,

@@ -477,6 +477,15 @@ pub trait BrowserEngine {
     /// Whether pages that have light and dark styles show their dark one; `None` follows the
     /// system.
     fn set_dark_mode(&mut self, _dark: Option<bool>) {}
+    /// The visible part of the page, as PNG.
+    fn snapshot(&mut self) -> SnapshotResult {
+        let (done, result) = oneshot::channel();
+        done.send(Err(anyhow::anyhow!(
+            "this browser engine can't take screenshots"
+        )))
+        .ok();
+        result
+    }
     /// Runs `script` in the page's main frame as the body of an async function, and answers
     /// with what it returns, as JSON.
     fn evaluate(&mut self, _script: &str, _world: ScriptWorld) -> ScriptResult {
@@ -501,6 +510,9 @@ pub enum ScriptWorld {
 
 /// What a script returned, once it finishes.
 pub type ScriptResult = oneshot::Receiver<Result<serde_json::Value>>;
+
+/// A screenshot as PNG, once the engine has taken it.
+pub type SnapshotResult = oneshot::Receiver<Result<Vec<u8>>>;
 
 const FIND_IN_PAGE_SCRIPT: &str = include_str!("find_in_page.js");
 
@@ -1066,6 +1078,11 @@ impl BrowserView {
 
     pub fn reload_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reload(&Reload, window, cx);
+    }
+
+    /// The visible part of the page, as PNG.
+    pub fn snapshot(&mut self) -> Option<SnapshotResult> {
+        Some(self.engine.as_mut()?.snapshot())
     }
 
     /// Runs `script` in the page's main frame, in a world of its own apart from the page's
