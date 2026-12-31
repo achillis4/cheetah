@@ -52,7 +52,8 @@ mod macos {
     use objc2_app_kit::{NSView, NSWindow};
     use objc2_foundation::{
         NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration as _,
-        NSObjectProtocol, NSRect, NSString, NSURL, NSURLRequest,
+        NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSRect, NSString, NSURL,
+        NSURLRequest,
     };
     use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
 
@@ -72,6 +73,20 @@ mod macos {
     /// WebKit releases the page's tiles and layers (about 90 MB over five tabs), but showing the
     /// tab again then flashes one blank frame while it redraws, so quick tab switches keep them.
     const DETACH_DELAY: Duration = Duration::from_secs(30);
+
+    /// The oldest macOS the engine runs on. It uses WebKit API from up to macOS 14 (per-workspace
+    /// data stores, proxies, media permissions, `isInspectable`); a version check for each would
+    /// leave older systems with a browser that is missing features at random, and calling one
+    /// that is absent raises an Objective-C exception.
+    const MINIMUM_MACOS: NSOperatingSystemVersion = NSOperatingSystemVersion {
+        majorVersion: 14,
+        minorVersion: 0,
+        patchVersion: 0,
+    };
+
+    pub fn supported() -> bool {
+        NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(MINIMUM_MACOS)
+    }
 
     struct ObserverIvars {
         changed: mpsc::UnboundedSender<()>,
@@ -207,6 +222,11 @@ mod macos {
             window: &mut Window,
             cx: &mut App,
         ) -> Result<Self> {
+            anyhow::ensure!(
+                supported(),
+                "The browser needs macOS {} or later.",
+                MINIMUM_MACOS.majorVersion
+            );
             let main_thread = MainThreadMarker::new().context("not on the main thread")?;
             let parent =
                 native_view::window_content_view(window).context("the window has no view")?;
