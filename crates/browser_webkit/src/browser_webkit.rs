@@ -39,12 +39,12 @@ impl BrowserEngineProvider for WebKitProvider {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::{ffi::c_void, ptr};
+    use std::{ffi::c_void, ptr, time::Duration};
 
     use anyhow::{Context as _, Result};
     use browser::{BrowserEngine, BrowserEvent, native_view};
     use futures::{StreamExt as _, channel::mpsc};
-    use gpui::{App, Bounds, Pixels, Task, Window};
+    use gpui::{App, BackgroundExecutor, Bounds, ForegroundExecutor, Pixels, Task, Window};
     use objc2::{
         DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
         runtime::AnyObject,
@@ -67,6 +67,11 @@ mod macos {
     ];
     /// The window's property that tells when the page takes the keyboard.
     const WINDOW_KEY_PATH: &str = "firstResponder";
+
+    /// How long a tab stays hidden before its web view leaves the window. Out of the window,
+    /// WebKit releases the page's tiles and layers (about 90 MB over five tabs), but showing the
+    /// tab again then flashes one blank frame while it redraws, so quick tab switches keep them.
+    const DETACH_DELAY: Duration = Duration::from_secs(30);
 
     struct ObserverIvars {
         changed: mpsc::UnboundedSender<()>,
@@ -189,6 +194,10 @@ mod macos {
         parent: Retained<NSView>,
         observer: Retained<PageObserver>,
         observed_window: Option<Retained<NSWindow>>,
+        bounds: Option<Bounds<Pixels>>,
+        foreground_executor: ForegroundExecutor,
+        background_executor: BackgroundExecutor,
+        detach_task: Option<Task<()>>,
         _state_task: Task<()>,
     }
 
@@ -260,6 +269,10 @@ mod macos {
                 parent,
                 observer,
                 observed_window,
+                bounds: None,
+                foreground_executor: cx.foreground_executor().clone(),
+                background_executor: cx.background_executor().clone(),
+                detach_task: None,
                 _state_task: state_task,
             })
         }
@@ -307,6 +320,7 @@ mod macos {
         }
 
         fn set_bounds(&mut self, bounds: Bounds<Pixels>, _: &mut Window) {
+            self.bounds = Some(bounds);
             native_view::place_native_view(&self.webview, &self.parent, bounds);
         }
 
@@ -315,8 +329,26 @@ mod macos {
         }
 
         fn set_visible(&mut self, visible: bool) {
-            if !visible {
+            if visible {
+                self.detach_task = None;
+                // The item only places the view again when its bounds change.
+                if let Some(bounds) = self.bounds {
+                    native_view::place_native_view(&self.webview, &self.parent, bounds);
+                }
+            } else if self.detach_task.is_none() {
                 self.give_up_keyboard_focus();
+                // A hidden view is still in the window as far as WebKit is concerned, so it
+                // keeps the page's tiles and layers.
+                let timer = self.background_executor.timer(DETACH_DELAY);
+                let webview = self.webview.clone();
+                let parent = self.parent.clone();
+                self.detach_task = Some(self.foreground_executor.spawn(async move {
+                    timer.await;
+                    // A view WebKit moved into its own fullscreen window stays where it is.
+                    if webview.window() == parent.window() {
+                        webview.removeFromSuperview();
+                    }
+                }));
             }
             self.webview.setHidden(!visible);
         }
