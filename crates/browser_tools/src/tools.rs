@@ -9,6 +9,7 @@ use futures::{FutureExt as _, future::LocalBoxFuture};
 use gpui::{App, AppContext as _, AsyncApp, Entity, PromptLevel, WeakEntity};
 use i18n::t;
 use serde_json::{Value, json};
+use settings::Settings as _;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use workspace::{Pane, SaveIntent, Workspace};
 
@@ -189,6 +190,18 @@ fn tools() -> Vec<Tool> {
                     "text": { "type": "string", "description": "The answer to a prompt." },
                 },
                 "required": ["accept"],
+            }),
+        },
+        Tool {
+            name: "browser_evaluate",
+            description: "Runs JavaScript in a page, as the body of an async function, and gives back what it returns as JSON. Only works when the user has turned on agent_chat.browser_tools_scripts.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "page": page,
+                    "script": { "type": "string", "description": "Statements ending in a return, such as: return document.title;" },
+                },
+                "required": ["script"],
             }),
         },
         Tool {
@@ -400,6 +413,20 @@ async fn run(state: Rc<RefCell<State>>, call: ToolCall, mut cx: AsyncApp) -> Too
                         "Answered the dialog.\n{}",
                         cx.update(|cx| describe_page(&view, cx))
                     )))
+                }
+                "browser_evaluate" => {
+                    let allowed = cx.update(|cx| {
+                        agent_chat::AgentChatSettings::get_global(cx).browser_tools_scripts
+                    });
+                    if !allowed {
+                        return Err("Running scripts in pages is off. The user can turn it on with the agent_chat.browser_tools_scripts setting.".into());
+                    }
+                    let script = string_argument(arguments, "script")?;
+                    let result = view
+                        .update(cx, |view, _| view.evaluate_in_page(script))
+                        .ok_or_else(|| "The page couldn't start.".to_string())?;
+                    let value = with_timeout(result, cx).await?;
+                    Ok(text(value.to_string()))
                 }
                 "browser_close" => {
                     location

@@ -1308,6 +1308,7 @@ dependencies = [
  "log",
  "net",
  "serde_json",
+ "settings",
  "tempfile",
  "url",
  "util",

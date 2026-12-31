@@ -1219,6 +1219,11 @@ pub struct AgentChatSettingsContent {
     ///
     /// Default: true
     pub browser_tools: Option<bool>,
+    /// Let agents run their own JavaScript in the pages they open, which can do anything the
+    /// page can.
+    ///
+    /// Default: false
+    pub browser_tools_scripts: Option<bool>,
     /// How the Git panel writes commit messages.
     pub commit_message: Option<AgentChatCommitMessageContent>,
 }

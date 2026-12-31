@@ -151,6 +151,9 @@
     // Gives agents tools that open and use pages in Cheetah's built-in browser, as tabs in the
     // chat's window. Needs "browser.enabled".
     "browser_tools": true,
+    // Lets agents run their own JavaScript in the pages they open, which can do anything the
+    // page can.
+    "browser_tools_scripts": false,
     // How the Git panel writes commit messages.
     "commit_message": {
       // "claude_code", "codex", "opencode" or "antigravity". When unset, the first installed agent.

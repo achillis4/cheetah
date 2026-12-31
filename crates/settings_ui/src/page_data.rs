@@ -8447,7 +8447,7 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn agents_section() -> [SettingsPageItem; 7] {
+    fn agents_section() -> [SettingsPageItem; 8] {
         [
             SettingsPageItem::SectionHeader(n!("Agents")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8493,6 +8493,30 @@ fn agent_chat_page() -> SettingsPage {
                             .agent_chat
                             .get_or_insert_default()
                             .browser_tools = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Browser Tool Scripts"),
+                description: n!(
+                    "Let agents run their own JavaScript in the pages they open, which can do anything the page can."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.browser_tools_scripts"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .browser_tools_scripts
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .browser_tools_scripts = value;
                     },
                 }),
                 metadata: None,

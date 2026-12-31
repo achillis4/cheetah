@@ -31,6 +31,7 @@ pub struct AgentChatSettings {
     pub prevent_idle_sleep: bool,
     pub claude_in_chrome: bool,
     pub browser_tools: bool,
+    pub browser_tools_scripts: bool,
     pub commit_message: CommitMessageSettings,
 }
 
@@ -117,6 +118,7 @@ impl Settings for AgentChatSettings {
             prevent_idle_sleep: content.prevent_idle_sleep.unwrap_or(true),
             claude_in_chrome: content.claude_in_chrome.unwrap_or(true),
             browser_tools: content.browser_tools.unwrap_or(true),
+            browser_tools_scripts: content.browser_tools_scripts.unwrap_or(false),
             commit_message: {
                 let commit_message = content.commit_message.unwrap_or_default();
                 CommitMessageSettings {
