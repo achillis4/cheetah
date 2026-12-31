@@ -981,6 +981,7 @@ impl TitleBar {
         let settings = TitleBarSettings::get_global(cx);
         let effective_repository = Some(repository);
 
+        let in_linked_worktree = linked_worktree_name.is_some();
         let worktree_label: SharedString = linked_worktree_name.unwrap_or_else(|| "main".into());
 
         let (creation_in_progress, is_switch) = self
@@ -1003,7 +1004,11 @@ impl TitleBar {
             worktree_label.clone()
         };
 
-        let worktree_button = settings.show_worktree_name.then(|| {
+        // In the main checkout the button would read "main" beside a branch that is
+        // usually also "main", which looks like the same name twice.
+        let show_worktree_button =
+            settings.show_worktree_name && (in_linked_worktree || is_creating);
+        let worktree_button = show_worktree_button.then(|| {
             let project = self.project.clone();
             let workspace_handle = workspace.downgrade();
             PopoverMenu::new("worktree-picker-menu")

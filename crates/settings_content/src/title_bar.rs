@@ -95,7 +95,7 @@ pub struct TitleBarSettingsContent {
     ///
     /// Default: true
     pub show_branch_name: Option<bool>,
-    /// Whether to show the worktree name button in the titlebar.
+    /// Whether to show the worktree name button in the titlebar, when in a linked worktree.
     ///
     /// Default: true
     pub show_worktree_name: Option<bool>,

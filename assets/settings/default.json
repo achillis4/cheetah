@@ -630,7 +630,7 @@
     "show_branch_status_icon": false,
     // Whether to show the branch name button in the titlebar.
     "show_branch_name": true,
-    // Whether to show the worktree name button in the titlebar.
+    // Whether to show the worktree name button in the titlebar, when in a linked worktree.
     "show_worktree_name": true,
     // Whether to show the project host and name in the titlebar.
     "show_project_items": true,
