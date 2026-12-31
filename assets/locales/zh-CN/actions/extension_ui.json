@@ -1,0 +1,6 @@
+{
+  "extension_ui::RunCommand": {
+    "name": "运行命令",
+    "description": "运行扩展声明的命令。"
+  }
+}

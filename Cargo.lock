@@ -3856,6 +3856,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "extension_ui_host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "browser",
+ "collections",
+ "command_palette_hooks",
+ "db",
+ "editor",
+ "extension",
+ "futures",
+ "gpui",
+ "i18n",
+ "log",
+ "parking_lot",
+ "project",
+ "schemars",
+ "serde",
+ "serde_json",
+ "settings",
+ "toml 0.8.23",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "extensions_ui"
 version = "0.1.0"
 dependencies = [
@@ -16846,6 +16873,7 @@ dependencies = [
  "etw_tracing",
  "extension",
  "extension_host",
+ "extension_ui_host",
  "extensions_ui",
  "file_finder",
  "fs",

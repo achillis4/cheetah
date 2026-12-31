@@ -45,6 +45,7 @@ members = [
     "crates/extension_api",
     "crates/extension_cli",
     "crates/extension_host",
+    "crates/extension_ui_host",
     "crates/extensions_ui",
     "crates/file_finder",
     "crates/file_icons",
@@ -248,6 +249,7 @@ env_var = { path = "crates/env_var" }
 etw_tracing = { path = "crates/etw_tracing" }
 extension = { path = "crates/extension" }
 extension_host = { path = "crates/extension_host" }
+extension_ui_host = { path = "crates/extension_ui_host" }
 extensions_ui = { path = "crates/extensions_ui" }
 file_finder = { path = "crates/file_finder" }
 file_icons = { path = "crates/file_icons" }

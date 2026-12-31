@@ -86,6 +86,7 @@ encoding_selector.workspace = true
 env_logger.workspace = true
 extension.workspace = true
 extension_host.workspace = true
+extension_ui_host.workspace = true
 extensions_ui.workspace = true
 file_finder.workspace = true
 fs.workspace = true

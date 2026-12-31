@@ -1,0 +1,633 @@
+//! What extensions show through Cheetah's API: their commands in the command palette, and web
+//! views in tabs.
+
+use std::{path::Path, sync::Arc};
+
+use anyhow::{Context as _, Result};
+use browser::{BrowserView, BrowserViewEvent, WebviewOptions};
+use collections::HashMap;
+use command_palette_hooks::{CommandPaletteExtraCommands, ExtraCommand};
+use extension::{
+    Extension, ExtensionHostProxy, ExtensionManifest, ExtensionUiProxy, WebviewRequest,
+};
+use futures::{FutureExt as _, future::BoxFuture};
+use gpui::{Action, App, AppContext as _, Entity, Global, TaskExt as _, WeakEntity};
+use i18n::t;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use ui::IconName;
+use util::ResultExt as _;
+use workspace::{MultiWorkspace, SaveIntent, Toast, Workspace, notifications::NotificationId};
+
+/// Runs a command that an extension declares.
+#[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = extension_ui)]
+#[serde(deny_unknown_fields)]
+pub struct RunCommand {
+    /// The extension's id.
+    pub extension: String,
+    /// The command's id in the extension's manifest.
+    pub command: String,
+    /// Arguments for the command, passed to it as JSON.
+    #[serde(default)]
+    pub args: Option<serde_json::Value>,
+}
+
+pub fn init(cx: &mut App) {
+    ExtensionHostProxy::default_global(cx).register_ui_proxy(UiProxy);
+    cx.set_global(ExtensionUi::default());
+    cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace.register_action(|_, action: &RunCommand, _, cx| {
+            run_command(action.clone(), cx);
+        });
+    })
+    .detach();
+}
+
+/// What the UI calls on an extension.
+trait ExtensionCalls: Send + Sync {
+    fn installed_dir(&self) -> Option<Arc<Path>>;
+    fn run_command(&self, id: Arc<str>, args: String) -> BoxFuture<'static, Result<()>>;
+    fn webview_message(
+        &self,
+        webview: u32,
+        id: Arc<str>,
+        message: String,
+    ) -> BoxFuture<'static, Result<()>>;
+    fn webview_closed(&self, webview: u32, id: Arc<str>) -> BoxFuture<'static, Result<()>>;
+}
+
+impl ExtensionCalls for Arc<dyn Extension> {
+    fn installed_dir(&self) -> Option<Arc<Path>> {
+        Extension::installed_dir(self.as_ref())
+    }
+
+    fn run_command(&self, id: Arc<str>, args: String) -> BoxFuture<'static, Result<()>> {
+        let extension = self.clone();
+        async move { Extension::run_command(extension.as_ref(), id, args).await }.boxed()
+    }
+
+    fn webview_message(
+        &self,
+        webview: u32,
+        id: Arc<str>,
+        message: String,
+    ) -> BoxFuture<'static, Result<()>> {
+        let extension = self.clone();
+        async move { Extension::webview_message(extension.as_ref(), webview, id, message).await }
+            .boxed()
+    }
+
+    fn webview_closed(&self, webview: u32, id: Arc<str>) -> BoxFuture<'static, Result<()>> {
+        let extension = self.clone();
+        async move { Extension::webview_closed(extension.as_ref(), webview, id).await }.boxed()
+    }
+}
+
+struct LoadedExtension {
+    name: String,
+    calls: Arc<dyn ExtensionCalls>,
+}
+
+#[derive(Default)]
+struct ExtensionUi {
+    extensions: HashMap<Arc<str>, LoadedExtension>,
+    webviews: HashMap<u32, OpenWebview>,
+    next_webview: u32,
+}
+
+impl Global for ExtensionUi {}
+
+struct OpenWebview {
+    extension: Arc<str>,
+    id: String,
+    view: WeakEntity<BrowserView>,
+}
+
+fn palette_owner(extension_id: &str) -> String {
+    format!("extension:{extension_id}")
+}
+
+fn run_command(action: RunCommand, cx: &mut gpui::Context<Workspace>) {
+    let extension = cx
+        .global::<ExtensionUi>()
+        .extensions
+        .get(action.extension.as_str())
+        .map(|extension| (extension.name.clone(), extension.calls.clone()));
+    let Some((name, extension)) = extension else {
+        show_error(
+            t!(
+                "The extension {extension} isn't loaded.",
+                extension = action.extension
+            )
+            .to_string(),
+            cx,
+        );
+        return;
+    };
+    let args = action.args.unwrap_or(serde_json::Value::Null).to_string();
+    cx.spawn(async move |workspace, cx| {
+        if let Err(error) = extension.run_command(action.command.into(), args).await {
+            workspace
+                .update(cx, |_, cx| show_error(format!("{name}: {error:#}"), cx))
+                .log_err();
+        }
+    })
+    .detach();
+}
+
+fn show_error(message: String, cx: &mut gpui::Context<Workspace>) {
+    struct ExtensionCommandError;
+    let workspace = cx.entity();
+    workspace.update(cx, |workspace, cx| {
+        workspace.show_toast(
+            Toast::new(NotificationId::unique::<ExtensionCommandError>(), message).autohide(),
+            cx,
+        )
+    });
+}
+
+/// The workspace the user is looking at, with its window.
+fn active_workspace(cx: &App) -> Option<(gpui::WindowHandle<MultiWorkspace>, Entity<Workspace>)> {
+    let window = cx
+        .active_window()
+        .and_then(|window| window.downcast::<MultiWorkspace>())
+        .or_else(|| {
+            cx.windows()
+                .into_iter()
+                .find_map(|window| window.downcast::<MultiWorkspace>())
+        })?;
+    let workspace = window.read(cx).ok()?.workspace().clone();
+    Some((window, workspace))
+}
+
+fn open_view(handle: u32, cx: &App) -> Result<Entity<BrowserView>> {
+    cx.global::<ExtensionUi>()
+        .webviews
+        .get(&handle)
+        .and_then(|webview| webview.view.upgrade())
+        .with_context(|| format!("there is no open web view {handle}"))
+}
+
+/// Closes the tab of a web view, wherever it is.
+fn close_view(view: &Entity<BrowserView>, cx: &mut App) {
+    let item_id = view.entity_id();
+    for window in cx.windows() {
+        let Some(window) = window.downcast::<MultiWorkspace>() else {
+            continue;
+        };
+        window
+            .update(cx, |multi_workspace, window, cx| {
+                let workspaces = multi_workspace.workspaces().cloned().collect::<Vec<_>>();
+                for workspace in workspaces {
+                    let panes = workspace.read(cx).panes().to_vec();
+                    for pane in panes {
+                        if pane.read(cx).items().any(|item| item.item_id() == item_id) {
+                            pane.update(cx, |pane, cx| {
+                                pane.close_item_by_id(item_id, SaveIntent::Skip, window, cx)
+                            })
+                            .detach_and_log_err(cx);
+                        }
+                    }
+                }
+            })
+            .log_err();
+    }
+}
+
+fn register(manifest: &ExtensionManifest, calls: Arc<dyn ExtensionCalls>, cx: &mut App) {
+    let commands = manifest
+        .commands
+        .iter()
+        .map(|(id, command)| ExtraCommand {
+            name: format!("{}: {}", manifest.name, command.title).into(),
+            action: Box::new(RunCommand {
+                extension: manifest.id.to_string(),
+                command: id.to_string(),
+                args: None,
+            }),
+        })
+        .collect();
+    CommandPaletteExtraCommands::set(palette_owner(&manifest.id), commands, cx);
+    cx.global_mut::<ExtensionUi>().extensions.insert(
+        manifest.id.clone(),
+        LoadedExtension {
+            name: manifest.name.clone(),
+            calls,
+        },
+    );
+}
+
+struct UiProxy;
+
+impl ExtensionUiProxy for UiProxy {
+    fn register_extension_ui(&self, extension: Arc<dyn Extension>, cx: &mut App) {
+        register(&extension.manifest(), Arc::new(extension), cx);
+    }
+
+    fn unregister_extension_ui(&self, extension_id: Arc<str>, cx: &mut App) {
+        CommandPaletteExtraCommands::remove(&palette_owner(&extension_id), cx);
+        let ui = cx.global_mut::<ExtensionUi>();
+        ui.extensions.remove(&extension_id);
+        let views = ui
+            .webviews
+            .values()
+            .filter(|webview| webview.extension == extension_id)
+            .filter_map(|webview| webview.view.upgrade())
+            .collect::<Vec<_>>();
+        for view in views {
+            close_view(&view, cx);
+        }
+    }
+
+    fn open_webview(
+        &self,
+        extension_id: Arc<str>,
+        request: WebviewRequest,
+        cx: &mut App,
+    ) -> Result<u32> {
+        anyhow::ensure!(!request.panel, "web view panels aren't available yet");
+        let ui = cx.global::<ExtensionUi>();
+        let extension = ui
+            .extensions
+            .get(&extension_id)
+            .map(|extension| extension.calls.clone())
+            .context("the extension isn't loaded")?;
+        let open = ui.webviews.iter().find_map(|(handle, webview)| {
+            (webview.extension == extension_id && webview.id == request.id)
+                .then(|| Some((*handle, webview.view.upgrade()?)))
+                .flatten()
+        });
+        let (window, workspace) =
+            active_workspace(cx).context("there is no window to open the web view in")?;
+        if let Some((handle, view)) = open {
+            window.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_item(&view, true, true, window, cx);
+                })
+            })?;
+            return Ok(handle);
+        }
+
+        let root = extension
+            .installed_dir()
+            .context("the extension has no folder")?
+            .join("webview");
+        let options = WebviewOptions {
+            owner: extension_id.to_string(),
+            root,
+            entry: request.entry.unwrap_or_else(|| "index.html".into()),
+            enable_scripts: request.enable_scripts,
+            embedded_files: &[],
+            allowed_origins: Vec::new(),
+            retain_when_hidden: request.retain_when_hidden,
+        };
+        let ui = cx.global_mut::<ExtensionUi>();
+        ui.next_webview += 1;
+        let handle = ui.next_webview;
+        let title = request.title.into();
+        let view = window.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                let weak_workspace = workspace.weak_handle();
+                let view = cx.new(|cx| {
+                    BrowserView::webview(
+                        options,
+                        title,
+                        IconName::Blocks,
+                        None,
+                        weak_workspace,
+                        window,
+                        cx,
+                    )
+                });
+                workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+                view
+            })
+        })?;
+        watch(handle, &extension, request.id.clone(), &view, cx);
+        cx.global_mut::<ExtensionUi>().webviews.insert(
+            handle,
+            OpenWebview {
+                extension: extension_id,
+                id: request.id,
+                view: view.downgrade(),
+            },
+        );
+        Ok(handle)
+    }
+
+    fn post_webview_message(
+        &self,
+        _: Arc<str>,
+        webview: u32,
+        message: String,
+        cx: &mut App,
+    ) -> Result<()> {
+        let message = serde_json::from_str(&message).context("the message isn't valid JSON")?;
+        open_view(webview, cx)?.update(cx, |view, _| view.post_message(&message));
+        Ok(())
+    }
+
+    fn set_webview_title(
+        &self,
+        _: Arc<str>,
+        webview: u32,
+        title: String,
+        cx: &mut App,
+    ) -> Result<()> {
+        open_view(webview, cx)?.update(cx, |view, cx| view.set_webview_title(title.into(), cx));
+        Ok(())
+    }
+
+    fn close_webview(&self, _: Arc<str>, webview: u32, cx: &mut App) {
+        if let Ok(view) = open_view(webview, cx) {
+            close_view(&view, cx);
+        }
+    }
+}
+
+/// Passes a web view's messages to its extension, and tells it when the view closes. Calls into
+/// the extension are queued, never made while it waits on Cheetah.
+fn watch(
+    handle: u32,
+    extension: &Arc<dyn ExtensionCalls>,
+    id: String,
+    view: &Entity<BrowserView>,
+    cx: &mut App,
+) {
+    let id: Arc<str> = id.into();
+    cx.subscribe(view, {
+        let extension = extension.clone();
+        let id = id.clone();
+        move |_, event, cx| {
+            if let BrowserViewEvent::WebviewMessage(message) = event {
+                let extension = extension.clone();
+                let id = id.clone();
+                let message = message.to_string();
+                cx.background_spawn(
+                    async move { extension.webview_message(handle, id, message).await },
+                )
+                .detach_and_log_err(cx);
+            }
+        }
+    })
+    .detach();
+    let extension = extension.clone();
+    cx.observe_release(view, move |_, cx| {
+        if let Some(ui) = cx.try_global::<ExtensionUi>()
+            && ui.webviews.contains_key(&handle)
+        {
+            cx.global_mut::<ExtensionUi>().webviews.remove(&handle);
+        }
+        let extension = extension.clone();
+        let id = id.clone();
+        cx.background_spawn(async move { extension.webview_closed(handle, id).await })
+            .detach_and_log_err(cx);
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use browser::{
+        BrowserEngine, BrowserEngineProvider, BrowserEvent, EngineChannels, ScriptResult,
+        ScriptWorld, WebviewBootstrap,
+    };
+    use futures::channel::{mpsc, oneshot};
+    use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, Window};
+    use parking_lot::Mutex;
+    use project::{FakeFs, Project};
+    use workspace::AppState;
+
+    #[derive(Default)]
+    struct Log {
+        calls: Vec<String>,
+        events: Option<mpsc::UnboundedSender<BrowserEvent>>,
+    }
+
+    type SharedLog = Arc<Mutex<Log>>;
+
+    struct FakeEngine(SharedLog);
+
+    impl BrowserEngine for FakeEngine {
+        fn navigate(&mut self, url: &str) {
+            self.0.lock().calls.push(format!("navigate {url}"));
+        }
+        fn go_back(&mut self) {}
+        fn go_forward(&mut self) {}
+        fn reload(&mut self) {}
+        fn stop(&mut self) {}
+        fn set_bounds(&mut self, _: Bounds<Pixels>, _: &mut Window) {}
+        fn set_visible(&mut self, _: bool) {}
+        fn focus(&mut self, _: &mut Window) {}
+        fn evaluate(&mut self, script: &str, _: ScriptWorld) -> ScriptResult {
+            self.0.lock().calls.push(format!("evaluate {script}"));
+            let (done, result) = oneshot::channel();
+            done.send(Ok(serde_json::Value::Null)).ok();
+            result
+        }
+    }
+
+    struct FakeProvider(SharedLog);
+
+    impl BrowserEngineProvider for FakeProvider {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+
+        fn create(
+            &self,
+            _: EngineChannels,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Result<Box<dyn BrowserEngine>> {
+            anyhow::bail!("only web views")
+        }
+
+        fn create_webview(
+            &self,
+            channels: EngineChannels,
+            options: &WebviewOptions,
+            _: &WebviewBootstrap,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Result<Box<dyn BrowserEngine>> {
+            let mut log = self.0.lock();
+            log.calls.push(format!(
+                "webview {} {} scripts={}",
+                options.owner, options.entry, options.enable_scripts
+            ));
+            log.events = Some(channels.events);
+            Ok(Box::new(FakeEngine(self.0.clone())))
+        }
+    }
+
+    struct FakeCalls(SharedLog);
+
+    impl ExtensionCalls for FakeCalls {
+        fn installed_dir(&self) -> Option<Arc<Path>> {
+            Some(Path::new("/extensions/test").into())
+        }
+
+        fn run_command(&self, id: Arc<str>, args: String) -> BoxFuture<'static, Result<()>> {
+            self.0.lock().calls.push(format!("run {id} {args}"));
+            async { Ok(()) }.boxed()
+        }
+
+        fn webview_message(
+            &self,
+            webview: u32,
+            id: Arc<str>,
+            message: String,
+        ) -> BoxFuture<'static, Result<()>> {
+            self.0
+                .lock()
+                .calls
+                .push(format!("message {webview} {id} {message}"));
+            async { Ok(()) }.boxed()
+        }
+
+        fn webview_closed(&self, webview: u32, id: Arc<str>) -> BoxFuture<'static, Result<()>> {
+            self.0.lock().calls.push(format!("closed {webview} {id}"));
+            async { Ok(()) }.boxed()
+        }
+    }
+
+    fn take(log: &SharedLog) -> Vec<String> {
+        std::mem::take(&mut log.lock().calls)
+    }
+
+    #[gpui::test]
+    async fn test_commands_and_webview_tabs(cx: &mut TestAppContext) {
+        let engine_log = SharedLog::default();
+        let extension_log = SharedLog::default();
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            AppState::test(cx);
+            editor::init(cx);
+            browser::set_engine_provider(FakeProvider(engine_log.clone()), cx);
+            browser::init(cx);
+            init(cx);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .update(cx, |multi_workspace, _, _| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+
+        let manifest: ExtensionManifest = toml::from_str(
+            r#"
+            id = "test"
+            name = "Test"
+            version = "0.1.0"
+            schema_version = 1
+
+            [commands.hello]
+            title = "Say Hello"
+            "#,
+        )
+        .unwrap();
+        cx.update(|_, cx| register(&manifest, Arc::new(FakeCalls(extension_log.clone())), cx));
+        let commands = cx.update(|_, cx| CommandPaletteExtraCommands::commands(cx));
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].0.as_ref(), "Test: Say Hello");
+        assert_eq!(commands[0].1.name(), "extension_ui::RunCommand");
+
+        cx.dispatch_action(RunCommand {
+            extension: "test".into(),
+            command: "hello".into(),
+            args: Some(serde_json::json!({ "who": "Ada" })),
+        });
+        cx.run_until_parked();
+        assert_eq!(take(&extension_log), [r#"run hello {"who":"Ada"}"#]);
+
+        let request = WebviewRequest {
+            id: "greeting".into(),
+            title: "Greeting".into(),
+            panel: false,
+            entry: None,
+            enable_scripts: true,
+            retain_when_hidden: true,
+        };
+        let handle = cx
+            .cx
+            .update(|cx| UiProxy.open_webview("test".into(), request.clone(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            take(&engine_log),
+            [
+                "webview test index.html scripts=true",
+                "navigate cheetah-webview://test/index.html",
+            ]
+        );
+        let view = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_item_as::<BrowserView>(cx)
+            })
+            .unwrap();
+
+        // The same id shows the open tab.
+        let again = cx
+            .cx
+            .update(|cx| UiProxy.open_webview("test".into(), request, cx))
+            .unwrap();
+        assert_eq!(again, handle);
+        assert!(take(&engine_log).is_empty());
+
+        cx.cx
+            .update(|cx| {
+                UiProxy.post_webview_message("test".into(), handle, r#"{"a":1}"#.into(), cx)
+            })
+            .unwrap();
+        assert!(
+            take(&engine_log)
+                .iter()
+                .any(|call| call.starts_with("evaluate") && call.contains(r#"{"a":1}"#))
+        );
+        cx.cx
+            .update(|cx| UiProxy.set_webview_title("test".into(), handle, "Hi".into(), cx))
+            .unwrap();
+        assert!(
+            cx.cx
+                .update(|cx| {
+                    UiProxy.post_webview_message("test".into(), handle + 1, "1".into(), cx)
+                })
+                .is_err()
+        );
+
+        let events = engine_log.lock().events.clone().unwrap();
+        events
+            .unbounded_send(BrowserEvent::WebviewMessage(serde_json::json!("hi")))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(take(&extension_log), [r#"message 1 greeting "hi""#]);
+
+        cx.cx
+            .update(|cx| UiProxy.close_webview("test".into(), handle, cx));
+        cx.run_until_parked();
+        drop(view);
+        // Release listeners run when effects are next flushed.
+        cx.update(|_, _| {});
+        cx.run_until_parked();
+        assert_eq!(take(&extension_log), ["closed 1 greeting"]);
+        assert!(
+            workspace
+                .read_with(cx, |workspace, cx| workspace
+                    .active_item_as::<BrowserView>(cx))
+                .is_none()
+        );
+
+        cx.cx
+            .update(|cx| UiProxy.unregister_extension_ui("test".into(), cx));
+        assert!(
+            cx.update(|_, cx| CommandPaletteExtraCommands::commands(cx))
+                .is_empty()
+        );
+    }
+}

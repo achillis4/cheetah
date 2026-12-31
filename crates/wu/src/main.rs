@@ -597,6 +597,7 @@ fn main() {
         dap_adapters::init(cx);
         auto_update_ui::init(cx);
         reliability::init(app_state.workspace_store.clone(), cx);
+        extension_ui_host::init(cx);
         extension_host::init(
             extension_host_proxy.clone(),
             app_state.fs.clone(),
