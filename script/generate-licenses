@@ -3,7 +3,15 @@
 set -euo pipefail
 
 CARGO_ABOUT_VERSION="0.8.2"
-OUTPUT_FILE="${1:-$(pwd)/assets/licenses.md}"
+DESTINATION_FILE="${1:-$(pwd)/assets/licenses.md}"
+OUTPUT_FILE="${DESTINATION_FILE}.new"
+STAMP_FILE="${CARGO_TARGET_DIR:-target}/generate-licenses.stamp"
+
+# cargo-about takes most of a minute, so skip it when nothing it reads changed since the last run.
+if [[ -f "$DESTINATION_FILE" && -f "$STAMP_FILE" && -z "$(find Cargo.lock Cargo.toml crates extensions tooling script/licenses assets/themes/LICENSES assets/icons/LICENSES "$0" \( -name Cargo.toml -o -name Cargo.lock -o -name LICENSES -o -path 'script/licenses/*' -o -path "$0" \) -newer "$STAMP_FILE" -print -quit)" ]]; then
+    echo "$DESTINATION_FILE is up to date."
+    exit 0
+fi
 TEMPLATE_FILE="script/licenses/template.md.hbs"
 
 fail_on_stderr() {
@@ -53,4 +61,15 @@ sed -i.bak 's/&gt;/>/g' "$OUTPUT_FILE"
 
 rm -rf "${OUTPUT_FILE}.bak"
 
-echo "generate-licenses completed. See $OUTPUT_FILE"
+# Release builds embed this file, so rewriting it unchanged would still recompile every crate
+# that embeds the assets.
+if cmp -s "$OUTPUT_FILE" "$DESTINATION_FILE"; then
+    rm "$OUTPUT_FILE"
+else
+    mv "$OUTPUT_FILE" "$DESTINATION_FILE"
+fi
+
+mkdir -p "$(dirname "$STAMP_FILE")"
+touch "$STAMP_FILE"
+
+echo "generate-licenses completed. See $DESTINATION_FILE"
