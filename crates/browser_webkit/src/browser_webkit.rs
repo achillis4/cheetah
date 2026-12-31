@@ -244,6 +244,10 @@ mod macos {
                 window.makeFirstResponder(Some(&self.webview));
             }
         }
+
+        fn blur(&mut self) {
+            self.give_up_keyboard_focus();
+        }
     }
 
     impl WebKitEngine {

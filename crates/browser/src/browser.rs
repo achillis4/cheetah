@@ -121,6 +121,9 @@ pub trait BrowserEngine {
         false
     }
     fn focus(&mut self, window: &mut Window);
+    /// GPUI focus left the page, for a modal, a menu or the address bar. A native view hands the
+    /// keyboard back to GPUI's view, or keys meant for GPUI would still reach the page.
+    fn blur(&mut self) {}
     /// The latest frame of a frames-mode engine.
     #[cfg(target_os = "macos")]
     fn frame(&mut self) -> Option<core_video::pixel_buffer::CVPixelBuffer> {
@@ -262,12 +265,11 @@ impl BrowserView {
             }
         });
 
-        // Focus moves when a modal opens or closes, which is when the native view has to hide
-        // or come back.
-        let subscriptions = vec![
-            cx.on_focus_in(&focus_handle, window, |_, _, cx| cx.notify()),
-            cx.on_focus_out(&focus_handle, window, |_, _, _, cx| cx.notify()),
-        ];
+        let subscriptions = vec![cx.on_blur(&focus_handle, window, |this, _, _| {
+            if let Some(engine) = this.engine.as_mut() {
+                engine.blur();
+            }
+        })];
 
         let mut this = Self {
             focus_handle,
