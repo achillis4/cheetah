@@ -34,5 +34,17 @@
   "browser::Reload": {
     "name": "重新加载",
     "description": "重新加载页面。"
+  },
+  "browser::ResetZoom": {
+    "name": "重置缩放",
+    "description": "以正常大小显示页面。"
+  },
+  "browser::ZoomIn": {
+    "name": "放大",
+    "description": "放大页面。"
+  },
+  "browser::ZoomOut": {
+    "name": "缩小",
+    "description": "缩小页面。"
   }
 }

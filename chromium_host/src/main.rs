@@ -109,6 +109,9 @@ enum Command {
         forward: bool,
     },
     StopFinding,
+    Zoom {
+        change: Zoom,
+    },
     Download {
         url: String,
     },
@@ -133,6 +136,14 @@ enum Edit {
     Copy,
     Paste,
     SelectAll,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Zoom {
+    In,
+    Out,
+    Reset,
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,6 +212,9 @@ enum Event {
     Matches {
         selected: usize,
         count: usize,
+    },
+    ZoomLevel {
+        percent: u32,
     },
     Download {
         id: u32,
@@ -496,6 +510,7 @@ struct Tab {
     last_click: Cell<Option<Click>>,
     dialog: RefCell<Option<JsdialogCallback>>,
     file_dialog: RefCell<Option<FileDialogCallback>>,
+    zoom_percent: Cell<u32>,
     /// What a new search looks for, until its first match is selected.
     new_search: RefCell<Option<CefString>>,
     /// Those in progress.
@@ -514,6 +529,7 @@ impl Default for Tab {
             last_click: Cell::default(),
             dialog: RefCell::default(),
             file_dialog: RefCell::default(),
+            zoom_percent: Cell::new(100),
             new_search: RefCell::default(),
             downloads: RefCell::default(),
         }
@@ -868,6 +884,16 @@ fn handle(id: u64, command: Command) {
             state.new_search.take();
             if let Some(host) = host {
                 host.stop_finding(0);
+            }
+        }
+        Command::Zoom { change } => {
+            if let Some(host) = host {
+                host.zoom(match change {
+                    Zoom::In => ZoomCommand::IN,
+                    Zoom::Out => ZoomCommand::OUT,
+                    Zoom::Reset => ZoomCommand::RESET,
+                });
+                send_zoom_level(id, &state, &host);
             }
         }
         Command::Edit { edit } => {
@@ -1241,6 +1267,15 @@ wrap_render_handler! {
 fn repaint_page(browser: Option<&mut Browser>) {
     if let Some(host) = browser.and_then(|browser| browser.host()) {
         host.invalidate(PaintElementType::VIEW);
+    }
+}
+
+/// Chromium keeps a level for each site, so it can also change with the page.
+fn send_zoom_level(tab: u64, state: &Tab, host: &BrowserHost) {
+    // Each level is 20% larger than the one before.
+    let percent = (1.2_f64.powf(host.zoom_level()) * 100.).round() as u32;
+    if state.zoom_percent.replace(percent) != percent {
+        send(tab, &Event::ZoomLevel { percent });
     }
 }
 
@@ -1714,7 +1749,7 @@ wrap_load_handler! {
     impl LoadHandler {
         fn on_loading_state_change(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             is_loading: ::std::os::raw::c_int,
             can_go_back: ::std::os::raw::c_int,
             can_go_forward: ::std::os::raw::c_int,
@@ -1732,6 +1767,11 @@ wrap_load_handler! {
                     can_go_forward: can_go_forward != 0,
                 },
             );
+            if let (Some(state), Some(host)) =
+                (tab(self.tab), browser.and_then(|browser| browser.host()))
+            {
+                send_zoom_level(self.tab, &state, &host);
+            }
         }
     }
 }

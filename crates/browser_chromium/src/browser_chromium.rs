@@ -22,7 +22,7 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use browser::{
     BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, Download, DownloadState,
-    FileRequest, PageDialog, PageDialogKind, PageEdit, PageMenu,
+    FileRequest, PageDialog, PageDialogKind, PageEdit, PageMenu, ZoomChange,
 };
 use futures::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, StreamExt as _, channel::mpsc,
@@ -106,6 +106,9 @@ enum HostCommand {
         forward: bool,
     },
     StopFinding,
+    Zoom {
+        change: Zoom,
+    },
     Download {
         url: String,
     },
@@ -159,6 +162,14 @@ enum HostEdit {
     Copy,
     Paste,
     SelectAll,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Zoom {
+    In,
+    Out,
+    Reset,
 }
 
 #[derive(Debug, Deserialize)]
@@ -217,6 +228,9 @@ enum HostEvent {
     Matches {
         selected: usize,
         count: usize,
+    },
+    ZoomLevel {
+        percent: u32,
     },
     OpenTab {
         url: String,
@@ -447,6 +461,7 @@ async fn read_events(
                 message,
             }),
             HostEvent::DialogClosed => BrowserEvent::DialogClosed,
+            HostEvent::ZoomLevel { percent } => BrowserEvent::ZoomChanged(percent),
             HostEvent::Matches { selected, count } => {
                 BrowserEvent::MatchesFound { selected, count }
             }
@@ -691,6 +706,20 @@ impl BrowserEngine for ChromiumEngine {
     fn download(&mut self, url: &str) {
         self.send(HostCommand::Download {
             url: url.to_string(),
+        });
+    }
+
+    fn can_zoom(&self) -> bool {
+        true
+    }
+
+    fn zoom(&mut self, change: ZoomChange) {
+        self.send(HostCommand::Zoom {
+            change: match change {
+                ZoomChange::In => Zoom::In,
+                ZoomChange::Out => Zoom::Out,
+                ZoomChange::Reset => Zoom::Reset,
+            },
         });
     }
 

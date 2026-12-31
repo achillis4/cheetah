@@ -61,6 +61,12 @@ actions!(
         FindNext,
         /// Goes to the previous match in the page.
         FindPrevious,
+        /// Makes the page larger.
+        ZoomIn,
+        /// Makes the page smaller.
+        ZoomOut,
+        /// Shows the page at its normal size.
+        ResetZoom,
     ]
 );
 
@@ -110,6 +116,8 @@ pub enum BrowserEvent {
         selected: usize,
         count: usize,
     },
+    /// The size pages of this site are shown at, in percent.
+    ZoomChanged(u32),
     /// A download started or got further.
     DownloadChanged(Download),
     /// The page waits for files, through [`BrowserEngine::choose_files`].
@@ -121,6 +129,13 @@ pub enum FileRequest {
     Open { multiple: bool },
     OpenFolder,
     Save { suggested_name: Option<String> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoomChange {
+    In,
+    Out,
+    Reset,
 }
 
 /// Input for frames-mode engines. Positions are in logical pixels from the top left of the
@@ -185,6 +200,10 @@ pub trait BrowserEngine {
     fn choose_files(&mut self, _paths: Vec<PathBuf>) {}
     fn cancel_download(&mut self, _id: u32) {}
     fn download(&mut self, _url: &str) {}
+    fn can_zoom(&self) -> bool {
+        false
+    }
+    fn zoom(&mut self, _change: ZoomChange) {}
     fn can_find(&self) -> bool {
         false
     }
@@ -306,6 +325,7 @@ pub struct BrowserView {
     /// A new tooltip gets its own element, because one on screen keeps its text.
     tooltip_generation: usize,
     dialog: Option<OpenDialog>,
+    zoom_percent: u32,
     find_bar: Option<FindBar>,
     page_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     /// The latest first.
@@ -362,6 +382,7 @@ impl BrowserView {
             tooltip: SharedString::default(),
             tooltip_generation: 0,
             dialog: None,
+            zoom_percent: 100,
             find_bar: None,
             page_menu: None,
             downloads: Vec::new(),
@@ -498,6 +519,7 @@ impl BrowserView {
                 self.open_tab(url, in_background, window, cx)
             }
             BrowserEvent::MatchesFound { selected, count } => self.show_matches(selected, count),
+            BrowserEvent::ZoomChanged(percent) => self.zoom_percent = percent,
             BrowserEvent::DownloadChanged(download) => self.update_download(download),
             BrowserEvent::FilesRequested(request) => self.ask_for_files(request, window, cx),
             BrowserEvent::PageFocused => window.focus(&self.focus_handle, cx),
@@ -632,6 +654,13 @@ impl BrowserView {
         }
     }
 
+    fn zoom(&mut self, change: ZoomChange, cx: &mut Context<Self>) {
+        match self.engine.as_mut() {
+            Some(engine) if engine.can_zoom() => engine.zoom(change),
+            _ => cx.propagate(),
+        }
+    }
+
     fn focus_address_bar(&mut self, _: &FocusAddressBar, window: &mut Window, cx: &mut App) {
         self.address_bar.update(cx, |editor, cx| {
             editor.select_all(&editor::actions::SelectAll, window, cx);
@@ -728,6 +757,14 @@ impl BrowserView {
                     .on_action(cx.listener(Self::confirm_address))
                     .child(self.address_bar.clone()),
             )
+            .when(self.zoom_percent != 100, |this| {
+                this.child(
+                    Button::new("browser-zoom", format!("{}%", self.zoom_percent))
+                        .label_size(LabelSize::Small)
+                        .tooltip(Tooltip::for_action_title(t!("Reset Zoom"), &ResetZoom))
+                        .on_click(cx.listener(|this, _, _, cx| this.zoom(ZoomChange::Reset, cx))),
+                )
+            })
     }
 
     fn render_message(&self, message: SharedString) -> impl IntoElement {
@@ -795,6 +832,9 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_forward))
             .on_action(cx.listener(Self::reload))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| this.zoom(ZoomChange::In, cx)))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(ZoomChange::Out, cx)))
+            .on_action(cx.listener(|this, _: &ResetZoom, _, cx| this.zoom(ZoomChange::Reset, cx)))
             .on_action(cx.listener(Self::open_find_bar))
             .on_action(cx.listener(Self::find_next))
             .on_action(cx.listener(Self::find_previous))
@@ -990,6 +1030,12 @@ mod tests {
         }
         fn choose_files(&mut self, paths: Vec<PathBuf>) {
             self.0.borrow_mut().calls.push(format!("files {paths:?}"));
+        }
+        fn can_zoom(&self) -> bool {
+            true
+        }
+        fn zoom(&mut self, change: ZoomChange) {
+            self.0.borrow_mut().calls.push(format!("zoom {change:?}"));
         }
         fn can_find(&self) -> bool {
             true
@@ -1237,6 +1283,11 @@ mod tests {
             assert!(view.page_menu.is_none());
             assert!(view.focus_handle.is_focused(window));
         });
+
+        take_calls(&log);
+        cx.dispatch_action(ZoomIn);
+        cx.dispatch_action(ResetZoom);
+        assert_eq!(take_calls(&log), ["zoom In", "zoom Reset"]);
 
         cx.dispatch_action(Find);
         cx.simulate_input("ab");
