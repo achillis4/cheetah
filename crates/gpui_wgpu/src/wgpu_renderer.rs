@@ -1,9 +1,9 @@
-use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext};
+use crate::{CompositorGpuHint, WgpuAtlas, WgpuContext, surface_textures::SurfaceTextures};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, BackdropBlur, Background, Bounds, DevicePixels, GpuSpecs, Path, Point,
-    PrimitiveBatch, Quad, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+    AtlasTextureId, BackdropBlur, Background, Bounds, DevicePixels, GpuSpecs, PaintSurface, Path,
+    Point, PrimitiveBatch, Quad, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -13,6 +13,7 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use wgpu::util::DeviceExt as _;
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -132,7 +133,6 @@ struct WgpuPipelines {
     mono_sprites: wgpu::RenderPipeline,
     subpixel_sprites: Option<wgpu::RenderPipeline>,
     poly_sprites: wgpu::RenderPipeline,
-    #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
     backdrop_blur_pass: wgpu::RenderPipeline,
     backdrop_composite: wgpu::RenderPipeline,
@@ -243,6 +243,7 @@ struct WgpuResources {
     backdrop_blur_sampler: wgpu::Sampler,
     backdrop_scratch: Vec<BackdropScratch>,
     backdrop_frame: Option<BackdropFrame>,
+    surface_textures: SurfaceTextures,
 }
 
 impl WgpuResources {
@@ -662,6 +663,10 @@ impl WgpuRenderer {
             backdrop_blur_sampler,
             backdrop_scratch: Vec::new(),
             backdrop_frame: None,
+            surface_textures: SurfaceTextures::new(
+                context.color_texture_format(),
+                max_texture_size,
+            ),
         };
 
         Ok(Self {
@@ -802,16 +807,6 @@ impl WgpuRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -1185,7 +1180,10 @@ impl WgpuRenderer {
             &layouts.surfaces,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
-            &[Some(color_target)],
+            &[Some(wgpu::ColorTargetState {
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                ..color_target
+            })],
             1,
             &shader_module,
         );
@@ -1614,6 +1612,11 @@ impl WgpuRenderer {
                 )
             })?;
 
+        let resources = self.resources_mut();
+        resources
+            .surface_textures
+            .update(&resources.device, &resources.queue, &scene.surfaces);
+
         let mut encoder =
             self.resources()
                 .device
@@ -1725,9 +1728,19 @@ impl WgpuRenderer {
                         instance_range(range),
                         &mut pass,
                     ),
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
+                    PrimitiveBatch::Surfaces(range) => {
+                        let resources = self.resources();
+                        draw_surfaces(
+                            &resources.device,
+                            &resources.pipelines.surfaces,
+                            &resources.bind_group_layouts.surfaces,
+                            &resources.globals_bind_group,
+                            &resources.atlas_sampler,
+                            &resources.surface_textures,
+                            &scene.surfaces[range],
+                            &mut pass,
+                        )
+                    }
                 }
             }
         }
@@ -2819,6 +2832,55 @@ impl WgpuRenderer {
     }
 }
 
+/// Not a method, so that tests can draw surfaces without a window.
+#[allow(clippy::too_many_arguments)]
+fn draw_surfaces(
+    device: &wgpu::Device,
+    pipeline: &wgpu::RenderPipeline,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::BindGroup,
+    sampler: &wgpu::Sampler,
+    textures: &SurfaceTextures,
+    surfaces: &[PaintSurface],
+    pass: &mut wgpu::RenderPass<'_>,
+) {
+    for surface in surfaces {
+        let Some(view) = textures.view(surface) else {
+            continue;
+        };
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("surface_params_buffer"),
+            contents: bytemuck::bytes_of(&SurfaceParams {
+                bounds: surface.bounds.into(),
+                content_mask: surface.content_mask.bounds.into(),
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("surface_bind_group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, globals, &[]);
+        pass.set_bind_group(1, &bind_group, &[]);
+        pass.draw(0..4, 0..1);
+    }
+}
+
 fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
 }
@@ -2997,6 +3059,10 @@ fn is_unclipped_opaque_quad(quad: &Quad) -> bool {
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "solid_quad_tests.rs"]
 mod solid_quad_tests;
+
+#[cfg(all(test, not(any(target_family = "wasm", target_os = "macos"))))]
+#[path = "surface_tests.rs"]
+mod surface_tests;
 
 #[cfg(not(target_family = "wasm"))]
 fn create_surface(

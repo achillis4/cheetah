@@ -1,5 +1,6 @@
 mod blur_kernel;
 mod cosmic_text_system;
+mod surface_textures;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;

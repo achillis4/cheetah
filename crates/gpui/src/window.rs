@@ -5090,6 +5090,24 @@ impl Window {
         Ok(())
     }
 
+    /// Paint a surface's frame into the scene for the next frame at the current z-index,
+    /// stretched to `bounds`.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(not(target_os = "macos"))]
+    pub fn paint_surface_frame(&mut self, bounds: Bounds<Pixels>, frame: crate::SurfaceFrame) {
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(crate::PaintSurface {
+            order: 0,
+            frame,
+            bounds,
+            content_mask,
+        });
+    }
+
     /// Paint a surface into the scene for the next frame at the current z-index.
     ///
     /// This method should only be called as part of the paint phase of element drawing.

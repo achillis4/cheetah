@@ -920,6 +920,8 @@ impl From<PolychromeSprite> for Primitive {
 #[allow(missing_docs)]
 pub struct PaintSurface {
     pub order: DrawOrder,
+    #[cfg(not(target_os = "macos"))]
+    pub frame: crate::SurfaceFrame,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     /// `None` clears the area to transparent, showing the native views placed below the window's
