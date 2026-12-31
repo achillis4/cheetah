@@ -977,11 +977,10 @@ impl BrowserView {
                     engine.blur();
                 }
             }),
-            // A native view takes the keyboard itself, when it is clicked.
+            // Gives the page the keyboard back when the tab regains focus, for example after the
+            // command palette closes: a native view only takes it itself when clicked.
             cx.on_focus(&focus_handle, window, |this, window, _| {
-                if let Some(engine) = this.engine.as_mut()
-                    && !engine.shows_native_view()
-                {
+                if let Some(engine) = this.engine.as_mut() {
                     engine.focus(window);
                 }
             }),
@@ -2622,6 +2621,8 @@ mod tests {
         events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         requests: Option<mpsc::UnboundedSender<BrowserRequest>>,
         script_results: VecDeque<serde_json::Value>,
+        native: bool,
+        focus_count: usize,
     }
 
     struct FakeEngine(Rc<RefCell<EngineLog>>);
@@ -2651,7 +2652,12 @@ mod tests {
         fn set_visible(&mut self, visible: bool) {
             self.0.borrow_mut().calls.push(format!("visible {visible}"));
         }
-        fn focus(&mut self, _: &mut Window) {}
+        fn focus(&mut self, _: &mut Window) {
+            self.0.borrow_mut().focus_count += 1;
+        }
+        fn shows_native_view(&self) -> bool {
+            self.0.borrow().native
+        }
         fn answer_dialog(&mut self, accept: bool, text: Option<String>) {
             self.0
                 .borrow_mut()
@@ -3657,6 +3663,24 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(browser_tabs(cx), 2);
         assert_eq!(cx.opened_url().as_deref(), Some("http://localhost:4000/"));
+    }
+
+    #[gpui::test]
+    async fn test_native_pages_get_the_keyboard_back_with_focus(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        log.borrow_mut().native = true;
+        let view = open_page("example.com", &workspace, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.focus_address_bar(&FocusAddressBar, window, cx);
+        });
+        cx.run_until_parked();
+        let before = log.borrow().focus_count;
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.focus_handle, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(log.borrow().focus_count, before + 1);
     }
 
     #[gpui::test]
