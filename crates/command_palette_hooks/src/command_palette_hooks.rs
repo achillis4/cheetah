@@ -6,7 +6,7 @@ use std::{any::TypeId, rc::Rc};
 
 use collections::{HashSet, TypeIdHashSet};
 use derive_more::{Deref, DerefMut};
-use gpui::{Action, App, BorrowAppContext, Global, Task, WeakEntity};
+use gpui::{Action, App, BorrowAppContext, Global, SharedString, Task, WeakEntity};
 use workspace::Workspace;
 
 /// Initializes the command palette hooks.
@@ -149,5 +149,53 @@ impl GlobalCommandPaletteInterceptor {
         let interceptor = cx.try_global::<Self>()?;
         let handler = interceptor.0.clone();
         Some(handler(query, workspace, cx))
+    }
+}
+
+/// A command the palette lists besides the actions available in the window, such as one of an
+/// extension's commands. Choosing it dispatches its action, usually one with arguments.
+pub struct ExtraCommand {
+    /// The name shown and matched in the palette.
+    pub name: SharedString,
+    /// What choosing the command dispatches.
+    pub action: Box<dyn Action>,
+}
+
+/// The palette's extra commands, by who added them.
+#[derive(Default)]
+pub struct CommandPaletteExtraCommands {
+    commands: collections::BTreeMap<SharedString, Vec<ExtraCommand>>,
+}
+
+impl Global for CommandPaletteExtraCommands {}
+
+impl CommandPaletteExtraCommands {
+    /// Replaces the commands that `owner` added.
+    pub fn set(owner: impl Into<SharedString>, commands: Vec<ExtraCommand>, cx: &mut App) {
+        let owner = owner.into();
+        let extra = cx.default_global::<Self>();
+        if commands.is_empty() {
+            extra.commands.remove(&owner);
+        } else {
+            extra.commands.insert(owner, commands);
+        }
+    }
+
+    /// Removes the commands that `owner` added.
+    pub fn remove(owner: &str, cx: &mut App) {
+        if let Some(extra) = cx.try_global::<Self>()
+            && extra.commands.contains_key(owner)
+        {
+            cx.global_mut::<Self>().commands.remove(owner);
+        }
+    }
+
+    /// Every extra command, as its name and a copy of its action.
+    pub fn commands(cx: &App) -> Vec<(SharedString, Box<dyn Action>)> {
+        cx.try_global::<Self>()
+            .into_iter()
+            .flat_map(|extra| extra.commands.values().flatten())
+            .map(|command| (command.name.clone(), command.action.boxed_clone()))
+            .collect()
     }
 }

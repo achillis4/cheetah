@@ -8,8 +8,8 @@ use std::{
 };
 
 use command_palette_hooks::{
-    CommandInterceptItem, CommandInterceptResult, CommandPaletteFilter,
-    GlobalCommandPaletteInterceptor,
+    CommandInterceptItem, CommandInterceptResult, CommandPaletteExtraCommands,
+    CommandPaletteFilter, GlobalCommandPaletteInterceptor,
 };
 
 use fuzzy_nucleo::{StringMatch, StringMatchCandidate};
@@ -111,21 +111,29 @@ impl CommandPalette {
     ) -> Self {
         let filter = CommandPaletteFilter::try_global(cx);
 
-        let commands = window
-            .available_actions(cx)
-            .into_iter()
-            .filter_map(|action| {
-                if filter.is_some_and(|filter| filter.is_hidden(&*action)) {
-                    return None;
-                }
+        let commands =
+            window
+                .available_actions(cx)
+                .into_iter()
+                .filter_map(|action| {
+                    if filter.is_some_and(|filter| filter.is_hidden(&*action)) {
+                        return None;
+                    }
 
-                Some(Command {
-                    name: humanize_action_name(action.name()),
-                    localized_name: localized_action_name(action.name()),
-                    action,
+                    Some(Command {
+                        name: humanize_action_name(action.name()),
+                        localized_name: localized_action_name(action.name()),
+                        action,
+                    })
                 })
-            })
-            .collect();
+                .chain(CommandPaletteExtraCommands::commands(cx).into_iter().map(
+                    |(name, action)| Command {
+                        name: name.to_string(),
+                        localized_name: None,
+                        action,
+                    },
+                ))
+                .collect();
 
         let delegate = CommandPaletteDelegate::new(
             cx.entity().downgrade(),
