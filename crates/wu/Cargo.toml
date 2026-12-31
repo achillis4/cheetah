@@ -115,7 +115,6 @@ tempfile = { workspace = true, optional = true }
 
 http_client.workspace = true
 browser.workspace = true
-browser_webkit.workspace = true
 image_viewer.workspace = true
 inspector_ui.workspace = true
 install_cli.workspace = true
@@ -196,6 +195,7 @@ zlog_settings.workspace = true
 ztracing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+browser_webkit.workspace = true
 cocoa.workspace = true
 objc.workspace = true
 
