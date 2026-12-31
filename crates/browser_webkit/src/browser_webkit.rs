@@ -288,6 +288,9 @@ mod macos {
                 )
             };
             webview.setHidden(true);
+            // Lets Safari's Web Inspector, in its Develop menu, inspect the page.
+            // SAFETY: main-thread call on a live web view.
+            unsafe { webview.setInspectable(true) };
             let events = channels.events.clone();
             let delegate = PageDelegate::new(channels, context, main_thread);
             // SAFETY: the engine keeps the delegate alive for as long as the web view.
@@ -383,6 +386,11 @@ mod macos {
         fn reload(&mut self) {
             // SAFETY: main-thread call on a live web view.
             unsafe { self.webview.reload() };
+        }
+
+        fn reload_from_origin(&mut self) {
+            // SAFETY: main-thread call on a live web view.
+            unsafe { self.webview.reloadFromOrigin() };
         }
 
         fn stop(&mut self) {

@@ -1401,6 +1401,7 @@
       "cmd-0": "browser::ResetZoom",
       "cmd-l": "browser::FocusAddressBar",
       "cmd-r": "browser::Reload",
+      "cmd-shift-r": "browser::HardReload",
       "cmd-[": "browser::GoBack",
       "cmd-]": "browser::GoForward",
     },

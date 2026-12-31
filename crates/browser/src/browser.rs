@@ -48,7 +48,9 @@ use project::DirectoryLister;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{BrowserLinks, RegisterSetting, Settings, SettingsStore};
-use ui::{ContextMenu, Headline, HeadlineSize, IconButton, IconName, Tooltip, prelude::*};
+use ui::{
+    ContextMenu, Headline, HeadlineSize, IconButton, IconName, PopoverMenu, Tooltip, prelude::*,
+};
 use util::ResultExt as _;
 use workspace::{
     ItemId, Workspace, WorkspaceId,
@@ -71,6 +73,10 @@ actions!(
         GoForward,
         /// Reloads the page.
         Reload,
+        /// Reloads the page and everything it uses, bypassing the cache.
+        HardReload,
+        /// Opens the page in the system's default browser.
+        OpenInDefaultBrowser,
         /// Moves focus to the address bar.
         FocusAddressBar,
         /// Finds text in the page.
@@ -449,6 +455,10 @@ pub trait BrowserEngine {
         None
     }
     fn handle_input(&mut self, _input: BrowserInput) {}
+    /// Reloads the page without using cached copies of what it loads.
+    fn reload_from_origin(&mut self) {
+        self.reload();
+    }
     /// Scales the page's content, 1 being its own size.
     fn set_zoom(&mut self, _zoom: f32) {}
     /// Runs `script` in the page's main frame as the body of an async function, and answers
@@ -1567,6 +1577,25 @@ impl BrowserView {
         Some(engine.evaluate(&script, ScriptWorld::Isolated))
     }
 
+    fn hard_reload(&mut self, _: &HardReload, window: &mut Window, cx: &mut Context<Self>) {
+        if self.load_error.is_some() || self.crash.is_some() {
+            self.reload(&Reload, window, cx);
+        } else if let Some(engine) = self.engine.as_mut() {
+            engine.reload_from_origin();
+        }
+    }
+
+    fn open_in_default_browser(
+        &mut self,
+        _: &OpenInDefaultBrowser,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.url.is_empty() {
+            cx.open_url(&self.url);
+        }
+    }
+
     fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         self.zoom = zoom;
         self.zoom_percent = zoom_percent(zoom);
@@ -1715,6 +1744,32 @@ impl BrowserView {
                         .on_click(cx.listener(|this, _, _, cx| this.zoom(ZoomChange::Reset, cx))),
                 )
             })
+            .child(self.render_menu())
+    }
+
+    fn render_menu(&self) -> impl IntoElement {
+        let focus_handle = self.focus_handle.clone();
+        PopoverMenu::new("browser-menu")
+            .trigger(
+                IconButton::new("browser-menu-button", IconName::Ellipsis)
+                    .tooltip(Tooltip::text(t!("More"))),
+            )
+            .menu(move |window, cx| {
+                let focus_handle = focus_handle.clone();
+                Some(ContextMenu::build(window, cx, |menu, _, _| {
+                    menu.context(focus_handle)
+                        .action(t!("Hard Reload"), Box::new(HardReload))
+                        .action(
+                            t!("Open in Default Browser"),
+                            Box::new(OpenInDefaultBrowser),
+                        )
+                        .separator()
+                        .action(t!("Zoom In"), Box::new(ZoomIn))
+                        .action(t!("Zoom Out"), Box::new(ZoomOut))
+                        .action(t!("Reset Zoom"), Box::new(ResetZoom))
+                }))
+            })
+            .anchor(gpui::Anchor::TopRight)
     }
 
     fn render_message(&self, message: SharedString) -> impl IntoElement {
@@ -1858,6 +1913,8 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::open_find_bar))
             .on_action(cx.listener(Self::find_next))
             .on_action(cx.listener(Self::find_previous))
+            .on_action(cx.listener(Self::hard_reload))
+            .on_action(cx.listener(Self::open_in_default_browser))
             .on_action(
                 cx.listener(|this, action, window, cx| this.focus_address_bar(action, window, cx)),
             )
