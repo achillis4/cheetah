@@ -678,6 +678,16 @@ pub enum MergeOutcome {
     ReadyToCommit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitOperation {
+    /// Checks out the commit without a branch
+    Checkout,
+    Revert,
+    /// Moves the commits of the current branch on top of the commit. Undone if it has conflicts,
+    /// which is reported as [`MergeOutcome::StoppedOnConflicts`].
+    RebaseOnto,
+}
+
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum FetchOptions {
     All,
@@ -934,6 +944,13 @@ pub trait GitRepository: Send + Sync {
     fn cherry_pick(
         &self,
         commit: String,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<MergeOutcome>>;
+
+    fn run_commit_operation(
+        &self,
+        commit: String,
+        operation: CommitOperation,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<MergeOutcome>>;
 
@@ -1447,7 +1464,30 @@ impl RealGitRepository {
                         MergeOutcome::Completed
                     });
                 }
-                if has_conflicted_paths(&git).await? {
+                let has_conflicts = has_conflicted_paths(&git).await?;
+                if args
+                    .first()
+                    .is_some_and(|subcommand| subcommand == "rebase")
+                {
+                    if operation_in_progress(&git_dir) {
+                        git.build_command(&["rebase", "--abort"])
+                            .envs(env.iter())
+                            .output()
+                            .await
+                            .map_err(anyhow::Error::from)
+                            .and_then(|output| {
+                                anyhow::ensure!(
+                                    output.status.success(),
+                                    "Failed to undo the rebase:\n{}",
+                                    String::from_utf8_lossy(&output.stderr)
+                                );
+                                Ok(())
+                            })?;
+                    }
+                    if has_conflicts {
+                        return Ok(MergeOutcome::StoppedOnConflicts);
+                    }
+                } else if has_conflicts {
                     return Ok(MergeOutcome::StoppedOnConflicts);
                 }
                 if operation_in_progress(&git_dir) {
@@ -2713,6 +2753,20 @@ impl GitRepository for RealGitRepository {
         self.run_merge_command(vec!["cherry-pick".into(), commit], env)
     }
 
+    fn run_commit_operation(
+        &self,
+        commit: String,
+        operation: CommitOperation,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<MergeOutcome>> {
+        let args = match operation {
+            CommitOperation::Checkout => vec!["checkout".into(), "--detach".into(), commit],
+            CommitOperation::Revert => vec!["revert".into(), "--no-edit".into(), commit],
+            CommitOperation::RebaseOnto => vec!["rebase".into(), commit],
+        };
+        self.run_merge_command(args, env)
+    }
+
     fn abort_merge(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
         let git = self.git_binary_in_worktree();
         let git_dir = self.path();
@@ -2721,7 +2775,7 @@ impl GitRepository for RealGitRepository {
                 let git = git?;
                 anyhow::ensure!(
                     abort_merge_in_progress(&git, &git_dir, &env).await?,
-                    "No merge or cherry-pick is in progress"
+                    "No merge, cherry-pick or revert is in progress"
                 );
                 Ok(())
             })
@@ -4827,6 +4881,8 @@ async fn abort_merge_in_progress(
         "merge"
     } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
         "cherry-pick"
+    } else if git_dir.join("REVERT_HEAD").exists() {
+        "revert"
     } else {
         return Ok(false);
     };
@@ -7058,6 +7114,93 @@ mod tests {
         assert_eq!(outcome.unwrap(), MergeOutcome::ReadyToCommit);
         assert!(dir.join(".git/MERGE_HEAD").exists());
         repo.abort_merge(env).await.unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_commit_operations(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        let dir = repo_dir.path();
+        git_init_repo(dir);
+        let commit_file = |name: &str, contents: &str| {
+            fs::write(dir.join(name), contents).unwrap();
+            git_command(dir, ["add", name]);
+            git_command(dir, ["commit", "-m", name]);
+        };
+        let head = || {
+            git_command_output(dir, ["rev-parse", "HEAD"])
+                .trim()
+                .to_string()
+        };
+        let current_branch = || {
+            git_command_output(dir, ["branch", "--show-current"])
+                .trim()
+                .to_string()
+        };
+        commit_file("shared", "base\n");
+        let base = head();
+        git_command(dir, ["switch", "-c", "feature"]);
+        commit_file("extra", "extra\n");
+        git_command(dir, ["switch", "main"]);
+        commit_file("shared", "main\n");
+        let main = head();
+        commit_file("shared", "later\n");
+        let later = head();
+
+        let repo =
+            RealGitRepository::new(&dir.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        let env = Arc::new(test_commit_envs());
+        let run = |commit: &str, operation| {
+            repo.run_commit_operation(commit.to_string(), operation, env.clone())
+        };
+
+        let outcome = run(&base, CommitOperation::Checkout).await;
+        assert_eq!(outcome.unwrap(), MergeOutcome::Completed);
+        assert_eq!((head(), current_branch()), (base.clone(), String::new()));
+
+        git_command(dir, ["switch", "feature"]);
+        let outcome = run(&main, CommitOperation::RebaseOnto).await;
+        assert_eq!(outcome.unwrap(), MergeOutcome::Completed);
+        assert_eq!(current_branch(), "feature");
+        let parent = git_command_output(dir, ["rev-parse", "HEAD~1"]);
+        assert_eq!(parent.trim(), main);
+        let outcome = run(&main, CommitOperation::RebaseOnto).await;
+        assert_eq!(outcome.unwrap(), MergeOutcome::AlreadyUpToDate);
+
+        commit_file("shared", "feature\n");
+        let feature = head();
+        let outcome = run(&later, CommitOperation::RebaseOnto).await;
+        assert_eq!(outcome.unwrap(), MergeOutcome::StoppedOnConflicts);
+        assert_eq!(
+            (head(), current_branch()),
+            (feature.clone(), "feature".to_string()),
+            "a rebase with conflicts is undone"
+        );
+        assert!(!operation_in_progress(&dir.join(".git")));
+
+        fs::write(dir.join("shared"), "not committed\n").unwrap();
+        run(&later, CommitOperation::RebaseOnto)
+            .await
+            .expect_err("changes that are not committed should block a rebase");
+        assert_eq!(
+            fs::read_to_string(dir.join("shared")).unwrap(),
+            "not committed\n"
+        );
+        git_command(dir, ["checkout", "--", "shared"]);
+
+        let outcome = run(&main, CommitOperation::Revert).await;
+        assert_eq!(outcome.unwrap(), MergeOutcome::StoppedOnConflicts);
+        assert!(dir.join(".git/REVERT_HEAD").exists());
+        repo.abort_merge(env.clone()).await.unwrap();
+        assert!(!dir.join(".git/REVERT_HEAD").exists());
+        assert_eq!(head(), feature);
+
+        let outcome = run(&feature, CommitOperation::Revert).await;
+        assert_eq!(outcome.unwrap(), MergeOutcome::Completed);
+        assert_eq!(fs::read_to_string(dir.join("shared")).unwrap(), "main\n");
     }
 
     #[gpui::test]

@@ -3984,6 +3984,10 @@ impl GitPanel {
                 t!("Abort the cherry-pick? Your conflict fixes will be lost."),
                 t!("Abort Cherry-pick"),
             ),
+            Some(AbortableMerge::Revert) => (
+                t!("Abort the revert? Your conflict fixes will be lost."),
+                t!("Abort Revert"),
+            ),
             _ => (
                 t!("Abort the merge? Your conflict fixes will be lost."),
                 t!("Abort Merge"),
@@ -9922,6 +9926,7 @@ impl GitPanel {
                         let label = match abortable_merge {
                             AbortableMerge::Merge => t!("Abort Merge"),
                             AbortableMerge::CherryPick => t!("Abort Cherry-pick"),
+                            AbortableMerge::Revert => t!("Abort Revert"),
                         };
                         this.child(
                             Button::new("abort-merge", label)

@@ -17,8 +17,8 @@ use futures::FutureExt as _;
 use git::{
     Oid,
     repository::{
-        CommitData, GitCommitTemplate, InitialGraphCommitData, LogOrder, LogSource, RepoPath,
-        Worktree as GitWorktree,
+        CommitData, CommitOperation, GitCommitTemplate, InitialGraphCommitData, LogOrder,
+        LogSource, MergeOutcome, RepoPath, Worktree as GitWorktree,
     },
 };
 use gpui::{
@@ -4001,6 +4001,46 @@ async fn test_remote_git_history_in_pages(cx: &mut TestAppContext, server_cx: &m
         assert!(!response.has_more);
         assert_eq!(response.commits.len(), commits.len());
     });
+}
+
+#[gpui::test]
+async fn test_remote_commit_operations(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree("/code", json!({ "project1": { ".git": {}, "a.txt": "a" } }))
+        .await;
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree("/code/project1", true, cx)
+        })
+        .await
+        .unwrap();
+    cx.executor().run_until_parked();
+    let repository = project.read_with(cx, |project, cx| {
+        project.active_repository(cx).expect("no repository")
+    });
+    let expected = [
+        CommitOperation::Checkout,
+        CommitOperation::Revert,
+        CommitOperation::RebaseOnto,
+    ]
+    .map(|operation| ("abc".to_string(), operation));
+    for (commit, operation) in expected.clone() {
+        let outcome = repository
+            .update(cx, |repository, _| {
+                repository.run_commit_operation(commit, operation)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, MergeOutcome::Completed);
+    }
+    let operations = fs
+        .with_git_state(Path::new("/code/project1/.git"), false, |state| {
+            state.commit_operations.clone()
+        })
+        .unwrap();
+    assert_eq!(operations, expected);
 }
 
 #[gpui::test]

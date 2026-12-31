@@ -1,4 +1,6 @@
-use crate::{commit_view::CommitView, create_tag_at_commit};
+use crate::{
+    CheckoutTarget, commit_view::CommitView, create_branch_at_commit, create_tag_at_commit,
+};
 use git::{Oid, repository::ResetMode};
 use gpui::{Action, ClipboardItem, Entity, FocusHandle, SharedString, WeakEntity, Window, actions};
 use i18n::t;
@@ -61,6 +63,25 @@ pub(crate) fn commit_context_menu(
             Some(head.as_ref() == sha.to_string())
         })
         .unwrap_or(false);
+    let checkout_target = match &ref_name {
+        Some(ref_name) if !commit.tag_names.contains(ref_name) => {
+            let is_current = repository
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .and_then(|repository| {
+                    let branch = repository.read(cx).branch.as_ref()?;
+                    Some(branch.name() == ref_name.as_ref())
+                })
+                .unwrap_or(false);
+            (!is_current).then(|| {
+                (
+                    t!("Check Out {branch}", branch = ref_name),
+                    CheckoutTarget::Branch(ref_name.clone()),
+                )
+            })
+        }
+        _ => (!is_head).then(|| (t!("Check Out Commit"), CheckoutTarget::Commit(sha))),
+    };
     let header = match &ref_name {
         Some(ref_name) => t!("Ref {ref_name}", ref_name = ref_name),
         None => t!("Commit {sha}", sha = sha_short),
@@ -105,7 +126,49 @@ pub(crate) fn commit_context_menu(
                             );
                         }
                     };
-                    let menu = menu.entry(t!("Cherry-pick"), None, cherry_pick);
+                    let menu = menu
+                        .when_some(checkout_target, |menu, (label, target)| {
+                            let repository = repository.clone();
+                            let workspace = workspace.clone();
+                            menu.entry(label, None, move |_window, cx| {
+                                crate::check_out(
+                                    target.clone(),
+                                    repository.clone(),
+                                    workspace.clone(),
+                                    cx,
+                                );
+                            })
+                        })
+                        .entry(t!("Create Branch…"), None, {
+                            let repository = repository.clone();
+                            let workspace = workspace.clone();
+                            move |window, cx| {
+                                let Some(repository) = repository.upgrade() else {
+                                    return;
+                                };
+                                workspace
+                                    .update(cx, |workspace, cx| {
+                                        create_branch_at_commit(
+                                            sha, repository, workspace, window, cx,
+                                        );
+                                    })
+                                    .log_err();
+                            }
+                        })
+                        .separator()
+                        .entry(t!("Cherry-pick"), None, cherry_pick)
+                        .entry(t!("Revert Commit"), None, {
+                            let repository = repository.clone();
+                            let workspace = workspace.clone();
+                            move |_window, cx| {
+                                crate::merge_into_current_branch(
+                                    crate::MergeSource::Revert(sha),
+                                    repository.clone(),
+                                    workspace.clone(),
+                                    cx,
+                                );
+                            }
+                        });
                     let menu = if is_head {
                         menu.entry(
                             t!("Uncommit"),
@@ -116,7 +179,20 @@ pub(crate) fn commit_context_menu(
                         )
                     } else {
                         let workspace = workspace.clone();
-                        menu.submenu(
+                        menu.entry(t!("Rebase Current Branch onto Here…"), None, {
+                            let repository = repository.clone();
+                            let workspace = workspace.clone();
+                            move |window, cx| {
+                                crate::rebase_current_branch_onto_commit(
+                                    sha,
+                                    repository.clone(),
+                                    workspace.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        })
+                        .submenu(
                             t!("Reset Current Branch to Here"),
                             move |menu, _window, _cx| {
                                 let reset_entry = |label, mode| {

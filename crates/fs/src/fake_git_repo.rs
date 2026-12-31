@@ -12,10 +12,10 @@ use git::{
     Oid, RunHook,
     blame::Blame,
     repository::{
-        AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOptions,
-        CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE,
-        GitRepository, GitRepositoryCheckpoint, InitialGraphCommitData, LogOrder, LogPage,
-        LogSource, MergeOutcome, PushOptions, RefEdit, Remote, RepoPath, ResetMode,
+        AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOperation,
+        CommitOptions, CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets,
+        GRAPH_CHUNK_SIZE, GitRepository, GitRepositoryCheckpoint, InitialGraphCommitData, LogOrder,
+        LogPage, LogSource, MergeOutcome, PushOptions, RefEdit, Remote, RepoPath, ResetMode,
         SearchCommitArgs, Worktree, commit_hash_search_query,
     },
     stash::GitStash,
@@ -58,6 +58,7 @@ pub enum FakeCommitDataEntry {
 
 #[derive(Debug, Clone)]
 pub struct FakeGitRepositoryState {
+    pub commit_operations: Vec<(String, CommitOperation)>,
     pub commit_history: Vec<FakeCommitSnapshot>,
     pub event_emitter: async_channel::Sender<PathBuf>,
     pub unmerged_paths: HashMap<RepoPath, UnmergedStatus>,
@@ -90,6 +91,7 @@ pub struct FakeGitRepositoryState {
 impl FakeGitRepositoryState {
     pub fn new(event_emitter: async_channel::Sender<PathBuf>) -> Self {
         FakeGitRepositoryState {
+            commit_operations: Default::default(),
             event_emitter,
             blob_read_gate: None,
             head_contents: Default::default(),
@@ -1162,6 +1164,18 @@ impl GitRepository for FakeGitRepository {
         _env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<MergeOutcome>> {
         unimplemented!()
+    }
+
+    fn run_commit_operation(
+        &self,
+        commit: String,
+        operation: CommitOperation,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<MergeOutcome>> {
+        self.with_state_async(true, move |state| {
+            state.commit_operations.push((commit, operation));
+            Ok(MergeOutcome::Completed)
+        })
     }
 
     fn abort_merge(&self, _env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {

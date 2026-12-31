@@ -246,6 +246,18 @@ message GitCherryPick {
   string commit = 3;
 }
 
+message GitRunCommitOperation {
+  enum Operation {
+    CHECKOUT = 0;
+    REVERT = 1;
+    REBASE_ONTO = 2;
+  }
+  uint64 project_id = 1;
+  uint64 repository_id = 2;
+  string commit = 3;
+  Operation operation = 4;
+}
+
 message GitMergeResponse {
   enum Outcome {
     COMPLETED = 0;

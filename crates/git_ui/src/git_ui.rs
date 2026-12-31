@@ -10,8 +10,8 @@ pub mod clone;
 use git::{
     Oid,
     repository::{
-        Branch, CommitDetails, MergeOutcome, ResetMode, Upstream, UpstreamTracking,
-        UpstreamTrackingStatus,
+        Branch, CommitDetails, CommitOperation, MergeOutcome, ResetMode, Upstream,
+        UpstreamTracking, UpstreamTrackingStatus,
     },
     status::{FileStatus, StatusCode, UnmergedStatus, UnmergedStatusCode},
 };
@@ -608,7 +608,14 @@ impl Render for RenameBranchModal {
     }
 }
 
-struct CreateTagModal {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewRef {
+    Branch,
+    Tag,
+}
+
+struct CreateRefModal {
+    kind: NewRef,
     commit: Oid,
     at_head: bool,
     editor: Entity<Editor>,
@@ -616,8 +623,9 @@ struct CreateTagModal {
     workspace: WeakEntity<Workspace>,
 }
 
-impl CreateTagModal {
+impl CreateRefModal {
     fn new(
+        kind: NewRef,
         commit: Oid,
         at_head: bool,
         repo: Entity<Repository>,
@@ -627,10 +635,15 @@ impl CreateTagModal {
     ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text(&t!("Tag name"), window, cx);
+            let placeholder = match kind {
+                NewRef::Branch => t!("Branch name"),
+                NewRef::Tag => t!("Tag name"),
+            };
+            editor.set_placeholder_text(&placeholder, window, cx);
             editor
         });
         Self {
+            kind,
             commit,
             at_head,
             editor,
@@ -639,7 +652,7 @@ impl CreateTagModal {
         }
     }
 
-    fn tag_target_commit_label(&self) -> String {
+    fn target_commit_label(&self) -> String {
         let short_sha = self.commit.display_short();
 
         if self.at_head {
@@ -654,23 +667,38 @@ impl CreateTagModal {
     }
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        let tag_name = self.editor.read(cx).text(cx).trim().to_string();
-        if tag_name.is_empty() {
+        let name = self.editor.read(cx).text(cx).trim().to_string();
+        if name.is_empty() {
             return;
         }
 
         let repo = self.repo.clone();
         let commit = self.commit.to_string();
         let workspace = self.workspace.clone();
-        let success_message = t!(
-            "Created tag \"{tag}\" at {commit}",
-            tag = tag_name,
-            commit = self.tag_target_commit_label()
-        );
+        let (success_message, failure_message) = match self.kind {
+            NewRef::Branch => (None, t!("Failed to create branch")),
+            NewRef::Tag => (
+                Some(t!(
+                    "Created tag \"{tag}\" at {commit}",
+                    tag = name,
+                    commit = self.target_commit_label()
+                )),
+                t!("Failed to create tag"),
+            ),
+        };
+        let kind = self.kind;
         cx.spawn(async move |_, cx| {
-            repo.update(cx, |repo, _| repo.create_tag(tag_name, commit))
-                .await??;
+            repo.update(cx, |repo, _| match kind {
+                NewRef::Branch => {
+                    repo.create_branch(branch_picker::normalize_branch_name(&name), Some(commit))
+                }
+                NewRef::Tag => repo.create_tag(name, commit),
+            })
+            .await??;
 
+            let Some(success_message) = success_message else {
+                return Ok(());
+            };
             workspace
                 .update(cx, |workspace, cx| {
                     let toast = StatusToast::new(success_message, cx, |this, _| this);
@@ -679,29 +707,36 @@ impl CreateTagModal {
                 .log_err();
             Ok(())
         })
-        .detach_and_prompt_err(&t!("Failed to create tag"), window, cx, |error, _, _| {
+        .detach_and_prompt_err(&failure_message, window, cx, |error, _, _| {
             Some(error.to_string())
         });
         cx.emit(DismissEvent);
     }
 }
 
-impl EventEmitter<DismissEvent> for CreateTagModal {}
-impl ModalView for CreateTagModal {}
-impl Focusable for CreateTagModal {
+impl EventEmitter<DismissEvent> for CreateRefModal {}
+impl ModalView for CreateRefModal {}
+impl Focusable for CreateRefModal {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.editor.focus_handle(cx)
     }
 }
 
-impl Render for CreateTagModal {
+impl Render for CreateRefModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = t!(
-            "Create Tag at {commit}",
-            commit = self.tag_target_commit_label()
-        );
+        let commit = self.target_commit_label();
+        let (title, icon) = match self.kind {
+            NewRef::Branch => (
+                t!("Create Branch at {commit}", commit = commit),
+                IconName::GitBranch,
+            ),
+            NewRef::Tag => (
+                t!("Create Tag at {commit}", commit = commit),
+                IconName::GitCommit,
+            ),
+        };
         v_flex()
-            .key_context("CreateTagModal")
+            .key_context("CreateRefModal")
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::confirm))
             .elevation_2(cx)
@@ -713,7 +748,7 @@ impl Render for CreateTagModal {
                     .pb_1()
                     .w_full()
                     .gap_1p5()
-                    .child(Icon::new(IconName::GitCommit).size(IconSize::XSmall))
+                    .child(Icon::new(icon).size(IconSize::XSmall))
                     .child(Headline::new(title).size(HeadlineSize::XSmall)),
             )
             .child(div().px_3().pb_3().w_full().child(self.editor.clone()))
@@ -763,6 +798,27 @@ fn create_tag_at_head(workspace: &mut Workspace, window: &mut Window, cx: &mut C
     create_tag_at_commit(commit, true, repo, workspace, window, cx);
 }
 
+pub(crate) fn create_branch_at_commit(
+    commit: Oid,
+    repo: Entity<Repository>,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let workspace_handle = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |window, cx| {
+        CreateRefModal::new(
+            NewRef::Branch,
+            commit,
+            false,
+            repo,
+            workspace_handle,
+            window,
+            cx,
+        )
+    });
+}
+
 pub(crate) fn create_tag_at_commit(
     commit: Oid,
     at_head: bool,
@@ -773,7 +829,15 @@ pub(crate) fn create_tag_at_commit(
 ) {
     let workspace_handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, |window, cx| {
-        CreateTagModal::new(commit, at_head, repo, workspace_handle, window, cx)
+        CreateRefModal::new(
+            NewRef::Tag,
+            commit,
+            at_head,
+            repo,
+            workspace_handle,
+            window,
+            cx,
+        )
     });
 }
 
@@ -1079,6 +1143,152 @@ fn render_remote_button(
 pub(crate) enum MergeSource {
     Branch(SharedString),
     Commit(Oid),
+    Revert(Oid),
+}
+
+#[derive(Clone)]
+pub(crate) enum CheckoutTarget {
+    Branch(SharedString),
+    /// Checked out without a branch
+    Commit(Oid),
+}
+
+pub(crate) fn check_out(
+    target: CheckoutTarget,
+    repository: WeakEntity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        let result = match target {
+            CheckoutTarget::Branch(name) => {
+                repository
+                    .update(cx, |repository, _| {
+                        repository.change_branch(name.to_string())
+                    })?
+                    .await?
+            }
+            CheckoutTarget::Commit(sha) => repository
+                .update(cx, |repository, _| {
+                    repository.run_commit_operation(sha.to_string(), CommitOperation::Checkout)
+                })?
+                .await?
+                .map(|_| ()),
+        };
+        if let Err(error) = result
+            && let Some(workspace) = workspace.upgrade()
+        {
+            cx.update(|cx| show_error_toast(workspace, "checkout", error, cx));
+        }
+        anyhow::Ok(())
+    })
+    .detach_and_log_err(cx);
+}
+
+/// Puts the commits of the current branch on top of `sha`, after a confirmation.
+pub(crate) fn rebase_current_branch_onto_commit(
+    sha: Oid,
+    repository: WeakEntity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            let pushed_to = repository
+                .update(cx, |repository, _| repository.check_for_pushed_commits())?
+                .await??;
+            let branch = repository.read_with(cx, |repository, _| {
+                repository
+                    .branch
+                    .as_ref()
+                    .map(|branch| branch.name().to_string())
+            })?;
+            let short_sha = sha.display_short();
+            let message = match branch {
+                Some(branch) => {
+                    t!("Rebase {branch} onto {sha}?", branch = branch, sha = short_sha)
+                }
+                None => t!("Rebase HEAD onto {sha}?", sha = short_sha),
+            };
+            let mut detail = t!(
+                "The commits that are only on this branch are written again on top of that commit. Merge commits between them are left out."
+            )
+            .to_string();
+            if !pushed_to.is_empty() {
+                detail.push_str("\n\n");
+                detail.push_str(&t!(
+                    "The latest of them was already pushed to {remotes}.",
+                    remotes = pushed_to.join(", ")
+                ));
+            }
+            let answer = cx.update(|window, cx| {
+                window.prompt(
+                    PromptLevel::Warning,
+                    &message,
+                    Some(&detail),
+                    &[
+                        PromptButton::new(t!("Rebase")),
+                        PromptButton::cancel(t!("Cancel")),
+                    ],
+                    cx,
+                )
+            })?;
+            if answer.await != Ok(0) {
+                return anyhow::Ok(());
+            }
+
+            let result = repository
+                .update(cx, |repository, _| {
+                    repository.run_commit_operation(sha.to_string(), CommitOperation::RebaseOnto)
+                })?
+                .await?;
+            let Some(workspace) = workspace.upgrade() else {
+                return Ok(());
+            };
+            cx.update(|_, cx| {
+                let (message, is_undone) = match result {
+                    Ok(MergeOutcome::StoppedOnConflicts) => (
+                        t!(
+                            "Rebasing onto {sha} has conflicts, so nothing was changed. To fix them, run `git rebase {sha}` in the terminal.",
+                            sha = short_sha
+                        ),
+                        true,
+                    ),
+                    Ok(MergeOutcome::AlreadyUpToDate) => {
+                        (t!("Already up to date with {name}", name = short_sha), false)
+                    }
+                    Ok(MergeOutcome::Completed | MergeOutcome::ReadyToCommit) => {
+                        (t!("Rebased onto {sha}", sha = short_sha), false)
+                    }
+                    Err(error) => {
+                        show_error_toast(workspace, "rebase", error, cx);
+                        return;
+                    }
+                };
+                workspace.update(cx, |workspace, cx| {
+                    let toast = StatusToast::new(message, cx, |this, _| {
+                        if is_undone {
+                            this.icon(
+                                Icon::new(IconName::Warning)
+                                    .size(IconSize::Small)
+                                    .color(Color::Warning),
+                            )
+                            .auto_dismiss(false)
+                            .dismiss_button(true)
+                        } else {
+                            this.icon(
+                                Icon::new(IconName::GitBranch)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                        }
+                    });
+                    workspace.toggle_status_toast(toast, cx);
+                });
+            })
+        })
+        .detach_and_log_err(cx);
 }
 
 /// Moves the current branch to `sha`, after a confirmation that says what happens to the
@@ -1166,6 +1376,9 @@ pub(crate) fn merge_into_current_branch(
         let receiver = repository.update(cx, |repository, _| match &source {
             MergeSource::Branch(branch) => repository.merge(branch.to_string()),
             MergeSource::Commit(sha) => repository.cherry_pick(sha.to_string()),
+            MergeSource::Revert(sha) => {
+                repository.run_commit_operation(sha.to_string(), CommitOperation::Revert)
+            }
         })?;
         let result = receiver.await?;
         let Some(workspace) = workspace.upgrade() else {
@@ -1175,11 +1388,16 @@ pub(crate) fn merge_into_current_branch(
             let (command, name) = match &source {
                 MergeSource::Branch(branch) => ("merge", branch.clone()),
                 MergeSource::Commit(sha) => ("cherry-pick", sha.display_short().into()),
+                MergeSource::Revert(sha) => ("revert", sha.display_short().into()),
             };
             let is_merge = matches!(source, MergeSource::Branch(_));
+            let is_revert = matches!(source, MergeSource::Revert(_));
             let (message, needs_attention) = match result {
                 Ok(MergeOutcome::Completed) if is_merge => {
                     (t!("Merged {branch}", branch = name), false)
+                }
+                Ok(MergeOutcome::Completed) if is_revert => {
+                    (t!("Reverted {sha}", sha = name), false)
                 }
                 Ok(MergeOutcome::Completed) => (t!("Cherry-picked {sha}", sha = name), false),
                 Ok(MergeOutcome::AlreadyUpToDate) => {
@@ -1189,6 +1407,13 @@ pub(crate) fn merge_into_current_branch(
                     t!(
                         "Merging {branch} stopped on conflicts. Fix them, then commit.",
                         branch = name
+                    ),
+                    true,
+                ),
+                Ok(MergeOutcome::StoppedOnConflicts) if is_revert => (
+                    t!(
+                        "Reverting {sha} stopped on conflicts. Fix them, then commit.",
+                        sha = name
                     ),
                     true,
                 ),
@@ -1203,6 +1428,13 @@ pub(crate) fn merge_into_current_branch(
                     t!(
                         "Merging {branch} is ready. Review the changes, then commit.",
                         branch = name
+                    ),
+                    true,
+                ),
+                Ok(MergeOutcome::ReadyToCommit) if is_revert => (
+                    t!(
+                        "Reverting {sha} is ready. Review the changes, then commit.",
+                        sha = name
                     ),
                     true,
                 ),
@@ -1870,7 +2102,7 @@ mod view_commit_tests {
 
         let modal = workspace
             .update(cx, |workspace, _, cx| {
-                workspace.active_modal::<CreateTagModal>(cx)
+                workspace.active_modal::<CreateRefModal>(cx)
             })
             .expect("workspace should exist")
             .expect("create tag modal should be open");
@@ -1951,6 +2183,101 @@ mod view_commit_tests {
     }
 
     #[gpui::test]
+    async fn test_commit_operations_from_graph_menu(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = setup_git_repo(cx).await;
+        let git_directory = Path::new("/root/project/.git");
+        fs.set_head_for_repo(
+            git_directory,
+            &[],
+            "abcdef1234567890abcdef1234567890abcdef12".to_string(),
+        );
+        let (_project, workspace) = create_test_workspace(fs.clone(), cx).await;
+        let cx = &mut VisualTestContext::from_window(*workspace, cx);
+        cx.executor().run_until_parked();
+        let sha =
+            Oid::try_from("1234567890abcdef1234567890abcdef12345678").expect("SHA should be valid");
+        let (repository, workspace_handle) = workspace
+            .update(cx, |workspace, _, cx| {
+                let repository = workspace
+                    .project()
+                    .read(cx)
+                    .active_repository(cx)
+                    .expect("active repository should exist");
+                (repository, cx.weak_entity())
+            })
+            .expect("workspace should exist");
+        let operations = || {
+            fs.with_git_state(git_directory, false, |state| {
+                state
+                    .commit_operations
+                    .iter()
+                    .map(|(_, operation)| *operation)
+                    .collect::<Vec<_>>()
+            })
+            .expect("fake git state should exist")
+        };
+
+        cx.update(|_, cx| {
+            check_out(
+                CheckoutTarget::Commit(sha),
+                repository.downgrade(),
+                workspace_handle.clone(),
+                cx,
+            );
+            merge_into_current_branch(
+                MergeSource::Revert(sha),
+                repository.downgrade(),
+                workspace_handle.clone(),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let mut expected = vec![CommitOperation::Checkout, CommitOperation::Revert];
+        assert_eq!(operations(), expected);
+
+        for answer in ["Cancel", "Rebase"] {
+            cx.update(|window, cx| {
+                rebase_current_branch_onto_commit(
+                    sha,
+                    repository.downgrade(),
+                    workspace_handle.clone(),
+                    window,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            assert_eq!(operations(), expected, "a rebase asks first");
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+        }
+        expected.push(CommitOperation::RebaseOnto);
+        assert_eq!(operations(), expected);
+
+        workspace
+            .update(cx, |workspace, window, cx| {
+                create_branch_at_commit(sha, repository, workspace, window, cx);
+                let modal = workspace
+                    .active_modal::<CreateRefModal>(cx)
+                    .expect("the modal should be open");
+                modal.update(cx, |modal, cx| {
+                    modal.editor.update(cx, |editor, cx| {
+                        editor.set_text("my branch", window, cx);
+                    });
+                    modal.confirm(&Confirm, window, cx);
+                });
+            })
+            .expect("workspace should exist");
+        cx.run_until_parked();
+        let has_branch = fs
+            .with_git_state(git_directory, false, |state| {
+                state.branches.contains("my-branch")
+            })
+            .expect("fake git state should exist");
+        assert!(has_branch);
+    }
+
+    #[gpui::test]
     async fn test_create_tag_from_commit_context_menu(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = setup_git_repo(cx).await;
@@ -1998,7 +2325,7 @@ mod view_commit_tests {
 
         let modal = workspace
             .update(cx, |workspace, _, cx| {
-                workspace.active_modal::<CreateTagModal>(cx)
+                workspace.active_modal::<CreateRefModal>(cx)
             })
             .expect("workspace should exist")
             .expect("create tag modal should be open");

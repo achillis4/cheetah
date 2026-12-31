@@ -38,8 +38,8 @@ use git::{
     blame::Blame,
     parse_git_remote_url,
     repository::{
-        Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
-        CreateWorktreeTarget, DiffType, FetchOptions, FileHistoryChangedFileSets,
+        Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOperation,
+        CommitOptions, CreateWorktreeTarget, DiffType, FetchOptions, FileHistoryChangedFileSets,
         GitCommitTemplate, GitRepository, GitRepositoryCheckpoint, InitialGraphCommitData,
         LogOrder, LogPage, LogSource, MergeOutcome, PushOptions, Remote, RemoteCommandOutput,
         RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus, Worktree as GitWorktree,
@@ -606,6 +606,7 @@ pub struct RepositoryId(pub u64);
 pub enum AbortableMerge {
     Merge,
     CherryPick,
+    Revert,
 }
 
 fn merge_outcome_to_proto(outcome: MergeOutcome) -> proto::GitMergeResponse {
@@ -1111,6 +1112,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_delete_branch);
         client.add_entity_request_handler(Self::handle_merge);
         client.add_entity_request_handler(Self::handle_cherry_pick);
+        client.add_entity_request_handler(Self::handle_run_commit_operation);
         client.add_entity_request_handler(Self::handle_abort_merge);
         client.add_entity_request_handler(Self::handle_squash_commits);
         client.add_entity_request_handler(Self::handle_git_init);
@@ -4536,6 +4538,30 @@ impl GitStore {
         let outcome = repository_handle
             .update(&mut cx, |repository_handle, _| {
                 repository_handle.cherry_pick(commit)
+            })
+            .await??;
+
+        Ok(merge_outcome_to_proto(outcome))
+    }
+
+    async fn handle_run_commit_operation(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GitRunCommitOperation>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::GitMergeResponse> {
+        use proto::git_run_commit_operation::Operation;
+        let repository_id = RepositoryId::from_proto(envelope.payload.repository_id);
+        let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
+        let operation = match envelope.payload.operation() {
+            Operation::Checkout => CommitOperation::Checkout,
+            Operation::Revert => CommitOperation::Revert,
+            Operation::RebaseOnto => CommitOperation::RebaseOnto,
+        };
+        let commit = envelope.payload.commit;
+
+        let outcome = repository_handle
+            .update(&mut cx, |repository_handle, _| {
+                repository_handle.run_commit_operation(commit, operation)
             })
             .await??;
 
@@ -10389,6 +10415,53 @@ impl Repository {
         )
     }
 
+    pub fn run_commit_operation(
+        &mut self,
+        commit: String,
+        operation: CommitOperation,
+    ) -> oneshot::Receiver<Result<MergeOutcome>> {
+        let id = self.id;
+        let command = match operation {
+            CommitOperation::Checkout => "checkout",
+            CommitOperation::Revert => "revert",
+            CommitOperation::RebaseOnto => "rebase",
+        };
+        self.send_job(
+            "run_commit_operation",
+            Some(format!("git {command} {commit}").into()),
+            move |repo, _cx| async move {
+                match repo {
+                    RepositoryState::Local(LocalRepositoryState {
+                        backend,
+                        environment,
+                        ..
+                    }) => {
+                        backend
+                            .run_commit_operation(commit, operation, environment)
+                            .await
+                    }
+                    RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                        use proto::git_run_commit_operation::Operation;
+                        let operation = match operation {
+                            CommitOperation::Checkout => Operation::Checkout,
+                            CommitOperation::Revert => Operation::Revert,
+                            CommitOperation::RebaseOnto => Operation::RebaseOnto,
+                        };
+                        let response = client
+                            .request(proto::GitRunCommitOperation {
+                                project_id: project_id.0,
+                                repository_id: id.to_proto(),
+                                commit,
+                                operation: operation as i32,
+                            })
+                            .await?;
+                        Ok(merge_outcome_from_proto(response))
+                    }
+                }
+            },
+        )
+    }
+
     pub fn abort_merge(&mut self) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
         self.send_job(
@@ -10455,6 +10528,7 @@ impl Repository {
             .find_map(|heads| match heads.as_slice() {
                 [Some(_), ..] => Some(AbortableMerge::Merge),
                 [None, Some(_), ..] => Some(AbortableMerge::CherryPick),
+                [None, None, _, Some(_), ..] => Some(AbortableMerge::Revert),
                 _ => None,
             })
     }
