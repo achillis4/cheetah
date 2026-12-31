@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Builds the dev channel release bundle and installs it as /Applications/Cheetah Dev.app.
+#
+# Usage: script/deploy-dev-mac [-o] [-j jobs]
+#   -o  Open the app once it is installed.
+#   -j  Parallel build jobs (default 8).
+#
+# bundle-mac -i installs the app and then fails trying to package the DMG from the app it
+# has just moved, so success is judged by whether a newly built app landed in /Applications.
+
+set -uo pipefail
+
+open_after=false
+jobs=8
+while getopts 'oj:h' flag; do
+    case "$flag" in
+        o) open_after=true ;;
+        j) jobs="$OPTARG" ;;
+        *) sed -n '2,6p' "$0"; exit 0 ;;
+    esac
+done
+
+if [[ "$(uname)" != "Darwin" ]]; then
+    echo "This script only runs on macOS." >&2
+    exit 1
+fi
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo_root" || exit 1
+
+channel="$(<crates/wu/RELEASE_CHANNEL)"
+if [[ "$channel" != "dev" ]]; then
+    echo "crates/wu/RELEASE_CHANNEL is '$channel', not 'dev'." >&2
+    exit 1
+fi
+
+app="/Applications/Cheetah Dev.app"
+log_dir="${TMPDIR:-/tmp}/cheetah-deploy"
+mkdir -p "$log_dir"
+log="$log_dir/bundle-$(date +%Y%m%d-%H%M%S).log"
+marker="$log_dir/started"
+touch "$marker"
+
+echo "Building and installing $app (log: $log)"
+start=$(date +%s)
+CARGO_BUILD_JOBS="$jobs" script/bundle-mac -i >"$log" 2>&1
+bundle_status=$?
+minutes=$(( ($(date +%s) - start) / 60 ))
+
+if ! grep -q "Installed application bundle: $app" "$log" \
+    || [[ ! "$app/Contents/MacOS/wu" -nt "$marker" ]]; then
+    echo "Install failed after ${minutes} min (bundle-mac exit $bundle_status). Last lines of the log:" >&2
+    grep -E '^error' "$log" | head -20 >&2
+    tail -20 "$log" >&2
+    exit 1
+fi
+
+if ! codesign --verify --deep "$app" 2>/dev/null; then
+    echo "Installed, but the signature of $app does not verify." >&2
+    exit 1
+fi
+
+echo "Installed $app in ${minutes} min ($(git rev-parse --short HEAD)$(git diff --quiet || echo ' + uncommitted changes'))."
+echo "Restart Cheetah Dev to use it."
+
+if [[ "$open_after" = true ]]; then
+    open "$app"
+fi
