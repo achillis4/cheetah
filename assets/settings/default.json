@@ -688,17 +688,17 @@
     // 1. Show the minimap if the editor's scrollbar is visible:
     //    "auto"
     // 2. Always show the minimap:
-    //    "always"
+    //    "always" (default)
     // 3. Never show the minimap:
-    //    "never" (default)
-    "show": "never",
+    //    "never"
+    "show": "always",
     // Where to show the minimap in the editor.
     // This setting can take two values:
     // 1. Show the minimap on the focused editor only:
-    //    "active_editor" (default)
+    //    "active_editor"
     // 2. Show the minimap on all open editors:
-    //    "all_editors"
-    "display_in": "active_editor",
+    //    "all_editors" (default)
+    "display_in": "all_editors",
     // When to show the minimap thumb.
     // This setting can take two values:
     // 1. Show the minimap thumb if the mouse is over the minimap:

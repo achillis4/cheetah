@@ -450,12 +450,12 @@ pub struct StickyScrollContent {
 pub struct MinimapContent {
     /// When to show the minimap in the editor.
     ///
-    /// Default: never
+    /// Default: always
     pub show: Option<ShowMinimap>,
 
     /// Where to show the minimap in the editor.
     ///
-    /// Default: [`DisplayIn::ActiveEditor`]
+    /// Default: [`DisplayIn::AllEditors`]
     pub display_in: Option<DisplayIn>,
 
     /// When to show the minimap thumb.
@@ -1033,7 +1033,7 @@ pub struct DragAndDropSelectionContent {
 
 /// When to show the minimap in the editor.
 ///
-/// Default: never
+/// Default: always
 #[derive(
     Copy,
     Clone,
