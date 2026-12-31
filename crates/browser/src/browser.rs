@@ -18,7 +18,7 @@ mod page_menu;
 use std::{
     collections::{HashSet, VecDeque},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
 };
 
@@ -42,6 +42,7 @@ use gpui::{
     WeakEntity, Window, actions, anchored, canvas, deferred, size,
 };
 use i18n::t;
+use notifications::status_toast::StatusToast;
 use page_dialog::OpenDialog;
 use project::DirectoryLister;
 use schemars::JsonSchema;
@@ -148,6 +149,54 @@ pub enum BrowserEvent {
     FilesRequested(FileRequest),
     /// The page called `window.close()`.
     CloseRequested,
+    /// The page started downloading a file to `path`.
+    DownloadStarted {
+        path: PathBuf,
+    },
+    /// A download ended, with an error if it failed.
+    DownloadFinished {
+        path: PathBuf,
+        error: Option<String>,
+    },
+}
+
+/// Where a download is saved: the Downloads folder, under the name the server suggested, made
+/// unique so that nothing is overwritten.
+pub fn download_path(suggested_name: &str) -> PathBuf {
+    let directory = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+        .unwrap_or_else(std::env::temp_dir);
+    unique_path_in(&directory, suggested_name)
+}
+
+fn unique_path_in(directory: &Path, suggested_name: &str) -> PathBuf {
+    // The name comes from the server, so keep only its last path component.
+    let name = Path::new(suggested_name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.starts_with('.'))
+        .unwrap_or("download");
+    let path = directory.join(name);
+    if !path.exists() {
+        return path;
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(name);
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str());
+    (1..)
+        .map(|number| {
+            let name = match extension {
+                Some(extension) => format!("{stem} ({number}).{extension}"),
+                None => format!("{stem} ({number})"),
+            };
+            directory.join(name)
+        })
+        .find(|path| !path.exists())
+        .unwrap_or(path)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -541,6 +590,12 @@ fn open_requested_page(
     });
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// Turns what was typed in the address bar into a URL.
 pub fn url_from_input(input: &str) -> String {
     let input = input.trim();
@@ -916,6 +971,31 @@ impl BrowserView {
                 self.crash = Some(reason.into());
             }
             BrowserEvent::CloseRequested => cx.emit(BrowserViewEvent::Closed),
+            BrowserEvent::DownloadStarted { path } => {
+                let name = file_name(&path);
+                self.show_toast(t!("Downloading {name}…", name = name), None, None, cx);
+            }
+            BrowserEvent::DownloadFinished { path, error } => {
+                let name = file_name(&path);
+                match error {
+                    None => self.show_toast(
+                        t!("Downloaded {name}", name = name),
+                        Some(IconName::Check),
+                        Some(path),
+                        cx,
+                    ),
+                    Some(error) => self.show_toast(
+                        t!(
+                            "Couldn't download {name}: {error}",
+                            name = name,
+                            error = error
+                        ),
+                        Some(IconName::XCircle),
+                        None,
+                        cx,
+                    ),
+                }
+            }
             BrowserEvent::LoadFailed { url, description } => {
                 self.loading = false;
                 let url = if url.is_empty() {
@@ -1076,6 +1156,28 @@ impl BrowserView {
             self.focus_dialog(window, cx);
         }
         cx.notify();
+    }
+
+    /// Reports a download in the status bar, with a button that shows `reveal` in Finder.
+    fn show_toast(
+        &self,
+        message: SharedString,
+        icon: Option<IconName>,
+        reveal: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let toast = StatusToast::new(message, cx, |mut toast, _| {
+            if let Some(icon) = icon {
+                toast = toast.icon(Icon::new(icon).size(IconSize::Small).color(Color::Muted));
+            }
+            if let Some(path) = reveal {
+                toast = toast.action(t!("Show in Finder"), move |_, cx| cx.reveal_path(&path));
+            }
+            toast.dismiss_button(true)
+        });
+        self.workspace
+            .update(cx, |workspace, cx| workspace.toggle_status_toast(toast, cx))
+            .ok();
     }
 
     fn focus_dialog(&self, window: &mut Window, cx: &mut App) {
@@ -2639,6 +2741,30 @@ mod tests {
                     .is_hidden(&Open)
             );
         });
+    }
+
+    #[test]
+    fn test_unique_download_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path();
+        assert_eq!(
+            unique_path_in(directory, "report.pdf"),
+            directory.join("report.pdf")
+        );
+        std::fs::write(directory.join("report.pdf"), "").unwrap();
+        std::fs::write(directory.join("report (1).pdf"), "").unwrap();
+        assert_eq!(
+            unique_path_in(directory, "report.pdf"),
+            directory.join("report (2).pdf")
+        );
+        assert_eq!(
+            unique_path_in(directory, "../../etc/passwd"),
+            directory.join("passwd")
+        );
+        assert_eq!(
+            unique_path_in(directory, ".zshrc"),
+            directory.join("download")
+        );
     }
 
     #[test]

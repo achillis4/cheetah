@@ -2,20 +2,27 @@
 //! popups and, later, dialogs, uploads, downloads and logins. It turns those into the browser
 //! crate's events and requests.
 
+use std::{cell::RefCell, path::PathBuf};
+
 use block2::DynBlock;
 use browser::{BrowserEvent, BrowserRequest, EngineChannels, EnginePage};
 use futures::channel::oneshot;
 use gpui::ForegroundExecutor;
 use objc2::{
-    DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
-    runtime::Bool,
+    DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::Retained,
+    runtime::{Bool, ProtocolObject},
 };
 use objc2_app_kit::NSEventModifierFlags;
-use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL,
+    NSURLResponse,
+};
 use objc2_web_kit::{
-    WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
-    WKNavigationType, WKOpenPanelParameters, WKUIDelegate, WKWebView, WKWebViewConfiguration,
-    WKWindowFeatures,
+    WKDownload, WKDownloadDelegate, WKFrameInfo, WKNavigation, WKNavigationAction,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKUIDelegate, WKWebView,
+    WKWebViewConfiguration, WKWindowFeatures,
 };
 
 use crate::macos::{EngineContext, WebKitEngine};
@@ -31,6 +38,8 @@ const MIDDLE_BUTTON: isize = 2;
 pub struct DelegateIvars {
     channels: EngineChannels,
     context: EngineContext,
+    /// Downloads in progress, with where each is saved.
+    downloads: RefCell<Vec<(Retained<WKDownload>, PathBuf)>>,
 }
 
 define_class!(
@@ -51,6 +60,11 @@ define_class!(
             action: &WKNavigationAction,
             decision_handler: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
+            // SAFETY: a getter on the action WebKit passed, on the main thread.
+            if unsafe { action.shouldPerformDownload() } {
+                decision_handler.call((WKNavigationActionPolicy::Download,));
+                return;
+            }
             // SAFETY: getters on the action WebKit passed, on the main thread.
             let new_tab_url = unsafe {
                 let in_main_frame = action
@@ -73,6 +87,44 @@ define_class!(
                 }
                 None => decision_handler.call((WKNavigationActionPolicy::Allow,)),
             }
+        }
+
+        /// Responses the page can't show, or that the server marked as attachments, are saved.
+        #[unsafe(method(webView:decidePolicyForNavigationResponse:decisionHandler:))]
+        fn decide_policy_for_navigation_response(
+            &self,
+            _web_view: &WKWebView,
+            response: &WKNavigationResponse,
+            decision_handler: &DynBlock<dyn Fn(WKNavigationResponsePolicy)>,
+        ) {
+            // SAFETY: getters on the response WebKit passed, on the main thread.
+            let download =
+                unsafe { !response.canShowMIMEType() || is_attachment(&response.response()) };
+            decision_handler.call((if download {
+                WKNavigationResponsePolicy::Download
+            } else {
+                WKNavigationResponsePolicy::Allow
+            },));
+        }
+
+        #[unsafe(method(webView:navigationAction:didBecomeDownload:))]
+        fn navigation_action_did_become_download(
+            &self,
+            _web_view: &WKWebView,
+            _action: &WKNavigationAction,
+            download: &WKDownload,
+        ) {
+            self.adopt_download(download);
+        }
+
+        #[unsafe(method(webView:navigationResponse:didBecomeDownload:))]
+        fn navigation_response_did_become_download(
+            &self,
+            _web_view: &WKWebView,
+            _response: &WKNavigationResponse,
+            download: &WKDownload,
+        ) {
+            self.adopt_download(download);
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
@@ -100,6 +152,41 @@ define_class!(
             self.send(BrowserEvent::Crashed(
                 "The page's process stopped, perhaps because it ran out of memory.".into(),
             ));
+        }
+    }
+
+    unsafe impl WKDownloadDelegate for PageDelegate {
+        #[unsafe(method(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:))]
+        fn decide_destination(
+            &self,
+            download: &WKDownload,
+            _response: &NSURLResponse,
+            suggested_filename: &NSString,
+            completion_handler: &DynBlock<dyn Fn(*mut NSURL)>,
+        ) {
+            let path = browser::download_path(&suggested_filename.to_string());
+            self.ivars()
+                .downloads
+                .borrow_mut()
+                .push((Retained::from(download), path.clone()));
+            self.send(BrowserEvent::DownloadStarted { path: path.clone() });
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            completion_handler.call((Retained::as_ptr(&url).cast_mut(),));
+        }
+
+        #[unsafe(method(downloadDidFinish:))]
+        fn download_did_finish(&self, download: &WKDownload) {
+            self.finish_download(download, None);
+        }
+
+        #[unsafe(method(download:didFailWithError:resumeData:))]
+        fn download_did_fail(
+            &self,
+            download: &WKDownload,
+            error: &NSError,
+            _resume_data: Option<&NSData>,
+        ) {
+            self.finish_download(download, Some(error.localizedDescription().to_string()));
         }
     }
 
@@ -252,6 +339,22 @@ define_class!(
     }
 );
 
+/// Whether the server asked for the response to be saved instead of shown.
+fn is_attachment(response: &NSURLResponse) -> bool {
+    response
+        .downcast_ref::<NSHTTPURLResponse>()
+        .and_then(|response| {
+            response.valueForHTTPHeaderField(&NSString::from_str("Content-Disposition"))
+        })
+        .is_some_and(|disposition| {
+            disposition
+                .to_string()
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("attachment")
+        })
+}
+
 /// Calls a completion handler with the item's answer once it comes, or with `default` if the
 /// request is dropped unanswered, as when its tab closes. WebKit raises an exception for a
 /// completion handler that is released without being called.
@@ -295,9 +398,32 @@ impl PageDelegate {
         context: EngineContext,
         main_thread: MainThreadMarker,
     ) -> Retained<Self> {
-        let this = Self::alloc(main_thread).set_ivars(DelegateIvars { channels, context });
+        let this = Self::alloc(main_thread).set_ivars(DelegateIvars {
+            channels,
+            context,
+            downloads: RefCell::default(),
+        });
         // SAFETY: `NSObject`'s designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn adopt_download(&self, download: &WKDownload) {
+        // SAFETY: the download keeps a weak reference to its delegate, which the engine
+        // keeps alive.
+        unsafe { download.setDelegate(Some(ProtocolObject::from_ref(self))) };
+    }
+
+    fn finish_download(&self, download: &WKDownload, error: Option<String>) {
+        let mut downloads = self.ivars().downloads.borrow_mut();
+        let Some(index) = downloads
+            .iter()
+            .position(|(candidate, _)| std::ptr::eq(&**candidate, download))
+        else {
+            return;
+        };
+        let (_, path) = downloads.remove(index);
+        drop(downloads);
+        self.send(BrowserEvent::DownloadFinished { path, error });
     }
 
     fn executor(&self) -> &ForegroundExecutor {
