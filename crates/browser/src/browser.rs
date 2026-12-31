@@ -20,6 +20,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
+    time::Duration,
 };
 
 pub use downloads::{Download, DownloadState};
@@ -47,7 +48,9 @@ use page_dialog::OpenDialog;
 use project::DirectoryLister;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use settings::{BrowserColorScheme, BrowserLinks, RegisterSetting, Settings, SettingsStore};
+use settings::{
+    BrowserAutoReload, BrowserColorScheme, BrowserLinks, RegisterSetting, Settings, SettingsStore,
+};
 use ui::{
     ContextMenu, Headline, HeadlineSize, IconButton, IconName, PopoverMenu, Tooltip, prelude::*,
 };
@@ -77,6 +80,8 @@ actions!(
         HardReload,
         /// Opens the page in the system's default browser.
         OpenInDefaultBrowser,
+        /// Turns reloading the page when files change on or off for this tab.
+        ToggleAutoReload,
         /// Moves focus to the address bar.
         FocusAddressBar,
         /// Finds text in the page.
@@ -529,6 +534,7 @@ pub struct BrowserSettings {
     pub default_zoom: f32,
     pub color_scheme: BrowserColorScheme,
     pub search_url: String,
+    pub auto_reload: BrowserAutoReload,
 }
 
 const DEFAULT_SEARCH_URL: &str = "https://duckduckgo.com/?q={query}";
@@ -545,8 +551,26 @@ impl Settings for BrowserSettings {
                 .search_url
                 .filter(|url| url.contains("{query}"))
                 .unwrap_or_else(|| DEFAULT_SEARCH_URL.to_string()),
+            auto_reload: browser.auto_reload.unwrap_or_default(),
         }
     }
+}
+
+/// How long file changes have to stop for before an automatic reload.
+const AUTO_RELOAD_DELAY: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ReloadTrigger {
+    /// A change in the folder of a page opened from a file.
+    Folder(PathBuf),
+    /// A change in the project, for a page served from this computer.
+    ProjectFiles,
+}
+
+/// Kept for as long as the page should reload.
+enum AutoReloadWatch {
+    Folder { _watch: Task<()> },
+    Project { _subscription: Subscription },
 }
 
 fn same_origin(a: &str, b: &str) -> bool {
@@ -904,6 +928,10 @@ pub struct BrowserView {
     dark_mode: Option<bool>,
     favicon: Option<SharedUri>,
     _favicon_task: Task<()>,
+    /// This tab's choice of reloading when files change, over the `auto_reload` setting.
+    auto_reload_override: Option<bool>,
+    auto_reload: Option<(ReloadTrigger, AutoReloadWatch)>,
+    pending_reload: Task<()>,
     /// A restored tab's address, loaded when the tab is first shown so that restoring many
     /// tabs doesn't start a page process for each.
     deferred_url: Option<String>,
@@ -985,6 +1013,7 @@ impl BrowserView {
                 }
             }),
             cx.observe_global::<SettingsStore>(Self::update_dark_mode),
+            cx.observe_global::<SettingsStore>(Self::update_auto_reload),
             cx.observe_global::<theme::GlobalTheme>(Self::update_dark_mode),
         ];
 
@@ -1023,6 +1052,9 @@ impl BrowserView {
             dark_mode,
             favicon: None,
             _favicon_task: Task::ready(()),
+            auto_reload_override: None,
+            auto_reload: None,
+            pending_reload: Task::ready(()),
             deferred_url: None,
             _event_task: event_task,
             _request_task: request_task,
@@ -1156,6 +1188,9 @@ impl BrowserView {
             engine.navigate(&url);
             engine.focus(window);
         }
+        // Deferred, since a new tab navigates while the workspace that owns the project is
+        // being updated.
+        cx.defer_in(window, |this, _, cx| this.update_auto_reload(cx));
         cx.notify();
     }
 
@@ -1171,6 +1206,7 @@ impl BrowserView {
                     self._favicon_task = Task::ready(());
                 }
                 self.show_url(url, window, cx);
+                self.update_auto_reload(cx);
             }
             BrowserEvent::LoadProgress(progress) => self.progress = progress.clamp(0., 1.),
             BrowserEvent::LoadingChanged(loading) => {
@@ -1737,6 +1773,103 @@ impl BrowserView {
         });
     }
 
+    /// What makes the page reload, if it should reload when files change.
+    fn reload_trigger(&self, cx: &App) -> Option<ReloadTrigger> {
+        let url = url::Url::parse(&self.url).ok()?;
+        let from_file = url.scheme() == "file";
+        let from_this_computer = is_local_page(&self.url);
+        let by_default = match BrowserSettings::get_global(cx).auto_reload {
+            BrowserAutoReload::Off => false,
+            BrowserAutoReload::Files => from_file,
+            BrowserAutoReload::FilesAndLocalhost => from_file || from_this_computer,
+        };
+        if !(from_file || from_this_computer) || !self.auto_reload_override.unwrap_or(by_default) {
+            return None;
+        }
+        if from_file {
+            let path = url.to_file_path().ok()?;
+            Some(ReloadTrigger::Folder(path.parent()?.to_path_buf()))
+        } else {
+            Some(ReloadTrigger::ProjectFiles)
+        }
+    }
+
+    fn update_auto_reload(&mut self, cx: &mut Context<Self>) {
+        let trigger = self.reload_trigger(cx);
+        if trigger.as_ref() == self.auto_reload.as_ref().map(|(trigger, _)| trigger) {
+            return;
+        }
+        self.pending_reload = Task::ready(());
+        self.auto_reload = None;
+        let Some(trigger) = trigger else {
+            return;
+        };
+        let Some(project) = self
+            .workspace
+            .upgrade()
+            .map(|workspace| workspace.read(cx).project().clone())
+        else {
+            return;
+        };
+        let watch = match &trigger {
+            ReloadTrigger::Folder(folder) => {
+                let fs = project.read(cx).fs().clone();
+                let folder = folder.clone();
+                let watch = cx.spawn(async move |this, cx| {
+                    let (mut events, _watcher) = fs.watch(&folder, AUTO_RELOAD_DELAY).await;
+                    while events.next().await.is_some() {
+                        if this
+                            .update(cx, |this, cx| this.schedule_reload(cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                AutoReloadWatch::Folder { _watch: watch }
+            }
+            ReloadTrigger::ProjectFiles => {
+                let subscription = cx.subscribe(&project, |this, _, event, cx| {
+                    if let project::Event::WorktreeUpdatedEntries(..) = event {
+                        this.schedule_reload(cx);
+                    }
+                });
+                AutoReloadWatch::Project {
+                    _subscription: subscription,
+                }
+            }
+        };
+        self.auto_reload = Some((trigger, watch));
+    }
+
+    /// Reloads once changes stop for a moment, so that saving several files reloads once.
+    fn schedule_reload(&mut self, cx: &mut Context<Self>) {
+        self.pending_reload = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTO_RELOAD_DELAY).await;
+            this.update(cx, |this, cx| {
+                if this.crash.is_some() {
+                    return;
+                }
+                let failed_url = this.load_error.as_ref().map(|error| error.url.clone());
+                if let Some(engine) = this.engine.as_mut() {
+                    match failed_url {
+                        Some(url) => engine.navigate(&url),
+                        None => engine.reload(),
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    fn toggle_auto_reload(&mut self, _: &ToggleAutoReload, _: &mut Window, cx: &mut Context<Self>) {
+        let enabled = self.auto_reload.is_some();
+        self.auto_reload_override = Some(!enabled);
+        self.update_auto_reload(cx);
+        cx.notify();
+    }
+
     fn update_dark_mode(&mut self, cx: &mut Context<Self>) {
         let dark_mode = dark_mode(cx);
         if dark_mode != self.dark_mode {
@@ -1900,6 +2033,7 @@ impl BrowserView {
 
     fn render_menu(&self) -> impl IntoElement {
         let focus_handle = self.focus_handle.clone();
+        let auto_reload = self.auto_reload.is_some();
         PopoverMenu::new("browser-menu")
             .trigger(
                 IconButton::new("browser-menu-button", IconName::Ellipsis)
@@ -1913,6 +2047,13 @@ impl BrowserView {
                         .action(
                             t!("Open in Default Browser"),
                             Box::new(OpenInDefaultBrowser),
+                        )
+                        .toggleable_entry(
+                            t!("Reload When Files Change"),
+                            auto_reload,
+                            IconPosition::Start,
+                            Some(Box::new(ToggleAutoReload)),
+                            |window, cx| window.dispatch_action(Box::new(ToggleAutoReload), cx),
                         )
                         .separator()
                         .action(t!("Zoom In"), Box::new(ZoomIn))
@@ -2065,6 +2206,7 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::find_next))
             .on_action(cx.listener(Self::find_previous))
             .on_action(cx.listener(Self::hard_reload))
+            .on_action(cx.listener(Self::toggle_auto_reload))
             .on_action(cx.listener(Self::open_in_default_browser))
             .on_action(
                 cx.listener(|this, action, window, cx| this.focus_address_bar(action, window, cx)),
@@ -3681,6 +3823,47 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(log.borrow().focus_count, before + 1);
+    }
+
+    #[gpui::test]
+    async fn test_pages_from_files_reload_when_files_change(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let fs = workspace.read_with(cx, |workspace, cx| {
+            workspace.project().read(cx).fs().as_fake()
+        });
+        fs.insert_tree(
+            "/site",
+            serde_json::json!({"index.html": "<p>hi</p>", "style.css": ""}),
+        )
+        .await;
+        let view = open_page("/site/index.html", &workspace, cx);
+        cx.run_until_parked();
+        take_calls(&log);
+
+        fs.insert_file("/site/style.css", b"p { color: red }".to_vec())
+            .await;
+        fs.insert_file("/site/index.html", b"<p>hello</p>".to_vec())
+            .await;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(take_calls(&log), ["reload"], "several changes reload once");
+
+        view.update_in(cx, |view, window, cx| {
+            view.toggle_auto_reload(&ToggleAutoReload, window, cx)
+        });
+        fs.insert_file("/site/style.css", b"".to_vec()).await;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(take_calls(&log), Vec::<String>::new());
+
+        let localhost = open_page("http://localhost:3000/", &workspace, cx);
+        localhost.read_with(cx, |view, _| {
+            assert!(
+                view.auto_reload.is_none(),
+                "dev servers reload their own pages unless asked"
+            )
+        });
     }
 
     #[gpui::test]

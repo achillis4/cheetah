@@ -1248,6 +1248,7 @@ dependencies = [
  "db",
  "dirs",
  "editor",
+ "fs",
  "futures",
  "gpui",
  "i18n",

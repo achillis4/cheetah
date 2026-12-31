@@ -1,1 +1,7 @@
-{}
+{
+  "No pages.": "不重新加载任何页面。",
+  "Pages opened from files, and pages served from this computer when a file in the\nproject changes.": "从文件打开的页面，以及当项目中的文件更改时由本机提供的页面。",
+  "Pages opened from files, when a file in their folder changes.": "从文件打开的页面，在其所在文件夹中的文件更改时重新加载。",
+  "Which pages reload when files change.": "文件更改时重新加载哪些页面。",
+  "Which pages reload when files change: those opened from files, or also those served from\nthis computer. A page reloads when a file is saved, which can be before a build finishes,\nso a development server's own live reload is the better choice where it has one. Each\ntab can turn it on or off from its menu.\n\nDefault: files": "文件更改时重新加载哪些页面：从文件打开的页面，或者也包括由本机提供的页面。页面在文件保存时重新加载，这可能早于构建完成，因此若开发服务器有自己的实时重新加载，应优先使用它。每个标签页都可以从其菜单中开启或关闭此功能。\n\n默认值：files"
+}

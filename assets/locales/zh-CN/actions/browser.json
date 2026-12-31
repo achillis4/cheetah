@@ -1,1 +1,6 @@
-{}
+{
+  "browser::ToggleAutoReload": {
+    "name": "切换自动重新加载",
+    "description": "为此标签页开启或关闭文件更改时重新加载页面。"
+  }
+}

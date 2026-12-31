@@ -175,6 +175,12 @@
     // The address searched when what is typed in the address bar isn't one, with `{query}`
     // where the search terms go.
     "search_url": "https://duckduckgo.com/?q={query}",
+    // Which pages reload when files change: "off", "files" (pages opened from files, when a
+    // file in their folder changes) or "files_and_localhost" (also pages served from this
+    // computer, when a file in the project changes). A development server's own live reload
+    // keeps a page's state and is the better choice where it has one. Each tab can turn it on
+    // or off from its menu.
+    "auto_reload": "files",
   },
   // Image viewer settings
   "image_viewer": {

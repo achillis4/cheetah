@@ -1509,6 +1509,39 @@ pub struct BrowserSettingsContent {
     ///
     /// Default: "https://duckduckgo.com/?q={query}"
     pub search_url: Option<String>,
+    /// Which pages reload when files change: those opened from files, or also those served from
+    /// this computer. A page reloads when a file is saved, which can be before a build finishes,
+    /// so a development server's own live reload is the better choice where it has one. Each
+    /// tab can turn it on or off from its menu.
+    ///
+    /// Default: files
+    pub auto_reload: Option<BrowserAutoReload>,
+}
+
+/// Which pages reload when files change.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserAutoReload {
+    /// No pages.
+    Off,
+    /// Pages opened from files, when a file in their folder changes.
+    #[default]
+    Files,
+    /// Pages opened from files, and pages served from this computer when a file in the
+    /// project changes.
+    FilesAndLocalhost,
 }
 
 /// Whether pages are shown in their light or dark style.
