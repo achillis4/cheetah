@@ -10629,6 +10629,43 @@ pub fn remote_workspace_position_from_db(
     })
 }
 
+/// Opens a link like [`open_link`] from code that has no window at hand, in the active
+/// workspace window or else the most recent one.
+pub fn open_link_in_active_window(url: &str, cx: &mut App) {
+    let window = cx
+        .active_window()
+        .and_then(|window| window.downcast::<MultiWorkspace>())
+        .or_else(|| {
+            cx.window_stack()
+                .into_iter()
+                .flatten()
+                .find_map(|window| window.downcast::<MultiWorkspace>())
+        })
+        .or_else(|| {
+            cx.windows()
+                .into_iter()
+                .find_map(|window| window.downcast::<MultiWorkspace>())
+        });
+    let Some(window) = window else {
+        cx.open_url(url);
+        return;
+    };
+    let url = url.to_owned();
+    // Deferred, since callers are often inside an update of an entity the opener may need.
+    // Not through the handle's `update`, which would hold the root view the opener reads.
+    cx.defer(move |cx| {
+        cx.update_window(window.into(), |_, window, cx| {
+            let opener = cx.try_global::<GlobalLinkOpener>().map(|opener| opener.0);
+            if opener.is_some_and(|open| open(&url, window, cx)) {
+                window.activate_window();
+            } else {
+                cx.open_url(&url);
+            }
+        })
+        .log_err();
+    });
+}
+
 pub fn with_active_or_new_workspace(
     cx: &mut App,
     f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send + 'static,

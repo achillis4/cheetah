@@ -668,12 +668,7 @@ fn open(
 }
 
 fn open_link(url: &str, window: &mut Window, cx: &mut App) -> bool {
-    let opens_here = match BrowserSettings::get_global(cx).open_links {
-        BrowserLinks::Never => false,
-        BrowserLinks::Local => is_local_page(url),
-        BrowserLinks::Always => is_web_page(url),
-    };
-    if !opens_here || !is_enabled(cx) {
+    if !opens_here(url, cx) {
         return false;
     }
     let Some(workspace) = Workspace::for_window(window, cx) else {
@@ -682,7 +677,9 @@ fn open_link(url: &str, window: &mut Window, cx: &mut App) -> bool {
     let url = url.to_string();
     // The link may have been followed while the workspace is being updated.
     window.defer(cx, move |window, cx| {
-        workspace.update(cx, |workspace, cx| open(workspace, Some(url), window, cx));
+        workspace.update(cx, |workspace, cx| {
+            open_or_activate(workspace, &url, window, cx)
+        });
     });
     true
 }
@@ -700,6 +697,41 @@ fn is_local_page(url: &str) -> bool {
             Some(url::Host::Ipv6(address)) => address.is_loopback() || address.is_unspecified(),
             None => false,
         })
+}
+
+/// Whether a link opens in a browser tab rather than in the system's browser.
+fn opens_here(url: &str, cx: &App) -> bool {
+    is_enabled(cx)
+        && match BrowserSettings::get_global(cx).open_links {
+            BrowserLinks::Never => false,
+            BrowserLinks::Local => is_local_page(url),
+            BrowserLinks::Always => is_web_page(url),
+        }
+}
+
+/// Shows the tab already showing `url` in the workspace, so that opening a link again doesn't
+/// add another tab, or else opens one.
+fn open_or_activate(
+    workspace: &mut Workspace,
+    url: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let existing = workspace
+        .items_of_type::<BrowserView>(cx)
+        .find(|view| same_url(&view.read(cx).url, url));
+    let activated =
+        existing.is_some_and(|view| workspace.activate_item(&view, true, true, window, cx));
+    if !activated {
+        open(workspace, Some(url.to_string()), window, cx);
+    }
+}
+
+fn same_url(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 /// Opens a page that `opener` asked for in a tab next to it.
@@ -3582,6 +3614,49 @@ mod tests {
                     .is_hidden(&Open)
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_localhost_links_open_in_a_browser_tab(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let browser_tabs = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.items_of_type::<BrowserView>(cx).count()
+            })
+        };
+
+        let open_links = |links, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.browser.get_or_insert_default().open_links = Some(links);
+                    });
+                });
+            });
+        };
+        open_links(BrowserLinks::Local, cx);
+
+        cx.update(|_, cx| workspace::open_link_in_active_window("http://localhost:3000/", cx));
+        cx.run_until_parked();
+        assert_eq!(browser_tabs(cx), 1);
+        assert!(take_calls(&log).contains(&"navigate http://localhost:3000/".to_string()));
+
+        cx.update(|_, cx| workspace::open_link_in_active_window("http://localhost:3000", cx));
+        cx.update(|_, cx| workspace::open_link_in_active_window("http://127.0.0.1:8080/", cx));
+        cx.run_until_parked();
+        assert_eq!(browser_tabs(cx), 2);
+
+        cx.update(|_, cx| workspace::open_link_in_active_window("https://example.com/", cx));
+        cx.run_until_parked();
+        assert_eq!(browser_tabs(cx), 2);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/"));
+
+        open_links(BrowserLinks::Never, cx);
+        cx.update(|_, cx| workspace::open_link_in_active_window("http://localhost:4000/", cx));
+        cx.run_until_parked();
+        assert_eq!(browser_tabs(cx), 2);
+        assert_eq!(cx.opened_url().as_deref(), Some("http://localhost:4000/"));
     }
 
     #[gpui::test]
