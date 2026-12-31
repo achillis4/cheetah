@@ -105,6 +105,11 @@ pub enum BrowserInput {
 
 /// One page, driven by an engine.
 pub trait BrowserEngine {
+    /// Whether the engine can still show pages. The item replaces one that can't when the user
+    /// reloads the page or opens another.
+    fn is_running(&self) -> bool {
+        true
+    }
     fn navigate(&mut self, url: &str);
     fn go_back(&mut self);
     fn go_forward(&mut self);
@@ -244,31 +249,7 @@ impl BrowserView {
             editor
         });
 
-        let (events, mut event_stream) = mpsc::unbounded();
-        let (engine, engine_error) = match cx.try_global::<GlobalEngineProvider>() {
-            Some(provider) => {
-                let provider = provider.0.clone();
-                match provider.create(events, window, cx) {
-                    Ok(engine) => (Some(engine), None),
-                    Err(error) => {
-                        log::error!("could not start the {} engine: {error:#}", provider.name());
-                        (None, Some(SharedString::from(format!("{error:#}"))))
-                    }
-                }
-            }
-            None => (None, Some(t!("This build has no browser engine."))),
-        };
-
-        let event_task = cx.spawn_in(window, async move |this, cx| {
-            while let Some(event) = event_stream.next().await {
-                if this
-                    .update_in(cx, |this, window, cx| this.handle_event(event, window, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
+        let (engine, engine_error, event_task) = Self::start_engine(window, cx);
 
         let subscriptions = vec![
             cx.on_blur(&focus_handle, window, |this, _, _| {
@@ -309,6 +290,60 @@ impl BrowserView {
         this
     }
 
+    fn start_engine(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Option<Box<dyn BrowserEngine>>,
+        Option<SharedString>,
+        Task<()>,
+    ) {
+        let (events, mut event_stream) = mpsc::unbounded();
+        let (engine, engine_error) = match cx.try_global::<GlobalEngineProvider>() {
+            Some(provider) => {
+                let provider = provider.0.clone();
+                match provider.create(events, window, cx) {
+                    Ok(engine) => (Some(engine), None),
+                    Err(error) => {
+                        log::error!("could not start the {} engine: {error:#}", provider.name());
+                        (None, Some(SharedString::from(format!("{error:#}"))))
+                    }
+                }
+            }
+            None => (None, Some(t!("This build has no browser engine."))),
+        };
+
+        let event_task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = event_stream.next().await {
+                if this
+                    .update_in(cx, |this, window, cx| this.handle_event(event, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        (engine, engine_error, event_task)
+    }
+
+    /// Replaces an engine that stopped or never started. The new one has no page yet.
+    fn restart_stopped_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.is_running())
+        {
+            return false;
+        }
+        (self.engine, self.engine_error, self._event_task) = Self::start_engine(window, cx);
+        self.loading = false;
+        self.can_go_back = false;
+        self.can_go_forward = false;
+        self.content_bounds = None;
+        self.shown = false;
+        true
+    }
+
     pub fn url(&self) -> &SharedString {
         &self.url
     }
@@ -318,6 +353,7 @@ impl BrowserView {
     }
 
     pub fn navigate(&mut self, input: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.restart_stopped_engine(window, cx);
         let url = url_from_input(input);
         self.url = url.clone().into();
         self.crash = None;
@@ -380,8 +416,17 @@ impl BrowserView {
         }
     }
 
-    fn reload(&mut self, _: &Reload, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(engine) = self.engine.as_mut() {
+    fn reload(&mut self, _: &Reload, window: &mut Window, cx: &mut Context<Self>) {
+        self.crash = None;
+        cx.notify();
+        if self.restart_stopped_engine(window, cx) {
+            if !self.url.is_empty()
+                && let Some(engine) = self.engine.as_mut()
+            {
+                engine.navigate(&self.url);
+                engine.focus(window);
+            }
+        } else if let Some(engine) = self.engine.as_mut() {
             if self.loading {
                 engine.stop();
             } else {
@@ -675,12 +720,16 @@ mod tests {
     #[derive(Default)]
     struct EngineLog {
         calls: Vec<String>,
+        stopped: bool,
         events: Option<mpsc::UnboundedSender<BrowserEvent>>,
     }
 
     struct FakeEngine(Rc<RefCell<EngineLog>>);
 
     impl BrowserEngine for FakeEngine {
+        fn is_running(&self) -> bool {
+            !self.0.borrow().stopped
+        }
         fn navigate(&mut self, url: &str) {
             self.0.borrow_mut().calls.push(format!("navigate {url}"));
         }
@@ -726,7 +775,10 @@ mod tests {
             _: &mut Window,
             _: &mut App,
         ) -> Result<Box<dyn BrowserEngine>> {
-            self.0.borrow_mut().events = Some(events);
+            let mut log = self.0.borrow_mut();
+            log.events = Some(events);
+            log.stopped = false;
+            drop(log);
             Ok(Box::new(FakeEngine(self.0.clone())))
         }
     }
@@ -805,6 +857,38 @@ mod tests {
             Vec::<String>::new(),
             "the address bar's keys stay out of the page"
         );
+
+        let crash = |stopped| {
+            let mut log = log.borrow_mut();
+            log.stopped = stopped;
+            let events = log.events.as_ref().unwrap();
+            events
+                .unbounded_send(BrowserEvent::Crashed("It stopped.".into()))
+                .unwrap();
+        };
+        crash(false);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.crash.is_some());
+            view.reload(&Reload, window, cx);
+            assert!(view.crash.is_none());
+        });
+        cx.run_until_parked();
+        assert_eq!(take_calls(&log), ["reload"]);
+
+        crash(true);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| view.reload(&Reload, window, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            take_calls(&log),
+            ["navigate https://example.com", "bounds", "visible true"],
+            "a new engine shows the page again"
+        );
+        view.read_with(cx, |view, _| {
+            assert!(view.crash.is_none());
+            assert!(!view.can_go_back, "the history went with the old engine");
+        });
 
         workspace.update_in(cx, |workspace, window, cx| {
             open(workspace, None, window, cx)

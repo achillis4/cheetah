@@ -396,6 +396,10 @@ impl ChromiumEngine {
 }
 
 impl BrowserEngine for ChromiumEngine {
+    fn is_running(&self) -> bool {
+        self.host.running.load(Ordering::Acquire)
+    }
+
     fn navigate(&mut self, url: &str) {
         self.send(HostCommand::Navigate {
             url: url.to_string(),
