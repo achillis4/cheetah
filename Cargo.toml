@@ -12,6 +12,7 @@ members = [
     "crates/benchmarks",
     "crates/breadcrumbs",
     "crates/browser",
+    "crates/browser_servo",
     "crates/buffer_diff",
     "crates/call_hierarchy",
     "crates/cli",
@@ -214,6 +215,7 @@ auto_update = { path = "crates/auto_update" }
 auto_update_ui = { path = "crates/auto_update_ui" }
 breadcrumbs = { path = "crates/breadcrumbs" }
 browser = { path = "crates/browser" }
+browser_servo = { path = "crates/browser_servo" }
 buffer_diff = { path = "crates/buffer_diff" }
 call_hierarchy = { path = "crates/call_hierarchy" }
 cli = { path = "crates/cli" }

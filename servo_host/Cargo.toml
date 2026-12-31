@@ -1,0 +1,31 @@
+# The Servo engine for Cheetah's built-in browser, run as its own process. It is a separate
+# workspace so that Servo's dependency tree and build stay out of Cheetah's: `script/build-servo-host`
+# builds it, and updating Servo is changing the version below.
+[package]
+name = "cheetah-servo-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "cheetah-servo-host"
+path = "src/main.rs"
+
+[dependencies]
+servo = "0.9.0"
+anyhow = "1.0"
+euclid = "0.22"
+log = "0.4"
+env_logger = "0.11"
+memmap2 = "0.9.10"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+url = "2.5"
+winit = "0.30.13"
+
+[workspace]
+
+[profile.release]
+debug = "line-tables-only"

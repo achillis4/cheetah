@@ -1265,6 +1265,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser_servo"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "browser",
+ "core-foundation",
+ "core-video",
+ "futures",
+ "gpui",
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bstr"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -16711,6 +16726,7 @@ dependencies = [
  "auto_update_ui",
  "breadcrumbs",
  "browser",
+ "browser_servo",
  "call_hierarchy",
  "chrono",
  "clap",

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Builds the Servo engine of the built-in browser, servo_host/, a separate Cargo workspace.
+# Its output, servo_host/target.noindex/release/cheetah-servo-host, is found by browser_servo
+# when running from the repository; bundles copy it next to the Cheetah executable.
+#
+# To update Servo, change the `servo` version in servo_host/Cargo.toml and run this again.
+set -euo pipefail
+cd "$(dirname "$0")/../servo_host"
+CARGO_TARGET_DIR="$PWD/target.noindex" cargo build --release "$@"
+echo "built $PWD/target.noindex/release/cheetah-servo-host"
