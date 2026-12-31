@@ -62,6 +62,17 @@ mod macos {
         progress: u8,
         can_go_back: bool,
         can_go_forward: bool,
+        focused: bool,
+    }
+
+    /// Whether the keyboard goes to the page: AppKit makes the web view, or one of its subviews,
+    /// first responder when it is clicked.
+    fn page_has_focus(webview: &WKWebView) -> bool {
+        webview
+            .window()
+            .and_then(|window| window.firstResponder())
+            .and_then(|responder| responder.downcast::<NSView>().ok())
+            .is_some_and(|view| view.isDescendantOf(webview))
     }
 
     impl PageState {
@@ -82,6 +93,7 @@ mod macos {
                     progress: (webview.estimatedProgress() * 100.) as u8,
                     can_go_back: webview.canGoBack(),
                     can_go_forward: webview.canGoForward(),
+                    focused: page_has_focus(webview),
                 }
             }
         }
@@ -107,6 +119,9 @@ mod macos {
                     can_go_back: self.can_go_back,
                     can_go_forward: self.can_go_forward,
                 });
+            }
+            if self.focused && !previous.focused {
+                changes.push(BrowserEvent::PageFocused);
             }
             for change in changes {
                 if events.unbounded_send(change).is_err() {
@@ -134,6 +149,11 @@ mod macos {
             // SAFETY: created on the main thread with a fresh configuration.
             let webview = unsafe {
                 let configuration = WKWebViewConfiguration::new(main_thread);
+                // Off by default for embedded web views; WebKit then shows the element in a
+                // fullscreen window of its own and puts the view back afterwards.
+                configuration
+                    .preferences()
+                    .setElementFullscreenEnabled(true);
                 WKWebView::initWithFrame_configuration(
                     WKWebView::alloc(main_thread),
                     NSRect::ZERO,
@@ -208,6 +228,10 @@ mod macos {
             native_view::place_native_view(&self.webview, &self.parent, bounds);
         }
 
+        fn shows_native_view(&self) -> bool {
+            true
+        }
+
         fn set_visible(&mut self, visible: bool) {
             if !visible {
                 self.give_up_keyboard_focus();
@@ -226,17 +250,11 @@ mod macos {
         /// AppKit keeps sending keys to a hidden or removed view that is first responder, so the
         /// page hands the keyboard back to GPUI's view, which then routes it to the focused item.
         fn give_up_keyboard_focus(&self) {
-            let (Some(window), Some(superview)) =
-                (self.webview.window(), unsafe { self.webview.superview() })
-            else {
+            let Some(window) = self.webview.window() else {
                 return;
             };
-            let page_has_focus = window
-                .firstResponder()
-                .and_then(|responder| responder.downcast::<NSView>().ok())
-                .is_some_and(|view| view.isDescendantOf(&self.webview));
-            if page_has_focus {
-                window.makeFirstResponder(Some(&superview));
+            if page_has_focus(&self.webview) {
+                window.makeFirstResponder(Some(&self.parent));
             }
         }
     }
