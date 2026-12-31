@@ -100,6 +100,12 @@ enum HostCommand {
     CancelDownload {
         id: u32,
     },
+    Find {
+        text: String,
+        from_match: bool,
+        forward: bool,
+    },
+    StopFinding,
     Download {
         url: String,
     },
@@ -208,6 +214,10 @@ enum HostEvent {
     },
     DialogClosed,
     Menu(HostMenu),
+    Matches {
+        selected: usize,
+        count: usize,
+    },
     OpenTab {
         url: String,
         in_background: bool,
@@ -437,6 +447,9 @@ async fn read_events(
                 message,
             }),
             HostEvent::DialogClosed => BrowserEvent::DialogClosed,
+            HostEvent::Matches { selected, count } => {
+                BrowserEvent::MatchesFound { selected, count }
+            }
             HostEvent::Menu(menu) => BrowserEvent::MenuRequested(PageMenu {
                 position: point(px(menu.x), px(menu.y)),
                 link_url: menu.link_url,
@@ -679,6 +692,22 @@ impl BrowserEngine for ChromiumEngine {
         self.send(HostCommand::Download {
             url: url.to_string(),
         });
+    }
+
+    fn can_find(&self) -> bool {
+        true
+    }
+
+    fn find(&mut self, text: &str, from_match: bool, forward: bool) {
+        self.send(HostCommand::Find {
+            text: text.to_string(),
+            from_match,
+            forward,
+        });
+    }
+
+    fn stop_finding(&mut self) {
+        self.send(HostCommand::StopFinding);
     }
 
     fn edit(&mut self, edit: PageEdit) {

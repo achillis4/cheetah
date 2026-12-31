@@ -239,7 +239,7 @@ impl BrowserView {
         cx.notify();
     }
 
-    fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus_handle, cx);
         if let Some(engine) = self.engine.as_mut() {
             engine.focus(window);

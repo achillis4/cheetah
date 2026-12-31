@@ -103,6 +103,12 @@ enum Command {
     CancelDownload {
         id: u32,
     },
+    Find {
+        text: String,
+        from_match: bool,
+        forward: bool,
+    },
+    StopFinding,
     Download {
         url: String,
     },
@@ -190,6 +196,11 @@ enum Event {
     OpenTab {
         url: String,
         in_background: bool,
+    },
+    /// The selected match is counted from 1.
+    Matches {
+        selected: usize,
+        count: usize,
     },
     Download {
         id: u32,
@@ -485,6 +496,8 @@ struct Tab {
     last_click: Cell<Option<Click>>,
     dialog: RefCell<Option<JsdialogCallback>>,
     file_dialog: RefCell<Option<FileDialogCallback>>,
+    /// What a new search looks for, until its first match is selected.
+    new_search: RefCell<Option<CefString>>,
     /// Those in progress.
     downloads: RefCell<HashMap<u32, RunningDownload>>,
 }
@@ -501,6 +514,7 @@ impl Default for Tab {
             last_click: Cell::default(),
             dialog: RefCell::default(),
             file_dialog: RefCell::default(),
+            new_search: RefCell::default(),
             downloads: RefCell::default(),
         }
     }
@@ -839,6 +853,23 @@ fn handle(id: u64, command: Command) {
                 host.start_download(Some(&url.as_str().into()));
             }
         }
+        Command::Find {
+            text,
+            from_match,
+            forward,
+        } => {
+            let text = CefString::from(text.as_str());
+            if let Some(host) = host {
+                host.find(Some(&text), forward.into(), 0, from_match.into());
+            }
+            *state.new_search.borrow_mut() = (!from_match).then_some(text);
+        }
+        Command::StopFinding => {
+            state.new_search.take();
+            if let Some(host) = host {
+                host.stop_finding(0);
+            }
+        }
         Command::Edit { edit } => {
             if let Some(frame) = browser.focused_frame().or_else(|| browser.main_frame()) {
                 match edit {
@@ -1066,6 +1097,10 @@ wrap_client! {
 
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
             Some(HostContextMenuHandler::new(self.tab))
+        }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(HostFindHandler::new(self.tab))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
@@ -1489,6 +1524,45 @@ wrap_context_menu_handler! {
                 callback.cancel();
             }
             1
+        }
+    }
+}
+
+wrap_find_handler! {
+    struct HostFindHandler {
+        tab: u64,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            browser: Option<&mut Browser>,
+            _identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection: Option<&Rect>,
+            selected: ::std::os::raw::c_int,
+            is_final: ::std::os::raw::c_int,
+        ) {
+            if is_final == 0 {
+                return;
+            }
+            // A new search highlights all matches but selects none.
+            let new_search = tab(self.tab).and_then(|state| state.new_search.take());
+            if count > 0
+                && selected == 0
+                && let Some(text) = new_search
+                && let Some(host) = browser.and_then(|browser| browser.host())
+            {
+                host.find(Some(&text), 1, 0, 1);
+                return;
+            }
+            send(
+                self.tab,
+                &Event::Matches {
+                    selected: selected.try_into().unwrap_or_default(),
+                    count: count.try_into().unwrap_or_default(),
+                },
+            );
         }
     }
 }

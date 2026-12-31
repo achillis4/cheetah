@@ -1388,4 +1388,29 @@
       "escape": "agent_chat::DismissCommands",
     },
   },
+  {
+    "context": "Browser",
+    "bindings": {
+      "cmd-f": "browser::Find",
+      "cmd-g": "browser::FindNext",
+      "cmd-shift-g": "browser::FindPrevious",
+      "cmd-l": "browser::FocusAddressBar",
+      "cmd-r": "browser::Reload",
+      "cmd-[": "browser::GoBack",
+      "cmd-]": "browser::GoForward",
+    },
+  },
+  {
+    "context": "Browser > Editor",
+    "bindings": {
+      "cmd-f": "browser::Find",
+      "cmd-l": "browser::FocusAddressBar",
+    },
+  },
+  {
+    "context": "BrowserFindBar > Editor",
+    "bindings": {
+      "shift-enter": "browser::FindPrevious",
+    },
+  },
 ]

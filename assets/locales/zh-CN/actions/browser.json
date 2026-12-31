@@ -1,4 +1,16 @@
 {
+  "browser::Find": {
+    "name": "查找",
+    "description": "在页面中查找文本。"
+  },
+  "browser::FindNext": {
+    "name": "查找下一个",
+    "description": "转到页面中的下一个匹配项。"
+  },
+  "browser::FindPrevious": {
+    "name": "查找上一个",
+    "description": "转到页面中的上一个匹配项。"
+  },
   "browser::FocusAddressBar": {
     "name": "聚焦地址栏",
     "description": "将焦点移到地址栏。"

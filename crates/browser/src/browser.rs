@@ -8,6 +8,7 @@
 //!   which it forwards input. See [`BrowserEngine::frame`] and [`BrowserEngine::handle_input`].
 
 mod downloads;
+mod find_bar;
 #[cfg(target_os = "macos")]
 pub mod native_view;
 mod page_dialog;
@@ -21,6 +22,7 @@ pub use page_menu::{PageEdit, PageMenu};
 
 use anyhow::Result;
 use editor::Editor;
+use find_bar::FindBar;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
     Action, Anchor, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle,
@@ -53,6 +55,12 @@ actions!(
         Reload,
         /// Moves focus to the address bar.
         FocusAddressBar,
+        /// Finds text in the page.
+        Find,
+        /// Goes to the next match in the page.
+        FindNext,
+        /// Goes to the previous match in the page.
+        FindPrevious,
     ]
 );
 
@@ -96,6 +104,11 @@ pub enum BrowserEvent {
     TabRequested {
         url: String,
         in_background: bool,
+    },
+    /// What [`BrowserEngine::find`] found so far. The selected match is counted from 1.
+    MatchesFound {
+        selected: usize,
+        count: usize,
     },
     /// A download started or got further.
     DownloadChanged(Download),
@@ -172,6 +185,13 @@ pub trait BrowserEngine {
     fn choose_files(&mut self, _paths: Vec<PathBuf>) {}
     fn cancel_download(&mut self, _id: u32) {}
     fn download(&mut self, _url: &str) {}
+    fn can_find(&self) -> bool {
+        false
+    }
+    /// Selects a match in the page, the first or the one next to the selected match, and reports
+    /// it with [`BrowserEvent::MatchesFound`].
+    fn find(&mut self, _text: &str, _from_match: bool, _forward: bool) {}
+    fn stop_finding(&mut self) {}
     /// Acts on the page's selection or focused field.
     fn edit(&mut self, _edit: PageEdit) {}
     fn replace_misspelling(&mut self, _replacement: &str) {}
@@ -286,6 +306,7 @@ pub struct BrowserView {
     /// A new tooltip gets its own element, because one on screen keeps its text.
     tooltip_generation: usize,
     dialog: Option<OpenDialog>,
+    find_bar: Option<FindBar>,
     page_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     /// The latest first.
     downloads: Vec<Download>,
@@ -341,6 +362,7 @@ impl BrowserView {
             tooltip: SharedString::default(),
             tooltip_generation: 0,
             dialog: None,
+            find_bar: None,
             page_menu: None,
             downloads: Vec::new(),
             dismissed_downloads: HashSet::default(),
@@ -448,6 +470,8 @@ impl BrowserView {
                 self.loading = loading;
                 if loading {
                     self.progress = 0.;
+                } else if self.find_bar.is_some() {
+                    self.find(false, true, cx);
                 }
             }
             BrowserEvent::NavigationChanged {
@@ -473,6 +497,7 @@ impl BrowserView {
             BrowserEvent::TabRequested { url, in_background } => {
                 self.open_tab(url, in_background, window, cx)
             }
+            BrowserEvent::MatchesFound { selected, count } => self.show_matches(selected, count),
             BrowserEvent::DownloadChanged(download) => self.update_download(download),
             BrowserEvent::FilesRequested(request) => self.ask_for_files(request, window, cx),
             BrowserEvent::PageFocused => window.focus(&self.focus_handle, cx),
@@ -770,6 +795,9 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::go_back))
             .on_action(cx.listener(Self::go_forward))
             .on_action(cx.listener(Self::reload))
+            .on_action(cx.listener(Self::open_find_bar))
+            .on_action(cx.listener(Self::find_next))
+            .on_action(cx.listener(Self::find_previous))
             .on_action(
                 cx.listener(|this, action, window, cx| this.focus_address_bar(action, window, cx)),
             )
@@ -789,6 +817,7 @@ impl Render for BrowserView {
                 }
             }))
             .child(self.render_toolbar(cx))
+            .children(self.render_find_bar(cx))
             .child(div().h(px(2.)).w_full().children(progress))
             .child(
                 div()
@@ -961,6 +990,18 @@ mod tests {
         }
         fn choose_files(&mut self, paths: Vec<PathBuf>) {
             self.0.borrow_mut().calls.push(format!("files {paths:?}"));
+        }
+        fn can_find(&self) -> bool {
+            true
+        }
+        fn find(&mut self, text: &str, from_match: bool, forward: bool) {
+            self.0
+                .borrow_mut()
+                .calls
+                .push(format!("find {text} {from_match} {forward}"));
+        }
+        fn stop_finding(&mut self) {
+            self.0.borrow_mut().calls.push("stop finding".into());
         }
         fn edit(&mut self, edit: PageEdit) {
             self.0.borrow_mut().calls.push(format!("edit {edit:?}"));
@@ -1196,6 +1237,38 @@ mod tests {
             assert!(view.page_menu.is_none());
             assert!(view.focus_handle.is_focused(window));
         });
+
+        cx.dispatch_action(Find);
+        cx.simulate_input("ab");
+        cx.dispatch_action(menu::Confirm);
+        cx.dispatch_action(FindPrevious);
+        events
+            .unbounded_send(BrowserEvent::LoadingChanged(false))
+            .unwrap();
+        cx.run_until_parked();
+        let finds = |calls: Vec<String>| {
+            calls
+                .into_iter()
+                .filter(|call| call.contains("find"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            finds(take_calls(&log)),
+            [
+                "find a false true",
+                "find ab false true",
+                "find ab true true",
+                "find ab true false",
+                "find ab false true"
+            ]
+        );
+        cx.dispatch_action(menu::Cancel);
+        assert_eq!(finds(take_calls(&log)), ["stop finding"]);
+        view.update_in(cx, |view, window, _| {
+            assert!(view.find_bar.is_none());
+            assert!(view.focus_handle.is_focused(window));
+        });
+        cx.run_until_parked();
 
         view.update_in(cx, |view, window, cx| {
             view.focus_address_bar(&FocusAddressBar, window, cx);
