@@ -1987,7 +1987,7 @@ pub(crate) fn handle_lsp_show_document(
 ) -> Task<()> {
     let request = request.clone();
     if request.external {
-        cx.open_url(request.uri.as_str());
+        workspace::open_link(request.uri.as_str(), window, cx);
         request.respond(true);
         return Task::ready(());
     }

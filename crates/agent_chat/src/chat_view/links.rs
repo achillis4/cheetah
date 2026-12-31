@@ -338,7 +338,9 @@ impl ChatView {
             None => {
                 let open_url = url.clone();
                 let copy_url = url.clone();
-                menu.entry(t!("Open Link"), None, move |_, cx| cx.open_url(&open_url))
+                menu.entry(t!("Open Link"), None, move |window, cx| {
+                    workspace::open_link(&open_url, window, cx)
+                })
                     .entry(t!("Copy Link"), None, move |_, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(copy_url.to_string()))
                     })
