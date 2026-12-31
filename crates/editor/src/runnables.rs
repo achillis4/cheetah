@@ -28,6 +28,10 @@ pub(super) struct RunnableData {
     task_statuses: HashMap<(BufferId, BufferRow), RunnableTaskStatus>,
     invalidate_buffer_data: HashSet<BufferId>,
     runnables_update_task: Task<()>,
+    /// Set while the editor's tab is in the background, where nobody sees its
+    /// run buttons; a refresh asked for meanwhile waits until it is drawn.
+    hidden: bool,
+    refresh_when_shown: bool,
 }
 
 impl RunnableData {
@@ -37,6 +41,8 @@ impl RunnableData {
             task_statuses: HashMap::default(),
             invalidate_buffer_data: HashSet::default(),
             runnables_update_task: Task::ready(()),
+            hidden: false,
+            refresh_when_shown: false,
         }
     }
 
@@ -189,6 +195,10 @@ impl Editor {
         }
         if let Some(buffer_id) = invalidate_buffer_data {
             self.runnables.invalidate_buffer_data.insert(buffer_id);
+        }
+        if self.runnables.hidden {
+            self.runnables.refresh_when_shown = true;
+            return;
         }
 
         let project = self.project().map(Entity::downgrade);
@@ -418,6 +428,29 @@ impl Editor {
                 .ok()
         })
         .detach();
+    }
+
+    /// Stops refreshing runnables while the editor's tab is in the background.
+    pub(crate) fn hide_runnables(&mut self) {
+        if self.runnables.hidden {
+            return;
+        }
+        self.runnables.hidden = true;
+        // A refresh still waiting for its debounce or its query is redone once shown.
+        self.runnables.runnables_update_task = Task::ready(());
+        self.runnables.refresh_when_shown = true;
+    }
+
+    /// Called when the editor is drawn; catches up on a refresh missed while hidden.
+    pub(crate) fn show_runnables(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.runnables.hidden {
+            return;
+        }
+        self.runnables.hidden = false;
+        if std::mem::take(&mut self.runnables.refresh_when_shown) {
+            let invalidated = self.runnables.invalidate_buffer_data.iter().next().copied();
+            self.refresh_runnables(invalidated, window, cx);
+        }
     }
 
     pub fn clear_runnables(&mut self, for_buffer: Option<BufferId>) {
@@ -1378,6 +1411,61 @@ mod tests {
         assert!(
             cached,
             "A file without runnables should not be queried again on the next refresh"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_runnables_wait_while_tab_is_hidden(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ "main.rs": "#[test]\nfn test_one() {\n    assert!(true);\n}\n" }),
+        )
+        .await;
+
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+        language_registry.add(rust_lang_with_task_context());
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(path!("/project/main.rs"), cx)
+            })
+            .await
+            .expect("open buffer");
+        cx.executor().run_until_parked();
+
+        let multi_buffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
+        let editor = cx.add_window(|window, cx| {
+            build_editor_with_project(project.clone(), multi_buffer, window, cx)
+        });
+        cx.executor().run_until_parked();
+        let waits = editor
+            .update(cx, |editor, window, cx| {
+                editor.clear_runnables(None);
+                editor.hide_runnables();
+                editor.refresh_runnables(None, window, cx);
+                editor.runnables.refresh_when_shown
+                    && editor.runnables.runnables_update_task.is_ready()
+            })
+            .expect("editor update");
+        assert!(waits, "A hidden editor should not look for runnables");
+
+        // Drawing the editor shows it again.
+        editor
+            .update(cx, |_, _, cx| cx.notify())
+            .expect("editor update");
+        cx.executor().advance_clock(UPDATE_DEBOUNCE);
+        cx.executor().run_until_parked();
+        cx.executor().advance_clock(UPDATE_DEBOUNCE);
+        cx.executor().run_until_parked();
+        let labels = editor
+            .update(cx, |editor, _, _| collect_runnable_labels(editor))
+            .expect("editor update");
+        assert!(
+            !labels.is_empty(),
+            "Runnables should be found once the editor is drawn again"
         );
     }
 

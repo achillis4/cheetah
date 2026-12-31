@@ -8588,6 +8588,7 @@ impl Element for EditorElement {
                         .take((start_row..end_row).len())
                         .collect::<Vec<RowInfo>>();
                     let parsed_synchronously = self.editor.update(cx, |editor, cx| {
+                        editor.show_runnables(window, cx);
                         editor.resume_parsing_for_rows(&row_infos, cx)
                     });
                     if parsed_synchronously {
