@@ -2,8 +2,8 @@ use super::{ChatView, ui};
 use crate::chat_style::{hairline, icon};
 use anyhow::{Context as _, Result, bail};
 use gpui::{
-    ClipboardEntry, Context, ExternalPaths, Image, ImageFormat, IntoElement, ObjectFit,
-    ParentElement, PathPromptOptions, SharedString, Styled, Window, div, img, px,
+    ClipboardEntry, Context, ExternalPaths, Focusable as _, Image, ImageFormat, IntoElement,
+    ObjectFit, ParentElement, PathPromptOptions, SharedString, Styled, Window, div, img, px,
 };
 use i18n::t;
 use std::path::{Path, PathBuf};
@@ -194,6 +194,30 @@ impl ChatView {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Attaches images from elsewhere in Cheetah, such as a browser page, and puts `text` in
+    /// the composer.
+    pub(crate) fn add_context(
+        &mut self,
+        pngs: Vec<Vec<u8>>,
+        text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !pngs.is_empty() {
+            let images = pngs
+                .into_iter()
+                .map(|png| Image::from_bytes(ImageFormat::Png, png))
+                .collect();
+            self.stage(Pending::Clipboard(images), cx);
+        }
+        if let Some(text) = text {
+            self.composer.update(cx, |composer, cx| {
+                composer.insert(&text, window, cx);
+            });
+        }
+        window.focus(&self.composer.focus_handle(cx), cx);
     }
 
     pub(super) fn pick_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {

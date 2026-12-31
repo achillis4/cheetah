@@ -139,6 +139,36 @@ pub struct ChatLocation {
     pub view: Option<gpui::Entity<ChatView>>,
 }
 
+/// Adds context from elsewhere in Cheetah, such as a browser page, to the chat the user sees
+/// in `workspace`, or else its most recent one: PNGs as attachments and text in the composer.
+/// Returns false when the workspace has no chat.
+pub fn add_to_chat(
+    workspace: &mut workspace::Workspace,
+    pngs: Vec<Vec<u8>>,
+    text: Option<String>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<workspace::Workspace>,
+) -> bool {
+    let target = chat_panel::visible_chat(workspace, cx)
+        .or_else(|| {
+            workspace
+                .panes()
+                .iter()
+                .find_map(|pane| pane.read(cx).active_item()?.downcast::<ChatView>())
+        })
+        .or_else(|| workspace.items_of_type::<ChatView>(cx).next());
+    let Some(view) = target else {
+        return false;
+    };
+    if view.read(cx).is_docked() {
+        chat_panel::reveal_chat(workspace, &view, window, cx);
+    } else {
+        workspace.activate_item(&view, true, true, window, cx);
+    }
+    view.update(cx, |view, cx| view.add_context(pngs, text, window, cx));
+    true
+}
+
 /// Saves a PNG that a tool made for `chat`, such as a screenshot, and shows it in the chat.
 pub fn add_chat_image(
     chat: &str,
