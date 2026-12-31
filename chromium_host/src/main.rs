@@ -1,31 +1,41 @@
-//! Runs Chromium, through the Chromium Embedded Framework, for one browser tab of Cheetah.
+//! Runs Chromium, through the Chromium Embedded Framework, for Cheetah's built-in browser: one
+//! process for all tabs, with a CEF browser per tab.
 //!
-//! The protocol is the one `cheetah-servo-host` speaks, so Cheetah drives both the same way.
-//! Cheetah starts this process with `--frames <path>` and talks to it in JSON lines: commands on
-//! stdin, events on stdout. CEF renders offscreen and hands each frame over as BGRA; it is copied
-//! into one of two slots of the shared file at `<path>`, and a `frame` event names the slot.
+//! The protocol is the one `cheetah-servo-host` speaks, so Cheetah drives both the same way: JSON
+//! lines, commands on stdin and events on stdout, each naming its tab. CEF renders each browser
+//! offscreen and hands its frames over as BGRA, with the rectangles that changed. Those are
+//! copied into one of three global IOSurfaces per tab, and a `frame` event names the surface,
+//! which Cheetah draws without copying it. Hidden tabs give their surfaces up.
 //!
 //! Everything that touches CEF runs on its UI thread, the main thread: commands read from stdin
 //! are posted there as tasks.
 
 use std::cell::{Cell, RefCell};
-use std::fs::OpenOptions;
+use std::collections::HashMap;
 use std::io::{BufRead as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use cef::args::Args;
 use cef::*;
-use memmap2::MmapMut;
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+#[expect(deprecated, reason = "see SharedSurface")]
+use objc2_io_surface::kIOSurfaceIsGlobal;
+use objc2_io_surface::{
+    IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceHeight,
+    kIOSurfacePixelFormat, kIOSurfaceWidth,
+};
 use serde::{Deserialize, Serialize};
 
-/// The largest frame a slot holds, in device pixels.
-const MAX_WIDTH: u32 = 4096;
-const MAX_HEIGHT: u32 = 2560;
-const SLOT_BYTES: usize = (MAX_WIDTH * MAX_HEIGHT * 4) as usize;
-const SLOT_COUNT: usize = 2;
+/// The largest frame, in device pixels.
+const MAX_WIDTH: u32 = 8192;
+const MAX_HEIGHT: u32 = 8192;
+/// Cheetah draws the latest surface while the next frame is copied into another one.
+const SURFACE_COUNT: usize = 3;
+const PIXEL_FORMAT_BGRA: i32 = 0x4247_5241;
 
 const EVENTFLAG_SHIFT_DOWN: u32 = 1 << 1;
 const EVENTFLAG_CONTROL_DOWN: u32 = 1 << 2;
@@ -38,6 +48,8 @@ const EVENTFLAG_COMMAND_DOWN: u32 = 1 << 7;
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Command {
+    Create,
+    Close,
     Navigate {
         url: String,
     },
@@ -83,6 +95,14 @@ enum Command {
     Quit,
 }
 
+#[derive(Debug, Deserialize)]
+struct Incoming {
+    #[serde(default)]
+    tab: u64,
+    #[serde(flatten)]
+    command: Command,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Event {
@@ -100,8 +120,9 @@ enum Event {
         can_go_back: bool,
         can_go_forward: bool,
     },
+    /// The global ID of the IOSurface holding the frame, in BGRA.
     Frame {
-        slot: usize,
+        surface: u32,
         width: u32,
         height: u32,
     },
@@ -110,9 +131,16 @@ enum Event {
     },
 }
 
-fn send(event: &Event) {
+#[derive(Serialize)]
+struct Outgoing<'a> {
+    tab: u64,
+    #[serde(flatten)]
+    event: &'a Event,
+}
+
+fn send(tab: u64, event: &Event) {
     let mut stdout = std::io::stdout().lock();
-    let written = serde_json::to_writer(&mut stdout, event)
+    let written = serde_json::to_writer(&mut stdout, &Outgoing { tab, event })
         .map_err(anyhow::Error::from)
         .and_then(|()| Ok(stdout.write_all(b"\n")?))
         .and_then(|()| Ok(stdout.flush()?));
@@ -122,8 +150,7 @@ fn send(event: &Event) {
     }
 }
 
-static FRAMES_PATH: OnceLock<PathBuf> = OnceLock::new();
-static CACHE_PATH: OnceLock<PathBuf> = OnceLock::new();
+static CACHE_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 /// Ends the process without waiting for CEF to shut down: its child processes stop on their own
 /// once this one is gone, and nothing here needs saving.
@@ -134,34 +161,164 @@ fn quit() -> ! {
     std::process::exit(0)
 }
 
-struct FrameWriter {
-    map: MmapMut,
-    next_slot: usize,
+/// A rectangle of a frame, in device pixels, with exclusive right and bottom edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Damage {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
 }
 
-impl FrameWriter {
-    fn create(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)
-            .with_context(|| format!("creating {}", path.display()))?;
-        file.set_len((SLOT_BYTES * SLOT_COUNT) as u64)?;
-        // SAFETY: the file is only written here and only read by Cheetah, which reads a slot
-        // after the event that names it.
-        let map = unsafe { MmapMut::map_mut(&file)? };
-        Ok(Self { map, next_slot: 0 })
+impl Damage {
+    fn full(width: usize, height: usize) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        }
     }
 
-    fn write(&mut self, bgra: &[u8]) -> usize {
-        let slot = self.next_slot;
-        self.next_slot = (slot + 1) % SLOT_COUNT;
-        let start = slot * SLOT_BYTES;
-        let length = bgra.len().min(SLOT_BYTES);
-        self.map[start..start + length].copy_from_slice(&bgra[..length]);
-        slot
+    fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    /// The bounds of CEF's dirty rectangles, within a frame of this size.
+    fn from_rects(rects: Option<&[Rect]>, width: usize, height: usize) -> Self {
+        let clamp = |value: i32, limit: usize| usize::try_from(value).unwrap_or(0).min(limit);
+        rects
+            .unwrap_or_default()
+            .iter()
+            .map(|rect| Self {
+                left: clamp(rect.x, width),
+                top: clamp(rect.y, height),
+                right: clamp(rect.x.saturating_add(rect.width), width),
+                bottom: clamp(rect.y.saturating_add(rect.height), height),
+            })
+            .reduce(Self::union)
+            .unwrap_or_else(|| Self::full(width, height))
+    }
+}
+
+/// A global IOSurface that frames are copied into, and the part of the latest frame it lacks.
+///
+/// Any process can look a global surface up by its ID, which is why Apple deprecated them. The
+/// secure handoff is a Mach port per surface, sent through a bootstrap service that Cheetah
+/// registers, as Chromium does between its processes; global surfaces keep this prototype small.
+struct SharedSurface {
+    surface: CFRetained<IOSurfaceRef>,
+    missing: Option<Damage>,
+}
+
+impl SharedSurface {
+    fn new(width: usize, height: usize) -> Result<Self> {
+        let width_number = CFNumber::new_i32(width as i32);
+        let height_number = CFNumber::new_i32(height as i32);
+        let bytes_per_element = CFNumber::new_i32(4);
+        let pixel_format = CFNumber::new_i32(PIXEL_FORMAT_BGRA);
+        // SAFETY: the keys are constant CFStrings exported by IOSurface.
+        #[expect(deprecated, reason = "see SharedSurface")]
+        let keys: [&CFString; 5] = unsafe {
+            [
+                kIOSurfaceWidth,
+                kIOSurfaceHeight,
+                kIOSurfaceBytesPerElement,
+                kIOSurfacePixelFormat,
+                kIOSurfaceIsGlobal,
+            ]
+        };
+        let values: [&CFType; 5] = [
+            &width_number,
+            &height_number,
+            &bytes_per_element,
+            &pixel_format,
+            CFBoolean::new(true),
+        ];
+        let properties = CFDictionary::<CFString, CFType>::from_slices(&keys, &values);
+        // SAFETY: the properties have the types IOSurfaceCreate expects.
+        let surface = unsafe { IOSurfaceRef::new(properties.as_opaque()) }
+            .context("IOSurfaceCreate failed")?;
+        Ok(Self {
+            surface,
+            missing: Some(Damage::full(width, height)),
+        })
+    }
+
+    /// Copies the part of the frame this surface lacks from CEF's buffer.
+    fn update(&mut self, pixels: &[u8], width: usize) -> Result<()> {
+        let Some(missing) = self.missing.take() else {
+            return Ok(());
+        };
+        let row_bytes = width * 4;
+        // SAFETY: the surface is locked while its memory is written, and the seed may be null.
+        unsafe {
+            let status = self
+                .surface
+                .lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
+            if status != 0 {
+                return Err(anyhow!("IOSurfaceLock failed: {status}"));
+            }
+            let base = self.surface.base_address().as_ptr().cast::<u8>();
+            let bytes_per_row = self.surface.bytes_per_row();
+            let start = missing.left * 4;
+            let length = (missing.right - missing.left) * 4;
+            for row in missing.top..missing.bottom {
+                let source = row * row_bytes + start;
+                if let Some(source) = pixels.get(source..source + length) {
+                    std::ptr::copy_nonoverlapping(
+                        source.as_ptr(),
+                        base.add(row * bytes_per_row + start),
+                        length,
+                    );
+                }
+            }
+            self.surface
+                .unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
+        }
+        Ok(())
+    }
+}
+
+/// A tab's surfaces, all of one size, written in turn.
+struct SurfaceRing {
+    width: usize,
+    height: usize,
+    surfaces: Vec<SharedSurface>,
+    next: usize,
+}
+
+impl SurfaceRing {
+    fn new(width: usize, height: usize) -> Result<Self> {
+        let surfaces = (0..SURFACE_COUNT)
+            .map(|_| SharedSurface::new(width, height))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            width,
+            height,
+            surfaces,
+            next: 0,
+        })
+    }
+
+    /// Brings the next surface up to date with the frame and returns its ID.
+    fn write(&mut self, pixels: &[u8], damage: Damage) -> Result<u32> {
+        for surface in &mut self.surfaces {
+            surface.missing = Some(match surface.missing {
+                Some(missing) => missing.union(damage),
+                None => damage,
+            });
+        }
+        let index = self.next % self.surfaces.len();
+        self.next = index + 1;
+        let surface = self.surfaces.get_mut(index).context("no surface")?;
+        surface.update(pixels, self.width)?;
+        Ok(surface.surface.id())
     }
 }
 
@@ -175,27 +332,37 @@ struct Click {
     count: i32,
 }
 
-/// The tab's state. CEF calls back into the render handler synchronously from some of the calls
-/// made here, so each piece is borrowed only for as long as it is read or written.
-#[derive(Default)]
+/// A tab's state. CEF calls back into the handlers synchronously from some of the calls made
+/// here, so each piece is borrowed only for as long as it is read or written.
 struct Tab {
     browser: RefCell<Option<Browser>>,
-    frames: RefCell<Option<FrameWriter>>,
+    surfaces: RefCell<Option<SurfaceRing>>,
     /// The content area in device pixels, and the scale factor.
     size: Cell<(u32, u32, f32)>,
+    visible: Cell<bool>,
     pressed_buttons: Cell<u32>,
     last_click: Cell<Option<Click>>,
 }
 
-thread_local! {
-    static TAB: Tab = Tab {
-        size: Cell::new((800 * 2, 600 * 2, 2.0)),
-        ..Tab::default()
-    };
+impl Default for Tab {
+    fn default() -> Self {
+        Self {
+            browser: RefCell::default(),
+            surfaces: RefCell::default(),
+            size: Cell::new((800 * 2, 600 * 2, 2.0)),
+            visible: Cell::new(false),
+            pressed_buttons: Cell::default(),
+            last_click: Cell::default(),
+        }
+    }
 }
 
-fn browser() -> Option<Browser> {
-    TAB.with(|tab| tab.browser.borrow().clone())
+thread_local! {
+    static TABS: RefCell<HashMap<u64, Rc<Tab>>> = RefCell::default();
+}
+
+fn tab(id: u64) -> Option<Rc<Tab>> {
+    TABS.with(|tabs| tabs.borrow().get(&id).cloned())
 }
 
 wrap_app! {
@@ -210,16 +377,38 @@ wrap_app! {
             let Some(command_line) = command_line else {
                 return;
             };
-            // Without this Chromium asks for access to the login keychain to encrypt cookies.
-            command_line.append_switch(Some(&"use-mock-keychain".into()));
-            command_line.append_switch(Some(&"noerrdialogs".into()));
-            command_line.append_switch(Some(&"hide-crash-restore-bubble".into()));
-            // Pages can't show notifications from a tab inside Cheetah, and registering for them
-            // makes macOS ask the user for permission.
-            command_line.append_switch(Some(&"disable-notifications".into()));
+            for switch in [
+                // Without this Chromium asks for access to the login keychain to encrypt
+                // cookies.
+                "use-mock-keychain",
+                "noerrdialogs",
+                "hide-crash-restore-bubble",
+                // Pages can't show notifications from a tab inside Cheetah, and registering
+                // for them makes macOS ask the user for permission.
+                "disable-notifications",
+                // Chrome's background services, which an embedded browser doesn't use, each
+                // cost memory and sometimes a process.
+                "disable-component-update",
+                "disable-background-networking",
+                "disable-sync",
+                "disable-default-apps",
+                "no-first-run",
+                "no-default-browser-check",
+                // Tabs on the same site share a renderer.
+                "process-per-site",
+                // Frames go to Cheetah through memory anyway, and compositing on the GPU kept
+                // 180 MB more in the GPU process for five tabs, for 20% less CPU when scrolling.
+                "disable-gpu-compositing",
+            ] {
+                command_line.append_switch(Some(&switch.into()));
+            }
             command_line.append_switch_with_value(
                 Some(&"disable-features".into()),
-                Some(&"SystemNotifications,NativeNotifications".into()),
+                Some(
+                    &"SystemNotifications,NativeNotifications,Translate,MediaRouter,\
+                      OptimizationHints,AutofillServerCommunication"
+                        .into(),
+                ),
             );
         }
 
@@ -234,19 +423,49 @@ wrap_browser_process_handler! {
 
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
-            if let Err(error) = start_tab() {
-                eprintln!("could not open the tab: {error:#}");
-                quit();
+            start_reading_commands();
+            send(0, &Event::Ready);
+        }
+    }
+}
+
+fn start_reading_commands() {
+    std::thread::spawn(|| {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            match serde_json::from_str::<Incoming>(&line) {
+                Ok(incoming) => {
+                    let mut task = RunCommand::new(Arc::new(Mutex::new(Some(incoming))));
+                    if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                        break;
+                    }
+                }
+                Err(error) => eprintln!("bad command {line:?}: {error}"),
+            }
+        }
+        quit();
+    });
+}
+
+wrap_task! {
+    struct RunCommand {
+        incoming: Arc<Mutex<Option<Incoming>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let incoming = self.incoming.lock().ok().and_then(|mut incoming| incoming.take());
+            if let Some(Incoming { tab, command }) = incoming {
+                handle(tab, command);
             }
         }
     }
 }
 
-fn start_tab() -> Result<()> {
-    let frames_path = FRAMES_PATH.get().context("no frames path")?;
-    let frames = FrameWriter::create(frames_path)?;
-    TAB.with(|tab| *tab.frames.borrow_mut() = Some(frames));
-
+fn create_tab(id: u64) -> Result<()> {
+    // The handlers look the tab up while the browser is created.
+    let state = Rc::new(Tab::default());
+    TABS.with(|tabs| tabs.borrow_mut().insert(id, state.clone()));
     let window_info = WindowInfo {
         windowless_rendering_enabled: true as _,
         ..Default::default()
@@ -258,54 +477,54 @@ fn start_tab() -> Result<()> {
     };
     let browser = browser_host_create_browser_sync(
         Some(&window_info),
-        Some(&mut HostClient::new()),
+        Some(&mut HostClient::new(id)),
         Some(&"about:blank".into()),
         Some(&browser_settings),
         None,
         None,
     )
     .ok_or_else(|| anyhow!("CEF did not create a browser"))?;
-    TAB.with(|tab| *tab.browser.borrow_mut() = Some(browser));
-
-    std::thread::spawn(|| {
-        for line in std::io::stdin().lock().lines() {
-            let Ok(line) = line else { break };
-            match serde_json::from_str::<Command>(&line) {
-                Ok(command) => {
-                    let mut task = RunCommand::new(Arc::new(Mutex::new(Some(command))));
-                    if post_task(ThreadId::UI, Some(&mut task)) == 0 {
-                        break;
-                    }
-                }
-                Err(error) => eprintln!("bad command {line:?}: {error}"),
-            }
-        }
-        quit();
-    });
-
-    send(&Event::Ready);
+    if let Some(host) = browser.host() {
+        host.was_hidden(1);
+    }
+    *state.browser.borrow_mut() = Some(browser);
     Ok(())
 }
 
-wrap_task! {
-    struct RunCommand {
-        command: Arc<Mutex<Option<Command>>>,
-    }
-
-    impl Task {
-        fn execute(&self) {
-            let command = self.command.lock().ok().and_then(|mut command| command.take());
-            if let Some(command) = command {
-                handle(command);
+fn handle(id: u64, command: Command) {
+    match command {
+        Command::Create => {
+            if let Err(error) = create_tab(id) {
+                send(
+                    id,
+                    &Event::Crashed {
+                        reason: format!("{error:#}"),
+                    },
+                );
             }
+            return;
         }
+        Command::Close => {
+            let closed = TABS.with(|tabs| tabs.borrow_mut().remove(&id));
+            let browser = closed.and_then(|state| state.browser.borrow_mut().take());
+            if let Some(host) = browser.and_then(|browser| browser.host()) {
+                host.close_browser(1);
+            }
+            return;
+        }
+        Command::Quit => quit(),
+        _ => {}
     }
-}
-
-fn handle(command: Command) {
-    let Some(browser) = browser() else { return };
+    let Some(state) = tab(id) else {
+        eprintln!("no tab {id} for {command:?}");
+        return;
+    };
+    let Some(browser) = state.browser.borrow().clone() else {
+        return;
+    };
     let host = browser.host();
     match command {
+        Command::Create | Command::Close | Command::Quit => {}
         Command::Navigate { url } => {
             if let Some(frame) = browser.main_frame() {
                 frame.load_url(Some(&url.as_str().into()));
@@ -324,7 +543,7 @@ fn handle(command: Command) {
                 height.clamp(1, MAX_HEIGHT),
                 if scale > 0. { scale } else { 1. },
             );
-            if TAB.with(|tab| tab.size.replace(size)) != size
+            if state.size.replace(size) != size
                 && let Some(host) = host
             {
                 host.notify_screen_info_changed();
@@ -332,13 +551,20 @@ fn handle(command: Command) {
             }
         }
         Command::Visible { visible } => {
+            state.visible.set(visible);
+            if !visible {
+                *state.surfaces.borrow_mut() = None;
+            }
             if let Some(host) = host {
                 host.was_hidden((!visible).into());
+                if visible {
+                    host.invalidate(PaintElementType::VIEW);
+                }
             }
         }
         Command::MouseMove { x, y } => {
             if let Some(host) = host {
-                host.send_mouse_move_event(Some(&mouse_event(x, y)), 0);
+                host.send_mouse_move_event(Some(&mouse_event(&state, x, y)), 0);
             }
         }
         Command::MouseButton { x, y, button, down } => {
@@ -360,18 +586,16 @@ fn handle(command: Command) {
                 }
                 _ => return,
             };
-            let click_count = TAB.with(|tab| {
-                let pressed = tab.pressed_buttons.get();
-                tab.pressed_buttons.set(if down {
-                    pressed | flag
-                } else {
-                    pressed & !flag
-                });
-                click_count(tab, button, x, y, down)
+            let pressed = state.pressed_buttons.get();
+            state.pressed_buttons.set(if down {
+                pressed | flag
+            } else {
+                pressed & !flag
             });
+            let click_count = click_count(&state, button, x, y, down);
             if let Some(host) = host {
                 host.send_mouse_click_event(
-                    Some(&mouse_event(x, y)),
+                    Some(&mouse_event(&state, x, y)),
                     button_type,
                     (!down).into(),
                     click_count,
@@ -380,7 +604,7 @@ fn handle(command: Command) {
         }
         Command::Wheel { x, y, dx, dy } => {
             if let Some(host) = host {
-                host.send_mouse_wheel_event(Some(&mouse_event(x, y)), dx as i32, dy as i32);
+                host.send_mouse_wheel_event(Some(&mouse_event(&state, x, y)), dx as i32, dy as i32);
             }
         }
         Command::Key {
@@ -426,25 +650,24 @@ fn handle(command: Command) {
                 host.set_focus(1);
             }
         }
-        Command::Quit => quit(),
     }
 }
 
-fn mouse_event(x: f32, y: f32) -> MouseEvent {
+fn mouse_event(state: &Tab, x: f32, y: f32) -> MouseEvent {
     MouseEvent {
         x: x as i32,
         y: y as i32,
-        modifiers: TAB.with(|tab| tab.pressed_buttons.get()),
+        modifiers: state.pressed_buttons.get(),
     }
 }
 
 /// Counts presses of the same button close together in time and place, as double and triple
 /// clicks.
-fn click_count(tab: &Tab, button: u16, x: f32, y: f32, down: bool) -> i32 {
+fn click_count(state: &Tab, button: u16, x: f32, y: f32, down: bool) -> i32 {
     const INTERVAL: Duration = Duration::from_millis(500);
     const DISTANCE: f32 = 4.;
     let now = Instant::now();
-    let count = match tab.last_click.get() {
+    let count = match state.last_click.get() {
         Some(last)
             if last.button == button
                 && now.duration_since(last.time) < INTERVAL
@@ -459,7 +682,7 @@ fn click_count(tab: &Tab, button: u16, x: f32, y: f32, down: bool) -> i32 {
         }
         _ => 1,
     };
-    tab.last_click.set(Some(Click {
+    state.last_click.set(Some(Click {
         time: now,
         button,
         x,
@@ -549,19 +772,21 @@ fn key_codes(key: &str) -> (i32, i32) {
 }
 
 wrap_client! {
-    struct HostClient;
+    struct HostClient {
+        tab: u64,
+    }
 
     impl Client {
         fn render_handler(&self) -> Option<RenderHandler> {
-            Some(HostRenderHandler::new())
+            Some(HostRenderHandler::new(self.tab))
         }
 
         fn display_handler(&self) -> Option<DisplayHandler> {
-            Some(HostDisplayHandler::new())
+            Some(HostDisplayHandler::new(self.tab))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
-            Some(HostLoadHandler::new())
+            Some(HostLoadHandler::new(self.tab))
         }
 
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
@@ -569,18 +794,21 @@ wrap_client! {
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
-            Some(HostRequestHandler::new())
+            Some(HostRequestHandler::new(self.tab))
         }
     }
 }
 
 wrap_render_handler! {
-    struct HostRenderHandler;
+    struct HostRenderHandler {
+        tab: u64,
+    }
 
     impl RenderHandler {
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(rect) = rect {
-                let (width, height, scale) = TAB.with(|tab| tab.size.get());
+                let (width, height, scale) =
+                    tab(self.tab).map_or((800, 600, 1.), |state| state.size.get());
                 rect.x = 0;
                 rect.y = 0;
                 rect.width = ((width as f32 / scale).round() as i32).max(1);
@@ -593,10 +821,10 @@ wrap_render_handler! {
             _browser: Option<&mut Browser>,
             screen_info: Option<&mut ScreenInfo>,
         ) -> ::std::os::raw::c_int {
-            let Some(screen_info) = screen_info else {
+            let (Some(screen_info), Some(state)) = (screen_info, tab(self.tab)) else {
                 return 0;
             };
-            screen_info.device_scale_factor = TAB.with(|tab| tab.size.get()).2;
+            screen_info.device_scale_factor = state.size.get().2;
             1
         }
 
@@ -604,7 +832,7 @@ wrap_render_handler! {
             &self,
             _browser: Option<&mut Browser>,
             type_: PaintElementType,
-            _dirty_rects: Option<&[Rect]>,
+            dirty_rects: Option<&[Rect]>,
             buffer: *const u8,
             width: ::std::os::raw::c_int,
             height: ::std::os::raw::c_int,
@@ -612,41 +840,62 @@ wrap_render_handler! {
             if type_ != PaintElementType::VIEW || buffer.is_null() {
                 return;
             }
+            let Some(state) = tab(self.tab).filter(|state| state.visible.get()) else {
+                return;
+            };
             let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
                 return;
             };
             if width == 0 || height == 0 || width > MAX_WIDTH || height > MAX_HEIGHT {
                 return;
             }
+            let (width_pixels, height_pixels) = (width as usize, height as usize);
             // SAFETY: CEF passes a BGRA buffer of `width * height` pixels that stays valid
             // for the length of this call.
             let pixels =
-                unsafe { std::slice::from_raw_parts(buffer, (width * height * 4) as usize) };
-            let slot = TAB.with(|tab| {
-                tab.frames
-                    .borrow_mut()
-                    .as_mut()
-                    .map(|frames| frames.write(pixels))
-            });
-            if let Some(slot) = slot {
-                send(&Event::Frame {
-                    slot,
-                    width,
-                    height,
+                unsafe { std::slice::from_raw_parts(buffer, width_pixels * height_pixels * 4) };
+            let damage = Damage::from_rects(dirty_rects, width_pixels, height_pixels);
+            let written = (|| {
+                let mut surfaces = state.surfaces.borrow_mut();
+                let matches = surfaces.as_ref().is_some_and(|ring| {
+                    (ring.width, ring.height) == (width_pixels, height_pixels)
                 });
+                if !matches {
+                    *surfaces = Some(SurfaceRing::new(width_pixels, height_pixels)?);
+                }
+                surfaces
+                    .as_mut()
+                    .context("no surfaces")?
+                    .write(pixels, damage)
+            })();
+            match written {
+                Ok(surface) => send(
+                    self.tab,
+                    &Event::Frame {
+                        surface,
+                        width,
+                        height,
+                    },
+                ),
+                Err(error) => eprintln!("could not share a frame: {error:#}"),
             }
         }
     }
 }
 
 wrap_display_handler! {
-    struct HostDisplayHandler;
+    struct HostDisplayHandler {
+        tab: u64,
+    }
 
     impl DisplayHandler {
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
-            send(&Event::Title {
-                title: title.map(CefString::to_string).unwrap_or_default(),
-            });
+            send(
+                self.tab,
+                &Event::Title {
+                    title: title.map(CefString::to_string).unwrap_or_default(),
+                },
+            );
         }
 
         fn on_address_change(
@@ -656,16 +905,21 @@ wrap_display_handler! {
             url: Option<&CefString>,
         ) {
             if frame.is_some_and(|frame| frame.is_main() != 0) {
-                send(&Event::Url {
-                    url: url.map(CefString::to_string).unwrap_or_default(),
-                });
+                send(
+                    self.tab,
+                    &Event::Url {
+                        url: url.map(CefString::to_string).unwrap_or_default(),
+                    },
+                );
             }
         }
     }
 }
 
 wrap_load_handler! {
-    struct HostLoadHandler;
+    struct HostLoadHandler {
+        tab: u64,
+    }
 
     impl LoadHandler {
         fn on_loading_state_change(
@@ -675,13 +929,19 @@ wrap_load_handler! {
             can_go_back: ::std::os::raw::c_int,
             can_go_forward: ::std::os::raw::c_int,
         ) {
-            send(&Event::Loading {
-                loading: is_loading != 0,
-            });
-            send(&Event::History {
-                can_go_back: can_go_back != 0,
-                can_go_forward: can_go_forward != 0,
-            });
+            send(
+                self.tab,
+                &Event::Loading {
+                    loading: is_loading != 0,
+                },
+            );
+            send(
+                self.tab,
+                &Event::History {
+                    can_go_back: can_go_back != 0,
+                    can_go_forward: can_go_forward != 0,
+                },
+            );
         }
     }
 }
@@ -718,7 +978,9 @@ wrap_life_span_handler! {
 }
 
 wrap_request_handler! {
-    struct HostRequestHandler;
+    struct HostRequestHandler {
+        tab: u64,
+    }
 
     impl RequestHandler {
         fn on_render_process_terminated(
@@ -729,9 +991,12 @@ wrap_request_handler! {
             error_string: Option<&CefString>,
         ) {
             let detail = error_string.map(CefString::to_string).unwrap_or_default();
-            send(&Event::Crashed {
-                reason: format!("The page's process stopped ({error_code}): {detail}"),
-            });
+            send(
+                self.tab,
+                &Event::Crashed {
+                    reason: format!("The page's process stopped ({error_code}): {detail}"),
+                },
+            );
         }
     }
 }
@@ -805,14 +1070,14 @@ mod application {
         if !app.isKindOfClass(HostApplication::class()) {
             anyhow::bail!("the application object was created before CEF's");
         }
-        // No Dock icon or menu bar: the page is shown inside Cheetah.
+        // No Dock icon or menu bar: the pages are shown inside Cheetah.
         app.setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
         Ok(())
     }
 }
 
-/// Removes the caches of hosts that are no longer running; a host killed with its tab can't
-/// remove its own.
+/// Removes the caches of hosts that are no longer running; a host killed with its last tab
+/// can't remove its own.
 fn remove_stale_caches(directory: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else {
         return;
@@ -853,15 +1118,6 @@ fn main() -> Result<()> {
     if code >= 0 {
         std::process::exit(code);
     }
-
-    let mut arguments = std::env::args().skip(1);
-    let frames_path = match (arguments.next().as_deref(), arguments.next()) {
-        (Some("--frames"), Some(path)) => PathBuf::from(path),
-        _ => return Err(anyhow!("usage: cheetah-chromium-host --frames <path>")),
-    };
-    FRAMES_PATH
-        .set(frames_path)
-        .map_err(|_| anyhow!("frames path set twice"))?;
 
     // Each host has its own profile, because Chromium allows one process per profile.
     let temporary = std::env::temp_dir();
@@ -922,9 +1178,42 @@ mod tests {
 
     #[test]
     fn test_commands_parse() {
-        let command: Command =
-            serde_json::from_str(r#"{"type":"resize","width":800,"height":600,"scale":2.0}"#)
-                .unwrap();
-        assert!(matches!(command, Command::Resize { width: 800, .. }));
+        let incoming: Incoming = serde_json::from_str(
+            r#"{"tab":3,"type":"resize","width":800,"height":600,"scale":2.0}"#,
+        )
+        .unwrap();
+        assert_eq!(incoming.tab, 3);
+        assert!(matches!(
+            incoming.command,
+            Command::Resize { width: 800, .. }
+        ));
+    }
+
+    #[test]
+    fn test_damage_bounds_dirty_rects() {
+        let rects = [
+            Rect {
+                x: 10,
+                y: 20,
+                width: 5,
+                height: 5,
+            },
+            Rect {
+                x: -4,
+                y: 30,
+                width: 10,
+                height: 100,
+            },
+        ];
+        assert_eq!(
+            Damage::from_rects(Some(&rects), 50, 60),
+            Damage {
+                left: 0,
+                top: 20,
+                right: 15,
+                bottom: 60,
+            }
+        );
+        assert_eq!(Damage::from_rects(None, 50, 60), Damage::full(50, 60));
     }
 }
