@@ -176,7 +176,7 @@ pub fn relay(socket: &str, token: &str) -> ! {
 
     let connected = connect(socket).and_then(|(mut reader, mut writer)| {
         writer.write_all(format!("{token}\n").as_bytes())?;
-        std::thread::spawn(move || {
+        let replies = std::thread::spawn(move || {
             let mut stdout = std::io::stdout();
             let mut buffer = [0; 64 * 1024];
             loop {
@@ -191,6 +191,12 @@ pub fn relay(socket: &str, token: &str) -> ! {
             }
         });
         std::io::copy(&mut std::io::stdin().lock(), &mut writer)?;
+        // The agent closed its side: let Cheetah answer what it has already sent, which ends
+        // with Cheetah closing the connection.
+        #[cfg(not(target_os = "windows"))]
+        writer.shutdown(std::net::Shutdown::Write)?;
+        drop(writer);
+        replies.join().ok();
         Ok(())
     });
     match connected {
