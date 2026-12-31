@@ -1,8 +1,7 @@
-use futures::channel::mpsc;
 use gpui::{Context, Pixels, Point, WeakEntity, Window};
 use workspace::SplitDirection;
 
-use crate::{BrowserView, BrowserViewEvent, ToggleDevTools};
+use crate::{BrowserView, BrowserViewEvent, ToggleDevTools, engine_channels};
 use ui::prelude::*;
 
 impl BrowserView {
@@ -45,7 +44,7 @@ impl BrowserView {
         if let Some(engine) = self.engine.as_mut() {
             engine.inspect(position);
         }
-        if let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) {
+        if let Some(workspace) = self.workspace.upgrade() {
             window.defer(cx, move |window, cx| {
                 workspace.update(cx, |workspace, cx| {
                     workspace.activate_item(&tools, true, true, window, cx);
@@ -60,20 +59,20 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self.workspace.as_ref().and_then(WeakEntity::upgrade) else {
+        let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let (events, event_stream) = mpsc::unbounded();
+        let (channels, streams) = engine_channels();
         let Some(engine) = self
             .engine
             .as_mut()
-            .and_then(|engine| engine.open_dev_tools(inspect_at, events))
+            .and_then(|engine| engine.open_dev_tools(inspect_at, channels))
         else {
             return;
         };
+        let weak_workspace = self.workspace.clone();
         let tools = cx.new(|cx| {
-            let event_task = Self::listen(event_stream, window, cx);
-            let mut tools = Self::with_engine(Some(engine), None, event_task, window, cx);
+            let mut tools = Self::with_engine(Ok(engine), streams, weak_workspace, window, cx);
             tools.is_dev_tools = true;
             tools
         });

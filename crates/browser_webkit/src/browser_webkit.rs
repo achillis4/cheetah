@@ -7,8 +7,7 @@
 mod delegate;
 
 use anyhow::Result;
-use browser::{BrowserEngine, BrowserEngineProvider, BrowserEvent};
-use futures::channel::mpsc;
+use browser::{BrowserEngine, BrowserEngineProvider, EngineChannels};
 use gpui::{App, Window};
 
 pub fn init(cx: &mut App) {
@@ -24,17 +23,17 @@ impl BrowserEngineProvider for WebKitProvider {
 
     fn create(
         &self,
-        events: mpsc::UnboundedSender<BrowserEvent>,
+        channels: EngineChannels,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Box<dyn BrowserEngine>> {
         #[cfg(target_os = "macos")]
         {
-            Ok(Box::new(macos::WebKitEngine::new(events, window, cx)?))
+            Ok(Box::new(macos::WebKitEngine::new(channels, window, cx)?))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (events, window, cx);
+            let _ = (channels, window, cx);
             Err(anyhow::anyhow!("the WebKit engine is only built for macOS"))
         }
     }
@@ -45,7 +44,7 @@ mod macos {
     use std::{ffi::c_void, ptr, time::Duration};
 
     use anyhow::{Context as _, Result};
-    use browser::{BrowserEngine, BrowserEvent, native_view};
+    use browser::{BrowserEngine, BrowserEvent, EngineChannels, native_view};
     use futures::{StreamExt as _, channel::mpsc};
     use gpui::{App, BackgroundExecutor, Bounds, ForegroundExecutor, Pixels, Task, Window};
     use objc2::{
@@ -210,8 +209,16 @@ mod macos {
         }
     }
 
+    /// What every page in a window needs, kept so that the delegate can build popups.
+    #[derive(Clone)]
+    pub struct EngineContext {
+        pub parent: Retained<NSView>,
+        pub foreground_executor: ForegroundExecutor,
+        pub background_executor: BackgroundExecutor,
+    }
+
     pub struct WebKitEngine {
-        webview: Retained<WKWebView>,
+        pub(crate) webview: Retained<WKWebView>,
         parent: Retained<NSView>,
         observer: Retained<PageObserver>,
         /// The web view holds its delegate weakly.
@@ -225,11 +232,7 @@ mod macos {
     }
 
     impl WebKitEngine {
-        pub fn new(
-            events: mpsc::UnboundedSender<BrowserEvent>,
-            window: &mut Window,
-            cx: &mut App,
-        ) -> Result<Self> {
+        pub fn new(channels: EngineChannels, window: &mut Window, cx: &mut App) -> Result<Self> {
             anyhow::ensure!(
                 supported(),
                 "The browser needs macOS {} or later.",
@@ -238,24 +241,53 @@ mod macos {
             let main_thread = MainThreadMarker::new().context("not on the main thread")?;
             let parent =
                 native_view::window_content_view(window).context("the window has no view")?;
-            // SAFETY: created on the main thread with a fresh configuration.
-            let webview = unsafe {
+            let context = EngineContext {
+                parent,
+                foreground_executor: cx.foreground_executor().clone(),
+                background_executor: cx.background_executor().clone(),
+            };
+            // SAFETY: a fresh configuration, on the main thread.
+            let configuration = unsafe {
                 let configuration = WKWebViewConfiguration::new(main_thread);
                 // Off by default for embedded web views; WebKit then shows the element in a
                 // fullscreen window of its own and puts the view back afterwards.
                 configuration
                     .preferences()
                     .setElementFullscreenEnabled(true);
+                configuration
+            };
+            Ok(Self::build(&configuration, context, channels, main_thread))
+        }
+
+        /// A page with the given configuration. Popups must use the one WebKit passes for them,
+        /// which shares the opener's process and data.
+        pub fn build(
+            configuration: &WKWebViewConfiguration,
+            context: EngineContext,
+            channels: EngineChannels,
+            main_thread: MainThreadMarker,
+        ) -> Self {
+            let EngineContext {
+                parent,
+                foreground_executor,
+                background_executor,
+            } = context.clone();
+            // SAFETY: created on the main thread.
+            let webview = unsafe {
                 WKWebView::initWithFrame_configuration(
                     WKWebView::alloc(main_thread),
                     NSRect::ZERO,
-                    &configuration,
+                    configuration,
                 )
             };
             webview.setHidden(true);
-            let delegate = PageDelegate::new(events.clone(), main_thread);
+            let events = channels.events.clone();
+            let delegate = PageDelegate::new(channels, context, main_thread);
             // SAFETY: the engine keeps the delegate alive for as long as the web view.
-            unsafe { webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+            unsafe {
+                webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+                webview.setUIDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            }
 
             // KVO reports changes while WebKit makes them, so nothing runs while the page is
             // quiet; the task reads the whole state once for each batch of changes.
@@ -282,9 +314,9 @@ mod macos {
                 }
             }
 
-            let state_task = cx.spawn({
+            let state_task = foreground_executor.spawn({
                 let webview = webview.clone();
-                async move |_| {
+                async move {
                     let mut previous = PageState::default();
                     while changes.next().await.is_some() {
                         while changes.try_recv().is_ok() {}
@@ -295,18 +327,18 @@ mod macos {
                 }
             });
 
-            Ok(Self {
+            Self {
                 webview,
                 parent,
                 observer,
                 _delegate: delegate,
                 observed_window,
                 bounds: None,
-                foreground_executor: cx.foreground_executor().clone(),
-                background_executor: cx.background_executor().clone(),
+                foreground_executor,
+                background_executor,
                 detach_task: None,
                 _state_task: state_task,
-            })
+            }
         }
     }
 

@@ -138,6 +138,8 @@ pub enum BrowserEvent {
     DownloadChanged(Download),
     /// The page waits for files, through [`BrowserEngine::choose_files`].
     FilesRequested(FileRequest),
+    /// The page called `window.close()`.
+    CloseRequested,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +154,47 @@ pub enum ZoomChange {
     In,
     Out,
     Reset,
+}
+
+/// What an engine needs the app to act on or answer, in the order the page asked.
+pub enum BrowserRequest {
+    /// The page opened a page of its own, through a `target="_blank"` link or `window.open`.
+    /// The engine has already created it, because engines hand the new page to its opener at
+    /// once, so the opener can script it.
+    NewPage { page: EnginePage, background: bool },
+    /// The user opened a link in a new tab, with Cmd+click or a middle click.
+    OpenInNewTab { url: String, background: bool },
+}
+
+/// A page an engine created, with the streams of what it reports.
+pub struct EnginePage {
+    pub engine: Box<dyn BrowserEngine>,
+    pub streams: EngineStreams,
+}
+
+/// Where an engine sends what it reports about its page.
+#[derive(Clone)]
+pub struct EngineChannels {
+    pub events: mpsc::UnboundedSender<BrowserEvent>,
+    pub requests: mpsc::UnboundedSender<BrowserRequest>,
+}
+
+/// The item's end of [`EngineChannels`].
+pub struct EngineStreams {
+    events: mpsc::UnboundedReceiver<BrowserEvent>,
+    requests: mpsc::UnboundedReceiver<BrowserRequest>,
+}
+
+pub fn engine_channels() -> (EngineChannels, EngineStreams) {
+    let (events, event_stream) = mpsc::unbounded();
+    let (requests, request_stream) = mpsc::unbounded();
+    (
+        EngineChannels { events, requests },
+        EngineStreams {
+            events: event_stream,
+            requests: request_stream,
+        },
+    )
 }
 
 /// Input for frames-mode engines. Positions are in logical pixels from the top left of the
@@ -231,7 +274,7 @@ pub trait BrowserEngine {
     fn open_dev_tools(
         &mut self,
         _inspect_at: Option<Point<Pixels>>,
-        _events: mpsc::UnboundedSender<BrowserEvent>,
+        _channels: EngineChannels,
     ) -> Option<Box<dyn BrowserEngine>> {
         None
     }
@@ -270,7 +313,7 @@ pub trait BrowserEngineProvider {
     fn name(&self) -> &'static str;
     fn create(
         &self,
-        events: mpsc::UnboundedSender<BrowserEvent>,
+        channels: EngineChannels,
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Box<dyn BrowserEngine>>;
@@ -327,7 +370,8 @@ pub fn open_beside(
         return;
     }
     let focused = window.focused(cx);
-    let view = cx.new(|cx| BrowserView::new(Some(url), window, cx));
+    let weak_workspace = cx.weak_entity();
+    let view = cx.new(|cx| BrowserView::new(Some(url), weak_workspace, window, cx));
     let pane = workspace.adjacent_pane(window, cx);
     pane.update(cx, |pane, cx| {
         pane.add_item(Box::new(view), false, false, None, window, cx)
@@ -379,7 +423,8 @@ fn open(
     cx: &mut Context<Workspace>,
 ) {
     let has_url = url.is_some();
-    let view = cx.new(|cx| BrowserView::new(url, window, cx));
+    let weak_workspace = cx.weak_entity();
+    let view = cx.new(|cx| BrowserView::new(url, weak_workspace, window, cx));
     workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
     if !has_url {
         view.update(cx, |view, cx| {
@@ -423,6 +468,42 @@ fn is_local_page(url: &str) -> bool {
         })
 }
 
+/// Opens a page that `opener` asked for in a tab next to it.
+fn open_requested_page(
+    workspace: &mut Workspace,
+    opener: &Entity<BrowserView>,
+    request: BrowserRequest,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let weak_workspace = cx.weak_entity();
+    let (view, background) = match request {
+        BrowserRequest::NewPage { page, background } => (
+            cx.new(|cx| BrowserView::for_page(page, weak_workspace, window, cx)),
+            background,
+        ),
+        BrowserRequest::OpenInNewTab { url, background } => (
+            cx.new(|cx| BrowserView::new(Some(url), weak_workspace, window, cx)),
+            background,
+        ),
+    };
+    let pane = workspace
+        .pane_for(opener)
+        .unwrap_or_else(|| workspace.active_pane().clone());
+    let index = pane.read(cx).index_for_item(opener).map(|index| index + 1);
+    pane.update(cx, |pane, cx| {
+        pane.add_item_inner(
+            Box::new(view),
+            !background,
+            !background,
+            !background,
+            index,
+            window,
+            cx,
+        );
+    });
+}
+
 /// Turns what was typed in the address bar into a URL.
 pub fn url_from_input(input: &str) -> String {
     let input = input.trim();
@@ -456,8 +537,8 @@ struct LoadError {
 }
 
 pub struct BrowserView {
+    workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
-    workspace: Option<WeakEntity<Workspace>>,
     address_bar: Entity<Editor>,
     engine: Option<Box<dyn BrowserEngine>>,
     engine_error: Option<SharedString>,
@@ -491,23 +572,39 @@ pub struct BrowserView {
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
     _event_task: Task<()>,
+    _request_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl BrowserView {
-    pub fn new(url: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (engine, engine_error, event_task) = Self::start_engine(window, cx);
-        let mut this = Self::with_engine(engine, engine_error, event_task, window, cx);
+    pub fn new(
+        url: Option<String>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (engine, streams) = Self::start_engine(window, cx);
+        let mut this = Self::with_engine(engine, streams, workspace, window, cx);
         if let Some(url) = url {
             this.navigate(&url, window, cx);
         }
         this
     }
 
+    /// A tab for a page the engine already created, such as a popup.
+    pub fn for_page(
+        page: EnginePage,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_engine(Ok(page.engine), page.streams, workspace, window, cx)
+    }
+
     fn with_engine(
-        engine: Option<Box<dyn BrowserEngine>>,
-        engine_error: Option<SharedString>,
-        event_task: Task<()>,
+        engine: Result<Box<dyn BrowserEngine>, SharedString>,
+        streams: EngineStreams,
+        workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -517,6 +614,11 @@ impl BrowserView {
             editor.set_placeholder_text(&t!("Enter a URL or search"), window, cx);
             editor
         });
+        let (engine, engine_error) = match engine {
+            Ok(engine) => (Some(engine), None),
+            Err(error) => (None, Some(error)),
+        };
+        let (event_task, request_task) = Self::listen(streams, window, cx);
 
         let subscriptions = vec![
             cx.on_blur(&focus_handle, window, |this, _, _| {
@@ -535,8 +637,8 @@ impl BrowserView {
         ];
 
         Self {
+            workspace,
             focus_handle,
-            workspace: None,
             address_bar,
             engine,
             engine_error,
@@ -564,6 +666,7 @@ impl BrowserView {
             content_bounds: None,
             shown: false,
             _event_task: event_task,
+            _request_task: request_task,
             _subscriptions: subscriptions,
         }
     }
@@ -571,36 +674,32 @@ impl BrowserView {
     fn start_engine(
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> (
-        Option<Box<dyn BrowserEngine>>,
-        Option<SharedString>,
-        Task<()>,
-    ) {
-        let (events, event_stream) = mpsc::unbounded();
-        let (engine, engine_error) = match cx.try_global::<GlobalEngineProvider>() {
+    ) -> (Result<Box<dyn BrowserEngine>, SharedString>, EngineStreams) {
+        let (channels, streams) = engine_channels();
+        let engine = match cx.try_global::<GlobalEngineProvider>() {
             Some(provider) => {
                 let provider = provider.0.clone();
-                match provider.create(events, window, cx) {
-                    Ok(engine) => (Some(engine), None),
-                    Err(error) => {
-                        log::error!("could not start the {} engine: {error:#}", provider.name());
-                        (None, Some(SharedString::from(format!("{error:#}"))))
-                    }
-                }
+                provider.create(channels, window, cx).map_err(|error| {
+                    log::error!("could not start the {} engine: {error:#}", provider.name());
+                    SharedString::from(format!("{error:#}"))
+                })
             }
-            None => (None, Some(t!("This build has no browser engine."))),
+            None => Err(t!("This build has no browser engine.")),
         };
-
-        (engine, engine_error, Self::listen(event_stream, window, cx))
+        (engine, streams)
     }
 
     fn listen(
-        mut events: mpsc::UnboundedReceiver<BrowserEvent>,
+        streams: EngineStreams,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Task<()> {
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(event) = events.next().await {
+    ) -> (Task<()>, Task<()>) {
+        let EngineStreams {
+            events: mut event_stream,
+            requests: mut request_stream,
+        } = streams;
+        let event_task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = event_stream.next().await {
                 if this
                     .update_in(cx, |this, window, cx| this.handle_event(event, window, cx))
                     .is_err()
@@ -608,7 +707,25 @@ impl BrowserView {
                     break;
                 }
             }
-        })
+        });
+        // Requests that open tabs are handled outside of this view's update: adding a tab
+        // deactivates this one, which updates it.
+        let request_task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(request) = request_stream.next().await {
+                let Ok(workspace) = this.read_with(cx, |this, _| this.workspace.clone()) else {
+                    break;
+                };
+                let Some(opener) = this.upgrade() else {
+                    break;
+                };
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        open_requested_page(workspace, &opener, request, window, cx);
+                    })
+                    .ok();
+            }
+        });
+        (event_task, request_task)
     }
 
     /// Replaces an engine that stopped or never started. The new one has no page yet.
@@ -620,7 +737,12 @@ impl BrowserView {
         {
             return false;
         }
-        (self.engine, self.engine_error, self._event_task) = Self::start_engine(window, cx);
+        let (engine, streams) = Self::start_engine(window, cx);
+        (self.engine, self.engine_error) = match engine {
+            Ok(engine) => (Some(engine), None),
+            Err(error) => (None, Some(error)),
+        };
+        (self._event_task, self._request_task) = Self::listen(streams, window, cx);
         self.loading = false;
         self.can_go_back = false;
         self.can_go_forward = false;
@@ -721,6 +843,7 @@ impl BrowserView {
                 self.loading = false;
                 self.crash = Some(reason.into());
             }
+            BrowserEvent::CloseRequested => cx.emit(BrowserViewEvent::Closed),
             BrowserEvent::LoadFailed { url, description } => {
                 self.loading = false;
                 let url = if url.is_empty() {
@@ -738,33 +861,29 @@ impl BrowserView {
     }
 
     fn ask_for_files(&mut self, request: FileRequest, window: &mut Window, cx: &mut Context<Self>) {
-        let paths = self
-            .workspace
-            .as_ref()
-            .and_then(|workspace| workspace.upgrade())
-            .map(|workspace| {
-                workspace.update(cx, |workspace, cx| {
-                    let lister = DirectoryLister::Local(
-                        workspace.project().clone(),
-                        workspace.app_state().fs.clone(),
-                    );
-                    match request {
-                        FileRequest::Save { suggested_name } => {
-                            workspace.prompt_for_new_path(lister, suggested_name, window, cx)
-                        }
-                        FileRequest::Open { .. } | FileRequest::OpenFolder => {
-                            let directories = request == FileRequest::OpenFolder;
-                            let options = PathPromptOptions {
-                                files: !directories,
-                                directories,
-                                multiple: request == FileRequest::Open { multiple: true },
-                                prompt: None,
-                            };
-                            workspace.prompt_for_open_path(options, lister, window, cx)
-                        }
+        let paths = self.workspace.upgrade().map(|workspace| {
+            workspace.update(cx, |workspace, cx| {
+                let lister = DirectoryLister::Local(
+                    workspace.project().clone(),
+                    workspace.app_state().fs.clone(),
+                );
+                match request {
+                    FileRequest::Save { suggested_name } => {
+                        workspace.prompt_for_new_path(lister, suggested_name, window, cx)
                     }
-                })
-            });
+                    FileRequest::Open { .. } | FileRequest::OpenFolder => {
+                        let directories = request == FileRequest::OpenFolder;
+                        let options = PathPromptOptions {
+                            files: !directories,
+                            directories,
+                            multiple: request == FileRequest::Open { multiple: true },
+                            prompt: None,
+                        };
+                        workspace.prompt_for_open_path(options, lister, window, cx)
+                    }
+                }
+            })
+        });
         cx.spawn_in(window, async move |this, cx| {
             let paths = match paths {
                 Some(paths) => paths.await.ok().flatten().unwrap_or_default(),
@@ -786,16 +905,13 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(workspace) = self
-            .workspace
-            .as_ref()
-            .and_then(|workspace| workspace.upgrade())
-        else {
+        let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
         // Showing the new tab hides this one, which is being updated here.
         window.defer(cx, move |window, cx| {
-            let view = cx.new(|cx| BrowserView::new(Some(url), window, cx));
+            let weak_workspace = workspace.downgrade();
+            let view = cx.new(|cx| BrowserView::new(Some(url), weak_workspace, window, cx));
             let pane = workspace.read(cx).active_pane().clone();
             pane.update(cx, |pane, cx| {
                 let shows_view = !in_background;
@@ -1363,7 +1479,7 @@ impl Item for BrowserView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) {
-        self.workspace = Some(workspace.weak_handle());
+        self.workspace = workspace.weak_handle();
     }
 
     fn deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1386,6 +1502,7 @@ mod tests {
         stopped: bool,
         tools_events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         events: Option<mpsc::UnboundedSender<BrowserEvent>>,
+        requests: Option<mpsc::UnboundedSender<BrowserRequest>>,
     }
 
     struct FakeEngine(Rc<RefCell<EngineLog>>);
@@ -1440,11 +1557,11 @@ mod tests {
         fn open_dev_tools(
             &mut self,
             inspect_at: Option<Point<Pixels>>,
-            events: mpsc::UnboundedSender<BrowserEvent>,
+            channels: EngineChannels,
         ) -> Option<Box<dyn BrowserEngine>> {
             let mut log = self.0.borrow_mut();
             log.calls.push(format!("tools {inspect_at:?}"));
-            log.tools_events = Some(events);
+            log.tools_events = Some(channels.events);
             Some(Box::new(FakeEngine(Rc::default())))
         }
         fn inspect(&mut self, _: Point<Pixels>) {
@@ -1493,12 +1610,13 @@ mod tests {
 
         fn create(
             &self,
-            events: mpsc::UnboundedSender<BrowserEvent>,
+            channels: EngineChannels,
             _: &mut Window,
             _: &mut App,
         ) -> Result<Box<dyn BrowserEngine>> {
             let mut log = self.0.borrow_mut();
-            log.events = Some(events);
+            log.events = Some(channels.events);
+            log.requests = Some(channels.requests);
             log.stopped = false;
             drop(log);
             Ok(Box::new(FakeEngine(self.0.clone())))
@@ -2011,7 +2129,6 @@ mod tests {
         );
     }
 
-
     #[gpui::test]
     async fn test_failed_load_shows_an_error_page_that_retries(cx: &mut TestAppContext) {
         let (log, workspace, mut cx) = browser_workspace(cx).await;
@@ -2048,6 +2165,78 @@ mod tests {
         view.update_in(cx, |view, window, cx| view.reload(&Reload, window, cx));
         assert_eq!(take_calls(&log), ["reload"]);
         view.read_with(cx, |view, _| assert!(view.crash.is_none()));
+    }
+
+    #[gpui::test]
+    async fn test_pages_open_new_tabs_next_to_their_opener(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let opener = open_page("example.com", &workspace, cx);
+        let requests = log.borrow().requests.clone().unwrap();
+        open_page("example.org", &workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&opener, true, true, window, cx);
+        });
+        let tab_titles = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                let pane = workspace.active_pane().read(cx);
+                let titles = pane
+                    .items()
+                    .map(|item| item.tab_content_text(0, cx).to_string())
+                    .collect::<Vec<_>>();
+                let active = pane.active_item().unwrap().tab_content_text(0, cx);
+                (titles, active.to_string())
+            })
+        };
+
+        // A link opened with Cmd+click goes in a background tab next to its page.
+        requests
+            .unbounded_send(BrowserRequest::OpenInNewTab {
+                url: "https://example.com/next".into(),
+                background: true,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            tab_titles(cx),
+            (
+                vec![
+                    "https://example.com".to_string(),
+                    "https://example.com/next".to_string(),
+                    "https://example.org".to_string(),
+                ],
+                "https://example.com".to_string()
+            )
+        );
+
+        // A popup the engine made becomes the active tab.
+        let (channels, streams) = engine_channels();
+        requests
+            .unbounded_send(BrowserRequest::NewPage {
+                page: EnginePage {
+                    engine: Box::new(FakeEngine(log)),
+                    streams,
+                },
+                background: false,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        channels
+            .events
+            .unbounded_send(BrowserEvent::TitleChanged("Sign in".into()))
+            .unwrap();
+        cx.run_until_parked();
+        let (titles, active) = tab_titles(cx);
+        assert_eq!(titles[1], "Sign in");
+        assert_eq!(active, "Sign in");
+
+        // The popup closes its own tab.
+        channels
+            .events
+            .unbounded_send(BrowserEvent::CloseRequested)
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!tab_titles(cx).0.contains(&"Sign in".to_string()));
     }
 
     #[gpui::test]

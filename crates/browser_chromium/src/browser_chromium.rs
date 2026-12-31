@@ -23,7 +23,7 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use browser::{
     BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, Download, DownloadState,
-    FileRequest, PageDialog, PageDialogKind, PageEdit, PageMenu, ZoomChange,
+    EngineChannels, FileRequest, PageDialog, PageDialogKind, PageEdit, PageMenu, ZoomChange,
 };
 use futures::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, StreamExt as _, channel::mpsc,
@@ -627,11 +627,11 @@ impl BrowserEngineProvider for ChromiumProvider {
 
     fn create(
         &self,
-        events: mpsc::UnboundedSender<BrowserEvent>,
+        channels: EngineChannels,
         _: &mut Window,
         cx: &mut App,
     ) -> Result<Box<dyn BrowserEngine>> {
-        let engine = ChromiumEngine::new(self.host(cx)?, events);
+        let engine = ChromiumEngine::new(self.host(cx)?, channels.events);
         engine.send(HostCommand::Create);
         Ok(Box::new(engine))
     }
@@ -774,9 +774,9 @@ impl BrowserEngine for ChromiumEngine {
     fn open_dev_tools(
         &mut self,
         inspect_at: Option<Point<Pixels>>,
-        events: mpsc::UnboundedSender<BrowserEvent>,
+        channels: EngineChannels,
     ) -> Option<Box<dyn BrowserEngine>> {
-        let tools = ChromiumEngine::new(self.host.clone(), events);
+        let tools = ChromiumEngine::new(self.host.clone(), channels.events);
         self.send(HostCommand::OpenDevTools {
             tools: tools.tab,
             x: inspect_at.map(|position| f32::from(position.x) as i32),
