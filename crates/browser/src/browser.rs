@@ -18,8 +18,7 @@ use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
     Action, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
     KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, Render, ScrollWheelEvent, Subscription, Task, WeakEntity, Window, actions,
-    canvas,
+    Pixels, Point, Render, ScrollWheelEvent, Subscription, Task, Window, actions, canvas,
 };
 use i18n::t;
 use schemars::JsonSchema;
@@ -110,8 +109,8 @@ pub trait BrowserEngine {
     fn stop(&mut self);
     /// The content area, in window coordinates, after every layout that changed it.
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, window: &mut Window);
-    /// Whether the content area is on screen: a native view must hide when its tab is not
-    /// shown or something is drawn over it.
+    /// Whether the content area is on screen. GPUI draws over frames, so this changes only when
+    /// the tab is shown or hidden.
     fn set_visible(&mut self, visible: bool);
     fn focus(&mut self, window: &mut Window);
     /// The latest frame of a frames-mode engine.
@@ -166,8 +165,7 @@ fn open(
     cx: &mut Context<Workspace>,
 ) {
     let has_url = url.is_some();
-    let weak_workspace = cx.weak_entity();
-    let view = cx.new(|cx| BrowserView::new(url, weak_workspace, window, cx));
+    let view = cx.new(|cx| BrowserView::new(url, window, cx));
     workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
     if !has_url {
         view.update(cx, |view, cx| {
@@ -217,19 +215,12 @@ pub struct BrowserView {
     content_bounds: Option<Bounds<Pixels>>,
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
-    covered: bool,
-    workspace: WeakEntity<Workspace>,
     _event_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl BrowserView {
-    pub fn new(
-        url: Option<String>,
-        workspace: WeakEntity<Workspace>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(url: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let address_bar = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
@@ -284,8 +275,6 @@ impl BrowserView {
             crash: None,
             content_bounds: None,
             shown: false,
-            covered: false,
-            workspace,
             _event_task: event_task,
             _subscriptions: subscriptions,
         };
@@ -401,7 +390,7 @@ impl BrowserView {
         }
         if !self.shown {
             self.shown = true;
-            engine.set_visible(!self.covered);
+            engine.set_visible(true);
         }
     }
 
@@ -483,18 +472,7 @@ impl Drop for BrowserView {
 }
 
 impl Render for BrowserView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let covered = self.workspace.upgrade().is_some_and(|workspace| {
-            workspace.update(cx, |workspace, cx| workspace.has_active_modal(window, cx))
-        });
-        if covered != self.covered {
-            self.covered = covered;
-            self.shown = false;
-            if covered {
-                self.hide();
-            }
-        }
-
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "macos")]
         let frame = self.engine.as_mut().and_then(|engine| engine.frame());
         let this = cx.weak_entity();
