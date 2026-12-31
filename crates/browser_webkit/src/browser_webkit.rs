@@ -295,6 +295,9 @@ mod macos {
         background_executor: BackgroundExecutor,
         detach_task: Option<Task<()>>,
         _state_task: Task<()>,
+        /// Kept, since WebKit discards a named world's globals once nothing holds the world,
+        /// and scripts in it rely on what earlier ones left.
+        isolated_world: Retained<WKContentWorld>,
     }
 
     impl WebKitEngine {
@@ -454,6 +457,10 @@ mod macos {
                 }
             });
 
+            // SAFETY: content worlds are created on the main thread.
+            let isolated_world = unsafe {
+                WKContentWorld::worldWithName(&NSString::from_str(ISOLATED_WORLD_NAME), main_thread)
+            };
             Self {
                 webview,
                 parent,
@@ -465,6 +472,7 @@ mod macos {
                 background_executor,
                 detach_task: None,
                 _state_task: state_task,
+                isolated_world,
             }
         }
     }
@@ -584,15 +592,10 @@ mod macos {
         fn evaluate(&mut self, script: &str, world: ScriptWorld) -> ScriptResult {
             let (done, result) = oneshot::channel();
             let main_thread = self.webview.mtm();
-            // SAFETY: content worlds are created on the main thread.
-            let world = unsafe {
-                match world {
-                    ScriptWorld::Page => WKContentWorld::pageWorld(main_thread),
-                    ScriptWorld::Isolated => WKContentWorld::worldWithName(
-                        &NSString::from_str(ISOLATED_WORLD_NAME),
-                        main_thread,
-                    ),
-                }
+            let world = match world {
+                // SAFETY: content worlds are created on the main thread.
+                ScriptWorld::Page => unsafe { WKContentWorld::pageWorld(main_thread) },
+                ScriptWorld::Isolated => self.isolated_world.clone(),
             };
             // WebKit returns plain objects as dictionaries; JSON keeps the script's values exact.
             let body =
