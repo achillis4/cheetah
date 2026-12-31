@@ -622,6 +622,51 @@ impl MarkdownPreviewView {
         .detach();
     }
 
+    /// Whether opening a Markdown file shows the preview in place of the editor.
+    pub fn opens_markdown_files_in_preview(cx: &App) -> bool {
+        MarkdownPreviewSettings::get_global(cx).open_markdown_files_in_preview
+    }
+
+    /// Opens the file in a text editor, even when Markdown files open in the preview.
+    pub fn open_source_for_project_path(
+        project_path: ProjectPath,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let open_buffer = workspace
+            .project()
+            .update(cx, |project, cx| project.open_buffer(project_path, cx));
+
+        cx.spawn_in(window, async move |workspace, mut cx| {
+            let Some(buffer) = open_buffer
+                .await
+                .notify_workspace_async_err(workspace.clone(), &mut cx)
+            else {
+                return;
+            };
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    let open_editor = workspace.items_of_type::<Editor>(cx).find(|editor| {
+                        editor.read(cx).buffer().read(cx).as_singleton().as_ref() == Some(&buffer)
+                    });
+                    if let Some(editor) = open_editor {
+                        workspace.activate_item(&editor, true, true, window, cx);
+                        return;
+                    }
+                    let project = workspace.project().clone();
+                    let editor = cx.new(|cx| Editor::for_buffer(buffer, Some(project), window, cx));
+                    // Adding the editor emits `ItemAdded`; suppress its automatic preview once.
+                    cx.global_mut::<SuppressedAutoPreviews>()
+                        .0
+                        .insert(editor.entity_id());
+                    workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+                })
+                .ok();
+        })
+        .detach();
+    }
+
     pub fn is_markdown_file(editor: &Entity<Editor>, cx: &App) -> bool {
         let buffer = editor.read(cx).buffer().read(cx);
         if let Some(buffer) = buffer.as_singleton()
@@ -3848,6 +3893,48 @@ mod tests {
 
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
         assert_no_markdown_preview_items(cx, &multi_workspace);
+    }
+
+    #[gpui::test]
+    async fn open_source_opens_an_editor_when_auto_preview_is_enabled(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) =
+            markdown_workspace(cx, json!({ "note.md": "# Note\n" }), false).await;
+        cx.update(|cx| set_auto_preview_enabled(cx, true));
+
+        let open_source = |cx: &mut TestAppContext| {
+            multi_workspace
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.workspace().update(cx, |workspace, cx| {
+                        let project_path = test_project_path(&project, "note.md", cx);
+                        MarkdownPreviewView::open_source_for_project_path(
+                            project_path,
+                            workspace,
+                            window,
+                            cx,
+                        );
+                    })
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+
+        open_source(cx);
+        let editor = cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            assert_eq!(
+                workspace.items_of_type::<MarkdownPreviewView>(cx).count(),
+                0
+            );
+            workspace.active_item_as::<Editor>(cx).unwrap()
+        });
+
+        // Opening it again activates the same editor instead of adding another.
+        open_source(cx);
+        cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            assert_eq!(workspace.items_of_type::<Editor>(cx).count(), 1);
+            assert_eq!(workspace.active_item_as::<Editor>(cx).unwrap(), editor);
+        });
     }
 
     #[gpui::test]

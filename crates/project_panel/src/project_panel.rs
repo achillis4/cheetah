@@ -472,6 +472,9 @@ actions!(
         Redo,
         /// Opens a markdown preview for the selected file.
         OpenMarkdownPreview,
+        /// Opens the selected Markdown file in a text editor, even when Markdown files open in
+        /// the preview.
+        OpenMarkdownInEditor,
         /// Shows the size, dates, and other details of the selected entry.
         GetInfo,
         /// Opens the context menu for the selected entry.
@@ -1191,6 +1194,8 @@ impl ProjectPanel {
             let file_name = Path::new(entry_file_name(entry, worktree.root_name()));
             let is_markdown =
                 !is_dir && MarkdownPreviewView::is_markdown_path(file_name, project.languages());
+            let opens_markdown_in_preview =
+                is_markdown && MarkdownPreviewView::opens_markdown_files_in_preview(cx);
             let is_svg = !is_dir && SvgPreviewView::is_svg_path(file_name);
             let is_html = !is_dir && project.is_local() && html_preview::is_html_path(file_name);
 
@@ -1224,6 +1229,9 @@ impl ProjectPanel {
                         menu.when(is_markdown, |menu| {
                             menu.action(t!("Open Markdown Preview"), Box::new(OpenMarkdownPreview))
                         })
+                        .when(opens_markdown_in_preview, |menu| {
+                            menu.action(t!("Open in Editor"), Box::new(OpenMarkdownInEditor))
+                        })
                         .when(is_svg, |menu| {
                             menu.action(t!("Open SVG Preview"), Box::new(OpenSvgPreview))
                         })
@@ -1253,6 +1261,9 @@ impl ProjectPanel {
                                     t!("Open Markdown Preview"),
                                     Box::new(OpenMarkdownPreview),
                                 )
+                            })
+                            .when(opens_markdown_in_preview, |menu| {
+                                menu.action(t!("Open in Editor"), Box::new(OpenMarkdownInEditor))
                             })
                             .when(is_svg, |menu| {
                                 menu.action(t!("Open SVG Preview"), Box::new(OpenSvgPreview))
@@ -2079,6 +2090,33 @@ impl ProjectPanel {
         self.workspace
             .update(cx, |workspace, cx| {
                 MarkdownPreviewView::open_for_project_path(project_path, workspace, window, cx);
+            })
+            .ok();
+    }
+
+    fn open_markdown_in_editor(
+        &mut self,
+        _: &OpenMarkdownInEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((project_path, file_name)) = self.selected_file(cx) else {
+            return;
+        };
+        if !MarkdownPreviewView::is_markdown_path(
+            Path::new(file_name),
+            self.project.read(cx).languages(),
+        ) {
+            return;
+        }
+        self.workspace
+            .update(cx, |workspace, cx| {
+                MarkdownPreviewView::open_source_for_project_path(
+                    project_path,
+                    workspace,
+                    window,
+                    cx,
+                );
             })
             .ok();
     }
@@ -8097,6 +8135,7 @@ impl ProjectPanel {
                 .on_action(cx.listener(Self::open_split_vertical))
                 .on_action(cx.listener(Self::open_split_horizontal))
                 .on_action(cx.listener(Self::open_markdown_preview))
+                .on_action(cx.listener(Self::open_markdown_in_editor))
                 .on_action(cx.listener(Self::open_svg_preview))
                 .on_action(cx.listener(Self::open_html_preview))
                 .on_action(cx.listener(Self::confirm))
