@@ -256,12 +256,26 @@ pub enum BrowserRequest {
         reason: String,
         done: oneshot::Sender<bool>,
     },
+    /// The page asked to use a device. `false`, or a dropped sender, refuses.
+    Permission {
+        origin: String,
+        kind: PermissionKind,
+        done: oneshot::Sender<bool>,
+    },
     /// The user clicked a file input. `None`, or a dropped sender, chooses nothing.
     ChooseFiles {
         multiple: bool,
         directories: bool,
         done: oneshot::Sender<Option<Vec<PathBuf>>>,
     },
+}
+
+/// What a page can ask permission to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PermissionKind {
+    Camera,
+    Microphone,
+    CameraAndMicrophone,
 }
 
 /// A page an engine created, with the streams of what it reports.
@@ -589,6 +603,7 @@ fn open_requested_page(
         | BrowserRequest::Prompt { .. }
         | BrowserRequest::Credentials { .. }
         | BrowserRequest::UntrustedCertificate { .. }
+        | BrowserRequest::Permission { .. }
         | BrowserRequest::ChooseFiles { .. } => return,
     };
     let pane = workspace
@@ -675,12 +690,17 @@ enum PageDialogKind {
     Prompt(oneshot::Sender<Option<String>>),
     Credentials(oneshot::Sender<Option<(String, String)>>),
     Certificate(oneshot::Sender<bool>),
+    Permission(oneshot::Sender<bool>),
 }
 
 impl PageDialog {
-    /// What Enter answers. Going ahead to an untrusted site takes a click.
+    /// What Enter answers. Going ahead to an untrusted site, or letting a page use a device,
+    /// takes a click.
     fn enter_accepts(&self) -> bool {
-        !matches!(self.kind, PageDialogKind::Certificate(_))
+        !matches!(
+            self.kind,
+            PageDialogKind::Certificate(_) | PageDialogKind::Permission(_)
+        )
     }
 }
 
@@ -1224,6 +1244,23 @@ impl BrowserView {
                     kind: PageDialogKind::Credentials(done),
                 }
             }
+            BrowserRequest::Permission { origin, kind, done } => PageDialog {
+                title: match kind {
+                    PermissionKind::Camera => {
+                        t!("{origin} wants to use your camera", origin = origin)
+                    }
+                    PermissionKind::Microphone => {
+                        t!("{origin} wants to use your microphone", origin = origin)
+                    }
+                    PermissionKind::CameraAndMicrophone => t!(
+                        "{origin} wants to use your camera and microphone",
+                        origin = origin
+                    ),
+                },
+                message: t!("Cheetah remembers your answer until it quits."),
+                inputs: Vec::new(),
+                kind: PageDialogKind::Permission(done),
+            },
             BrowserRequest::UntrustedCertificate { host, reason, done } => PageDialog {
                 title: t!("This connection isn't private"),
                 message: t!(
@@ -1286,9 +1323,9 @@ impl BrowserView {
             .into_iter();
         match dialog.kind {
             PageDialogKind::Alert(done) => done.send(()).ok(),
-            PageDialogKind::Confirm(done) | PageDialogKind::Certificate(done) => {
-                done.send(accept).ok()
-            }
+            PageDialogKind::Confirm(done)
+            | PageDialogKind::Certificate(done)
+            | PageDialogKind::Permission(done) => done.send(accept).ok(),
             PageDialogKind::Prompt(done) => done.send(texts.next().filter(|_| accept)).ok(),
             PageDialogKind::Credentials(done) => {
                 let credentials = texts.next().zip(texts.next()).filter(|_| accept);
@@ -1314,6 +1351,7 @@ impl BrowserView {
             }
             PageDialogKind::Credentials(_) => (Some(t!("Cancel")), t!("Sign In")),
             PageDialogKind::Certificate(_) => (Some(t!("Go Back")), t!("Proceed Anyway")),
+            PageDialogKind::Permission(_) => (Some(t!("Block")), t!("Allow")),
         };
         let enter_accepts = dialog.enter_accepts();
         // A transparent layer over the whole page keeps it from being clicked while it waits.

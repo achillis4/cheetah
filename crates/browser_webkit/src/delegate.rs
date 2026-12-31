@@ -10,7 +10,7 @@ use std::{
 };
 
 use block2::{DynBlock, RcBlock};
-use browser::{BrowserEvent, BrowserRequest, EngineChannels, EnginePage};
+use browser::{BrowserEvent, BrowserRequest, EngineChannels, EnginePage, PermissionKind};
 use core_foundation::base::TCFType as _;
 use futures::channel::oneshot;
 use gpui::ForegroundExecutor;
@@ -30,10 +30,10 @@ use objc2_foundation::{
     NSURLProtectionSpace, NSURLResponse, NSURLSessionAuthChallengeDisposition,
 };
 use objc2_web_kit::{
-    WKDownload, WKDownloadDelegate, WKFrameInfo, WKNavigation, WKNavigationAction,
-    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKUIDelegate, WKWebView,
-    WKWebViewConfiguration, WKWindowFeatures,
+    WKDownload, WKDownloadDelegate, WKFrameInfo, WKMediaCaptureType, WKNavigation,
+    WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKPermissionDecision,
+    WKSecurityOrigin, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 use security_framework::trust::SecTrust;
 use sha2::{Digest as _, Sha256};
@@ -56,6 +56,8 @@ type ChallengeHandler = RcBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mu
 thread_local! {
     /// Untrusted certificates the user chose to accept, until Cheetah quits.
     static CERTIFICATE_EXCEPTIONS: RefCell<HashSet<CertificateKey>> = RefCell::default();
+    /// What the user answered when a site asked to use a device, until Cheetah quits.
+    static PERMISSIONS: RefCell<HashMap<(String, PermissionKind), bool>> = RefCell::default();
     /// Certificates the user is being asked about, with the challenges waiting for the answer.
     /// A page opens several connections at once, and each one is challenged.
     static PENDING_CERTIFICATES: RefCell<HashMap<CertificateKey, Vec<oneshot::Sender<bool>>>> =
@@ -381,6 +383,54 @@ define_class!(
             );
         }
 
+        #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
+        fn request_media_capture_permission(
+            &self,
+            _web_view: &WKWebView,
+            origin: &WKSecurityOrigin,
+            _frame: &WKFrameInfo,
+            capture_type: WKMediaCaptureType,
+            decision_handler: &DynBlock<dyn Fn(WKPermissionDecision)>,
+        ) {
+            let kind = match capture_type {
+                WKMediaCaptureType::Camera => PermissionKind::Camera,
+                WKMediaCaptureType::Microphone => PermissionKind::Microphone,
+                _ => PermissionKind::CameraAndMicrophone,
+            };
+            let origin = security_origin(origin);
+            let key = (origin.clone(), kind);
+            let decision = |granted: bool| {
+                if granted {
+                    WKPermissionDecision::Grant
+                } else {
+                    WKPermissionDecision::Deny
+                }
+            };
+            if let Some(granted) =
+                PERMISSIONS.with(|permissions| permissions.borrow().get(&key).copied())
+            {
+                decision_handler.call((decision(granted),));
+                return;
+            }
+            let (done, answer) = oneshot::channel();
+            self.request(BrowserRequest::Permission { origin, kind, done });
+            let decision_handler = decision_handler.copy();
+            self.executor()
+                .spawn(async move {
+                    // A request dropped unanswered, as when its tab closes, isn't remembered.
+                    let granted = match answer.await {
+                        Ok(granted) => {
+                            PERMISSIONS
+                                .with(|permissions| permissions.borrow_mut().insert(key, granted));
+                            granted
+                        }
+                        Err(_) => false,
+                    };
+                    decision_handler.call((decision(granted),));
+                })
+                .detach();
+        }
+
         #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
         fn run_open_panel(
             &self,
@@ -509,8 +559,13 @@ fn answer_later<T: 'static>(
 
 /// Who is asking, for the dialog's title: the frame's host, or its scheme for local pages.
 fn frame_origin(frame: &WKFrameInfo) -> String {
-    // SAFETY: getters on the frame WebKit passed, on the main thread.
+    // SAFETY: a getter on the frame WebKit passed, on the main thread.
     let origin = unsafe { frame.securityOrigin() };
+    security_origin(&origin)
+}
+
+fn security_origin(origin: &WKSecurityOrigin) -> String {
+    // SAFETY: getters on an origin WebKit passed, on the main thread.
     let host = unsafe { origin.host() }.to_string();
     if host.is_empty() {
         unsafe { origin.protocol() }.to_string()
