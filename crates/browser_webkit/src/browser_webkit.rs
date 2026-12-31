@@ -39,20 +39,73 @@ impl BrowserEngineProvider for WebKitProvider {
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use std::time::Duration;
+    use std::{ffi::c_void, ptr};
 
     use anyhow::{Context as _, Result};
     use browser::{BrowserEngine, BrowserEvent, native_view};
-    use futures::channel::mpsc;
+    use futures::{StreamExt as _, channel::mpsc};
     use gpui::{App, Bounds, Pixels, Task, Window};
-    use objc2::{MainThreadMarker, MainThreadOnly as _, rc::Retained};
-    use objc2_app_kit::NSView;
-    use objc2_foundation::{NSRect, NSString, NSURL, NSURLRequest};
+    use objc2::{
+        DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+        runtime::AnyObject,
+    };
+    use objc2_app_kit::{NSView, NSWindow};
+    use objc2_foundation::{
+        NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration as _,
+        NSObjectProtocol, NSRect, NSString, NSURL, NSURLRequest,
+    };
     use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
 
-    /// How often the page's title, URL and load state are read. KVO or a navigation delegate
-    /// would report them as they change; reading them is enough for this integration.
-    const STATE_INTERVAL: Duration = Duration::from_millis(250);
+    /// The web view's properties that make up [`PageState`], all documented as KVO compliant.
+    const WEBVIEW_KEY_PATHS: [&str; 6] = [
+        "title",
+        "URL",
+        "loading",
+        "estimatedProgress",
+        "canGoBack",
+        "canGoForward",
+    ];
+    /// The window's property that tells when the page takes the keyboard.
+    const WINDOW_KEY_PATH: &str = "firstResponder";
+
+    struct ObserverIvars {
+        changed: mpsc::UnboundedSender<()>,
+    }
+
+    define_class!(
+        // SAFETY: `NSObject` has no subclassing requirements and `PageObserver` does not
+        // implement `Drop`.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = ObserverIvars]
+        struct PageObserver;
+
+        unsafe impl NSObjectProtocol for PageObserver {}
+
+        impl PageObserver {
+            #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+            fn observe_value(
+                &self,
+                _key_path: Option<&NSString>,
+                _object: Option<&AnyObject>,
+                _change: Option<&AnyObject>,
+                _context: *mut c_void,
+            ) {
+                self.ivars().changed.unbounded_send(()).ok();
+            }
+        }
+    );
+
+    impl PageObserver {
+        fn new(
+            changed: mpsc::UnboundedSender<()>,
+            main_thread: MainThreadMarker,
+        ) -> Retained<Self> {
+            let this = Self::alloc(main_thread).set_ivars(ObserverIvars { changed });
+            // SAFETY: `NSObject`'s designated initializer.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
 
     #[derive(Clone, Default, PartialEq)]
     struct PageState {
@@ -134,6 +187,8 @@ mod macos {
     pub struct WebKitEngine {
         webview: Retained<WKWebView>,
         parent: Retained<NSView>,
+        observer: Retained<PageObserver>,
+        observed_window: Option<Retained<NSWindow>>,
         _state_task: Task<()>,
     }
 
@@ -162,12 +217,37 @@ mod macos {
             };
             webview.setHidden(true);
 
+            // KVO reports changes while WebKit makes them, so nothing runs while the page is
+            // quiet; the task reads the whole state once for each batch of changes.
+            let (changed, mut changes) = mpsc::unbounded();
+            let observer = PageObserver::new(changed, main_thread);
+            let observed_window = parent.window();
+            // SAFETY: both are removed in `Drop`, before the observer can be deallocated.
+            unsafe {
+                for key_path in WEBVIEW_KEY_PATHS {
+                    webview.addObserver_forKeyPath_options_context(
+                        &observer,
+                        &NSString::from_str(key_path),
+                        NSKeyValueObservingOptions::empty(),
+                        ptr::null_mut(),
+                    );
+                }
+                if let Some(window) = &observed_window {
+                    window.addObserver_forKeyPath_options_context(
+                        &observer,
+                        &NSString::from_str(WINDOW_KEY_PATH),
+                        NSKeyValueObservingOptions::empty(),
+                        ptr::null_mut(),
+                    );
+                }
+            }
+
             let state_task = cx.spawn({
                 let webview = webview.clone();
-                async move |cx| {
+                async move |_| {
                     let mut previous = PageState::default();
-                    loop {
-                        cx.background_executor().timer(STATE_INTERVAL).await;
+                    while changes.next().await.is_some() {
+                        while changes.try_recv().is_ok() {}
                         let state = PageState::read(&webview);
                         state.send_changes(&previous, &events);
                         previous = state;
@@ -178,6 +258,8 @@ mod macos {
             Ok(Self {
                 webview,
                 parent,
+                observer,
+                observed_window,
                 _state_task: state_task,
             })
         }
@@ -265,6 +347,19 @@ mod macos {
 
     impl Drop for WebKitEngine {
         fn drop(&mut self) {
+            // SAFETY: the same observer and key paths that `new` added.
+            unsafe {
+                for key_path in WEBVIEW_KEY_PATHS {
+                    self.webview
+                        .removeObserver_forKeyPath(&self.observer, &NSString::from_str(key_path));
+                }
+                if let Some(window) = &self.observed_window {
+                    window.removeObserver_forKeyPath(
+                        &self.observer,
+                        &NSString::from_str(WINDOW_KEY_PATH),
+                    );
+                }
+            }
             self.give_up_keyboard_focus();
             self.webview.removeFromSuperview();
         }
