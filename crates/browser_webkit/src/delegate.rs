@@ -2,21 +2,32 @@
 //! popups and, later, dialogs, uploads, downloads and logins. It turns those into the browser
 //! crate's events and requests.
 
-use std::{cell::RefCell, path::PathBuf};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    ffi::c_void,
+    path::PathBuf,
+};
 
-use block2::DynBlock;
+use block2::{DynBlock, RcBlock};
 use browser::{BrowserEvent, BrowserRequest, EngineChannels, EnginePage};
+use core_foundation::base::TCFType as _;
 use futures::channel::oneshot;
 use gpui::ForegroundExecutor;
 use objc2::{
-    DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    DefinedClass as _, MainThreadMarker, MainThreadOnly, class, define_class,
+    encode::{Encode, Encoding},
+    msg_send,
     rc::Retained,
     runtime::{Bool, ProtocolObject},
 };
 use objc2_app_kit::NSEventModifierFlags;
 use objc2_foundation::{
     NSArray, NSData, NSError, NSHTTPURLResponse, NSObject, NSObjectProtocol, NSString, NSURL,
-    NSURLResponse,
+    NSURLAuthenticationChallenge, NSURLAuthenticationMethodDefault,
+    NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest,
+    NSURLAuthenticationMethodServerTrust, NSURLCredential, NSURLCredentialPersistence,
+    NSURLProtectionSpace, NSURLResponse, NSURLSessionAuthChallengeDisposition,
 };
 use objc2_web_kit::{
     WKDownload, WKDownloadDelegate, WKFrameInfo, WKNavigation, WKNavigationAction,
@@ -24,6 +35,8 @@ use objc2_web_kit::{
     WKNavigationResponsePolicy, WKNavigationType, WKOpenPanelParameters, WKUIDelegate, WKWebView,
     WKWebViewConfiguration, WKWindowFeatures,
 };
+use security_framework::trust::SecTrust;
+use sha2::{Digest as _, Sha256};
 
 use crate::macos::{EngineContext, WebKitEngine};
 
@@ -31,6 +44,33 @@ use crate::macos::{EngineContext, WebKitEngine};
 const URL_ERROR_CANCELLED: isize = -999;
 /// `WebKitErrorDomain`'s code for a load that became a download or was refused by a policy.
 const WEBKIT_ERROR_FRAME_LOAD_INTERRUPTED: isize = 102;
+
+/// How many times a refused user name and password are asked for again.
+const MAX_CREDENTIAL_RETRIES: isize = 3;
+
+/// A certificate, as the host it was presented for and the SHA-256 of its DER encoding.
+type CertificateKey = (String, Vec<u8>);
+
+type ChallengeHandler = RcBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>;
+
+thread_local! {
+    /// Untrusted certificates the user chose to accept, until Cheetah quits.
+    static CERTIFICATE_EXCEPTIONS: RefCell<HashSet<CertificateKey>> = RefCell::default();
+    /// Certificates the user is being asked about, with the challenges waiting for the answer.
+    /// A page opens several connections at once, and each one is challenged.
+    static PENDING_CERTIFICATES: RefCell<HashMap<CertificateKey, Vec<oneshot::Sender<bool>>>> =
+        RefCell::default();
+}
+
+/// A `SecTrustRef`, with the encoding the Objective-C runtime checks message arguments against.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct SecTrustPointer(*mut c_void);
+
+// SAFETY: a pointer to the opaque `__SecTrust` struct, as `SecTrustRef` is declared.
+unsafe impl Encode for SecTrustPointer {
+    const ENCODING: Encoding = Encoding::Pointer(&Encoding::Struct("__SecTrust", &[]));
+}
 
 /// `WKNavigationAction.buttonNumber` for the middle mouse button.
 const MIDDLE_BUTTON: isize = 2;
@@ -125,6 +165,49 @@ define_class!(
             download: &WKDownload,
         ) {
             self.adopt_download(download);
+        }
+
+        #[unsafe(method(webView:didReceiveAuthenticationChallenge:completionHandler:))]
+        fn did_receive_authentication_challenge(
+            &self,
+            _web_view: &WKWebView,
+            challenge: &NSURLAuthenticationChallenge,
+            completion_handler: &DynBlock<
+                dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
+            >,
+        ) {
+            let space = challenge.protectionSpace();
+            let method = space.authenticationMethod();
+            let completion_handler = completion_handler.copy();
+            // SAFETY: Foundation's constant strings.
+            let (server_trust, login_methods) = unsafe {
+                (
+                    NSURLAuthenticationMethodServerTrust,
+                    [
+                        NSURLAuthenticationMethodDefault,
+                        NSURLAuthenticationMethodHTTPBasic,
+                        NSURLAuthenticationMethodHTTPDigest,
+                    ],
+                )
+            };
+            if method.isEqualToString(server_trust) {
+                self.check_server_trust(&space, completion_handler);
+            } else if login_methods
+                .iter()
+                .any(|login_method| method.isEqualToString(login_method))
+                && challenge.previousFailureCount() <= MAX_CREDENTIAL_RETRIES
+            {
+                self.ask_for_credentials(
+                    &space,
+                    challenge.previousFailureCount() > 0,
+                    completion_handler,
+                );
+            } else {
+                completion_handler.call((
+                    NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+                    std::ptr::null_mut(),
+                ));
+            }
         }
 
         #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
@@ -339,6 +422,61 @@ define_class!(
     }
 );
 
+unsafe extern "C" {
+    /// Available from macOS 12; the certificate accessors before it are deprecated.
+    fn SecTrustCopyCertificateChain(
+        trust: security_framework_sys::trust::SecTrustRef,
+    ) -> core_foundation::array::CFArrayRef;
+}
+
+/// The SHA-256 of the server's own certificate, the first in its chain.
+fn leaf_certificate_fingerprint(trust: &SecTrust) -> Vec<u8> {
+    // SAFETY: a valid trust; the chain comes back retained, or null.
+    let chain = unsafe { SecTrustCopyCertificateChain(trust.as_concrete_TypeRef()) };
+    if chain.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: a retained `CFArray` of `SecCertificate`s, released when dropped.
+    let chain = unsafe {
+        core_foundation::array::CFArray::<security_framework::certificate::SecCertificate>::wrap_under_create_rule(chain)
+    };
+    chain
+        .get(0)
+        .map(|certificate| Sha256::digest(certificate.to_der()).to_vec())
+        .unwrap_or_default()
+}
+
+/// Asks the user whether to accept a certificate, once for all the connections that present
+/// it while the question is open.
+async fn ask_about_certificate(
+    key: CertificateKey,
+    host: String,
+    reason: String,
+    requests: &futures::channel::mpsc::UnboundedSender<BrowserRequest>,
+) -> bool {
+    let (done, answer) = oneshot::channel();
+    let already_asking = PENDING_CERTIFICATES.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let waiting = pending.entry(key.clone()).or_default();
+        waiting.push(done);
+        waiting.len() > 1
+    });
+    if !already_asking {
+        let (done, user_answer) = oneshot::channel();
+        requests
+            .unbounded_send(BrowserRequest::UntrustedCertificate { host, reason, done })
+            .ok();
+        let accepted = user_answer.await.unwrap_or(false);
+        let waiting = PENDING_CERTIFICATES
+            .with(|pending| pending.borrow_mut().remove(&key))
+            .unwrap_or_default();
+        for waiter in waiting {
+            waiter.send(accepted).ok();
+        }
+    }
+    answer.await.unwrap_or(false)
+}
+
 /// Whether the server asked for the response to be saved instead of shown.
 fn is_attachment(response: &NSURLResponse) -> bool {
     response
@@ -405,6 +543,107 @@ impl PageDelegate {
         });
         // SAFETY: `NSObject`'s designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn ask_for_credentials(
+        &self,
+        space: &NSURLProtectionSpace,
+        retry: bool,
+        completion_handler: ChallengeHandler,
+    ) {
+        let (done, answer) = oneshot::channel();
+        self.request(BrowserRequest::Credentials {
+            host: space.host().to_string(),
+            realm: space.realm().map(|realm| realm.to_string()),
+            retry,
+            done,
+        });
+        answer_later(self.executor(), answer, None, move |credentials| {
+            match credentials {
+                Some((user, password)) => {
+                    let credential = NSURLCredential::credentialWithUser_password_persistence(
+                        &NSString::from_str(&user),
+                        &NSString::from_str(&password),
+                        NSURLCredentialPersistence::ForSession,
+                    );
+                    completion_handler.call((
+                        NSURLSessionAuthChallengeDisposition::UseCredential,
+                        Retained::as_ptr(&credential).cast_mut(),
+                    ));
+                }
+                // Going on without a login shows the page the server sends with its refusal.
+                None => completion_handler.call((
+                    NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+                    std::ptr::null_mut(),
+                )),
+            }
+        });
+    }
+
+    /// Lets WebKit handle trusted certificates as usual, and asks about the others.
+    fn check_server_trust(
+        &self,
+        space: &NSURLProtectionSpace,
+        completion_handler: ChallengeHandler,
+    ) {
+        // SAFETY: `serverTrust` returns a `SecTrustRef` the space keeps alive, or null.
+        let pointer: SecTrustPointer = unsafe { msg_send![space, serverTrust] };
+        if pointer.0.is_null() {
+            completion_handler.call((
+                NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+                std::ptr::null_mut(),
+            ));
+            return;
+        }
+        // SAFETY: a valid `SecTrustRef`, retained for as long as the wrapper lives.
+        let trust = unsafe { SecTrust::wrap_under_get_rule(pointer.0.cast()) };
+        let host = space.host().to_string();
+        let requests = self.ivars().channels.requests.clone();
+        let background_executor = self.ivars().context.background_executor.clone();
+        self.executor()
+            .spawn(async move {
+                // Evaluating trust can wait on the network, to check for revoked certificates.
+                let (trust, evaluation, fingerprint) = background_executor
+                    .spawn(async move {
+                        let evaluation = trust
+                            .evaluate_with_error()
+                            .map_err(|error| error.description().to_string());
+                        let fingerprint = leaf_certificate_fingerprint(&trust);
+                        (trust, evaluation, fingerprint)
+                    })
+                    .await;
+                let reason = match evaluation {
+                    Ok(()) => {
+                        completion_handler.call((
+                            NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+                            std::ptr::null_mut(),
+                        ));
+                        return;
+                    }
+                    Err(reason) => reason,
+                };
+                let key = (host.clone(), fingerprint);
+                let accepted = CERTIFICATE_EXCEPTIONS
+                    .with(|exceptions| exceptions.borrow().contains(&key))
+                    || ask_about_certificate(key.clone(), host, reason, &requests).await;
+                if accepted {
+                    CERTIFICATE_EXCEPTIONS.with(|exceptions| exceptions.borrow_mut().insert(key));
+                    let pointer = SecTrustPointer(trust.as_concrete_TypeRef().cast());
+                    // SAFETY: `credentialForTrust:` takes a valid `SecTrustRef`.
+                    let credential: Retained<NSURLCredential> =
+                        unsafe { msg_send![class!(NSURLCredential), credentialForTrust: pointer] };
+                    completion_handler.call((
+                        NSURLSessionAuthChallengeDisposition::UseCredential,
+                        Retained::as_ptr(&credential).cast_mut(),
+                    ));
+                } else {
+                    completion_handler.call((
+                        NSURLSessionAuthChallengeDisposition::CancelAuthenticationChallenge,
+                        std::ptr::null_mut(),
+                    ));
+                }
+            })
+            .detach();
     }
 
     fn adopt_download(&self, download: &WKDownload) {

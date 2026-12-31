@@ -21,9 +21,10 @@ log.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2.workspace = true
+core-foundation.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSEvent"] }
-objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSPathUtilities", "NSProcessInfo", "NSURLRequest", "NSURLResponse"] }
+objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSPathUtilities", "NSProcessInfo", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLProtectionSpace", "NSURLRequest", "NSURLResponse", "NSURLSession"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "objc2-app-kit",
     "objc2-core-foundation",
@@ -44,3 +45,6 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "WKSecurityOrigin",
     "WKWindowFeatures",
 ] }
+security-framework.workspace = true
+security-framework-sys.workspace = true
+sha2.workspace = true

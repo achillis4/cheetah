@@ -240,6 +240,22 @@ pub enum BrowserRequest {
         default_text: String,
         done: oneshot::Sender<Option<String>>,
     },
+    /// The server asked for a user name and password (HTTP Basic or Digest). `None`, or a
+    /// dropped sender, goes on without them, which shows the server's refusal.
+    Credentials {
+        host: String,
+        realm: Option<String>,
+        /// Whether a user name and password given for this page were just refused.
+        retry: bool,
+        done: oneshot::Sender<Option<(String, String)>>,
+    },
+    /// The server's certificate isn't trusted. `true` loads the page anyway; `false`, or a
+    /// dropped sender, stops loading it.
+    UntrustedCertificate {
+        host: String,
+        reason: String,
+        done: oneshot::Sender<bool>,
+    },
     /// The user clicked a file input. `None`, or a dropped sender, chooses nothing.
     ChooseFiles {
         multiple: bool,
@@ -571,6 +587,8 @@ fn open_requested_page(
         BrowserRequest::Alert { .. }
         | BrowserRequest::Confirm { .. }
         | BrowserRequest::Prompt { .. }
+        | BrowserRequest::Credentials { .. }
+        | BrowserRequest::UntrustedCertificate { .. }
         | BrowserRequest::ChooseFiles { .. } => return,
     };
     let pane = workspace
@@ -588,6 +606,26 @@ fn open_requested_page(
             cx,
         );
     });
+}
+
+/// A one-line text field for a page dialog.
+fn text_input(
+    text: &str,
+    placeholder: Option<SharedString>,
+    masked: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<Editor> {
+    cx.new(|cx| {
+        let mut editor = Editor::single_line(window, cx);
+        if let Some(placeholder) = placeholder {
+            editor.set_placeholder_text(&placeholder, window, cx);
+        }
+        editor.set_masked(masked, cx);
+        editor.set_text(text, window, cx);
+        editor.select_all(&editor::actions::SelectAll, window, cx);
+        editor
+    })
 }
 
 fn file_name(path: &Path) -> String {
@@ -623,20 +661,27 @@ pub enum BrowserViewEvent {
     Closed,
 }
 
-/// A JavaScript dialog the page is waiting on, drawn over the page while its tab is shown.
+/// A question the page is waiting on, drawn over the page while its tab is shown.
 struct PageDialog {
-    origin: SharedString,
+    title: SharedString,
     message: SharedString,
+    inputs: Vec<Entity<Editor>>,
     kind: PageDialogKind,
 }
 
 enum PageDialogKind {
     Alert(oneshot::Sender<()>),
     Confirm(oneshot::Sender<bool>),
-    Prompt {
-        input: Entity<Editor>,
-        done: oneshot::Sender<Option<String>>,
-    },
+    Prompt(oneshot::Sender<Option<String>>),
+    Credentials(oneshot::Sender<Option<(String, String)>>),
+    Certificate(oneshot::Sender<bool>),
+}
+
+impl PageDialog {
+    /// What Enter answers. Going ahead to an untrusted site takes a click.
+    fn enter_accepts(&self) -> bool {
+        !matches!(self.kind, PageDialogKind::Certificate(_))
+    }
 }
 
 struct LoadError {
@@ -1095,7 +1140,7 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (origin, message, kind) = match request {
+        let dialog = match request {
             BrowserRequest::NewPage { .. } | BrowserRequest::OpenInNewTab { .. } => return,
             BrowserRequest::ChooseFiles {
                 multiple,
@@ -1126,32 +1171,71 @@ impl BrowserView {
                 origin,
                 message,
                 done,
-            } => (origin, message, PageDialogKind::Alert(done)),
+            } => PageDialog {
+                title: t!("{origin} says", origin = origin),
+                message: message.into(),
+                inputs: Vec::new(),
+                kind: PageDialogKind::Alert(done),
+            },
             BrowserRequest::Confirm {
                 origin,
                 message,
                 done,
-            } => (origin, message, PageDialogKind::Confirm(done)),
+            } => PageDialog {
+                title: t!("{origin} says", origin = origin),
+                message: message.into(),
+                inputs: Vec::new(),
+                kind: PageDialogKind::Confirm(done),
+            },
             BrowserRequest::Prompt {
                 origin,
                 message,
                 default_text,
                 done,
+            } => PageDialog {
+                title: t!("{origin} says", origin = origin),
+                message: message.into(),
+                inputs: vec![text_input(&default_text, None, false, window, cx)],
+                kind: PageDialogKind::Prompt(done),
+            },
+            BrowserRequest::Credentials {
+                host,
+                realm,
+                retry,
+                done,
             } => {
-                let input = cx.new(|cx| {
-                    let mut editor = Editor::single_line(window, cx);
-                    editor.set_text(default_text, window, cx);
-                    editor.select_all(&editor::actions::SelectAll, window, cx);
-                    editor
-                });
-                (origin, message, PageDialogKind::Prompt { input, done })
+                let mut message = match realm.filter(|realm| !realm.is_empty()) {
+                    Some(realm) => t!("The site says: “{realm}”", realm = realm).to_string(),
+                    None => String::new(),
+                };
+                if retry {
+                    if !message.is_empty() {
+                        message.push(' ');
+                    }
+                    message.push_str(&t!("The user name or password was wrong."));
+                }
+                PageDialog {
+                    title: t!("Sign in to {host}", host = host),
+                    message: message.into(),
+                    inputs: vec![
+                        text_input("", Some(t!("User name")), false, window, cx),
+                        text_input("", Some(t!("Password")), true, window, cx),
+                    ],
+                    kind: PageDialogKind::Credentials(done),
+                }
             }
+            BrowserRequest::UntrustedCertificate { host, reason, done } => PageDialog {
+                title: t!("This connection isn't private"),
+                message: t!(
+                    "The certificate of {host} isn't trusted: {reason} Someone could be pretending to be this site to read what you send it.",
+                    host = host,
+                    reason = reason
+                ),
+                inputs: Vec::new(),
+                kind: PageDialogKind::Certificate(done),
+            },
         };
-        self.dialogs.push_back(PageDialog {
-            origin: origin.into(),
-            message: message.into(),
-            kind,
-        });
+        self.dialogs.push_back(dialog);
         if self.dialogs.len() == 1 && self.shown {
             self.focus_dialog(window, cx);
         }
@@ -1184,9 +1268,9 @@ impl BrowserView {
         let Some(dialog) = self.dialogs.front() else {
             return;
         };
-        match &dialog.kind {
-            PageDialogKind::Prompt { input, .. } => window.focus(&input.focus_handle(cx), cx),
-            _ => window.focus(&self.dialog_focus_handle, cx),
+        match dialog.inputs.first() {
+            Some(input) => window.focus(&input.focus_handle(cx), cx),
+            None => window.focus(&self.dialog_focus_handle, cx),
         }
     }
 
@@ -1194,12 +1278,21 @@ impl BrowserView {
         let Some(dialog) = self.dialogs.pop_front() else {
             return;
         };
+        let mut texts = dialog
+            .inputs
+            .iter()
+            .map(|input| input.read(cx).text(cx))
+            .collect::<Vec<_>>()
+            .into_iter();
         match dialog.kind {
             PageDialogKind::Alert(done) => done.send(()).ok(),
-            PageDialogKind::Confirm(done) => done.send(accept).ok(),
-            PageDialogKind::Prompt { input, done } => {
-                let text = accept.then(|| input.read(cx).text(cx));
-                done.send(text).ok()
+            PageDialogKind::Confirm(done) | PageDialogKind::Certificate(done) => {
+                done.send(accept).ok()
+            }
+            PageDialogKind::Prompt(done) => done.send(texts.next().filter(|_| accept)).ok(),
+            PageDialogKind::Credentials(done) => {
+                let credentials = texts.next().zip(texts.next()).filter(|_| accept);
+                done.send(credentials).ok()
             }
         };
         if self.dialogs.is_empty() {
@@ -1214,11 +1307,15 @@ impl BrowserView {
     }
 
     fn render_dialog(&self, dialog: &PageDialog, cx: &mut Context<Self>) -> impl IntoElement {
-        let input = match &dialog.kind {
-            PageDialogKind::Prompt { input, .. } => Some(input.clone()),
-            _ => None,
+        let (cancel_label, accept_label) = match dialog.kind {
+            PageDialogKind::Alert(_) => (None, t!("OK")),
+            PageDialogKind::Confirm(_) | PageDialogKind::Prompt(_) => {
+                (Some(t!("Cancel")), t!("OK"))
+            }
+            PageDialogKind::Credentials(_) => (Some(t!("Cancel")), t!("Sign In")),
+            PageDialogKind::Certificate(_) => (Some(t!("Go Back")), t!("Proceed Anyway")),
         };
-        let can_cancel = !matches!(dialog.kind, PageDialogKind::Alert(_));
+        let enter_accepts = dialog.enter_accepts();
         // A transparent layer over the whole page keeps it from being clicked while it waits.
         div()
             .id("browser-dialog-layer")
@@ -1232,8 +1329,8 @@ impl BrowserView {
                     .id("browser-dialog")
                     .track_focus(&self.dialog_focus_handle)
                     .key_context("BrowserDialog")
-                    .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                        this.answer_dialog(true, window, cx)
+                    .on_action(cx.listener(move |this, _: &menu::Confirm, window, cx| {
+                        this.answer_dialog(enter_accepts, window, cx)
                     }))
                     .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
                         this.answer_dialog(false, window, cx)
@@ -1244,44 +1341,43 @@ impl BrowserView {
                     .gap_2()
                     .p_3()
                     .elevation_3(cx)
-                    .child(
-                        Label::new(t!("{origin} says", origin = dialog.origin))
-                            .weight(FontWeight::SEMIBOLD),
-                    )
-                    .child(
-                        div()
-                            .id("browser-dialog-message")
-                            .overflow_y_scroll()
-                            .child(Label::new(dialog.message.clone())),
-                    )
-                    .when_some(input, |this, input| {
+                    .child(Label::new(dialog.title.clone()).weight(FontWeight::SEMIBOLD))
+                    .when(!dialog.message.is_empty(), |this| {
                         this.child(
                             div()
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(cx.theme().colors().border)
-                                .bg(cx.theme().colors().editor_background)
-                                .child(input),
+                                .id("browser-dialog-message")
+                                .overflow_y_scroll()
+                                .child(Label::new(dialog.message.clone())),
                         )
                     })
+                    .children(dialog.inputs.iter().map(|input| {
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(cx.theme().colors().border)
+                            .bg(cx.theme().colors().editor_background)
+                            .child(input.clone())
+                    }))
                     .child(
                         h_flex()
                             .justify_end()
                             .gap_1()
-                            .when(can_cancel, |this| {
+                            .when_some(cancel_label, |this, label| {
                                 this.child(
-                                    Button::new("browser-dialog-cancel", t!("Cancel")).on_click(
-                                        cx.listener(|this, _, window, cx| {
+                                    Button::new("browser-dialog-cancel", label)
+                                        .when(!enter_accepts, |button| {
+                                            button.style(ButtonStyle::Filled)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
                                             this.answer_dialog(false, window, cx)
-                                        }),
-                                    ),
+                                        })),
                                 )
                             })
                             .child(
-                                Button::new("browser-dialog-ok", t!("OK"))
-                                    .style(ButtonStyle::Filled)
+                                Button::new("browser-dialog-ok", accept_label)
+                                    .when(enter_accepts, |button| button.style(ButtonStyle::Filled))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.answer_dialog(true, window, cx)
                                     })),
@@ -2642,9 +2738,8 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(confirmed.try_recv().unwrap(), Some(true));
         view.update_in(cx, |view, window, cx| {
-            let PageDialogKind::Prompt { input, .. } = &view.dialogs[0].kind else {
-                panic!("expected the prompt");
-            };
+            assert!(matches!(view.dialogs[0].kind, PageDialogKind::Prompt(_)));
+            let input = &view.dialogs[0].inputs[0];
             assert!(input.focus_handle(cx).is_focused(window));
             assert_eq!(input.read(cx).text(cx), "Ada");
             input.update(cx, |input, cx| input.set_text("Grace", window, cx));
@@ -2675,6 +2770,50 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(dropped.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    async fn test_login_and_certificate_dialogs(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        let requests = log.borrow().requests.clone().unwrap();
+
+        let (done, mut login) = oneshot::channel();
+        requests
+            .unbounded_send(BrowserRequest::Credentials {
+                host: "intranet.test".into(),
+                realm: Some("Staff".into()),
+                retry: false,
+                done,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            let inputs = view.dialogs[0].inputs.clone();
+            inputs[0].update(cx, |input, cx| input.set_text("ada", window, cx));
+            inputs[1].update(cx, |input, cx| input.set_text("secret", window, cx));
+        });
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            login.try_recv().unwrap(),
+            Some(Some(("ada".to_string(), "secret".to_string())))
+        );
+
+        // Enter goes back from an untrusted site; only the button goes ahead.
+        let (done, mut proceed) = oneshot::channel();
+        requests
+            .unbounded_send(BrowserRequest::UntrustedCertificate {
+                host: "self-signed.test".into(),
+                reason: "It is self-signed.".into(),
+                done,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_eq!(proceed.try_recv().unwrap(), Some(false));
     }
 
     #[gpui::test]
