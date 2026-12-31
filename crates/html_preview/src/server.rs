@@ -87,7 +87,7 @@ impl PreviewServer {
 
     /// The address that opens `file`, which has to be a canonical path. `None` if it is outside of
     /// the folder.
-    pub(crate) fn url_for(&self, file: &Path) -> Option<String> {
+    pub(crate) fn url_for(&self, file: &Path) -> Option<PageUrl> {
         let relative = file.strip_prefix(&self.shared.root).ok()?;
         let path = relative
             .components()
@@ -99,10 +99,18 @@ impl PreviewServer {
             .collect::<Option<Vec<String>>>()?
             .join("/");
         let Shared { address, token, .. } = &*self.shared;
-        Some(format!(
-            "http://{address}{INTERNAL_PREFIX}open/{token}/{path}"
-        ))
+        Some(PageUrl {
+            open: format!("http://{address}{INTERNAL_PREFIX}open/{token}/{path}"),
+            shown: format!("http://{address}/{path}"),
+        })
     }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct PageUrl {
+    /// Gives the browser access and leads to the page.
+    pub(crate) open: String,
+    pub(crate) shown: String,
 }
 
 #[expect(
@@ -540,7 +548,12 @@ mod tests {
                 .server
                 .url_for(&root.join("site/my page.html"))
                 .expect("the page is in the folder");
+            assert_eq!(
+                url.shown,
+                format!("http://{}/site/my%20page.html", test.server.shared.address)
+            );
             let path = url
+                .open
                 .strip_prefix(&format!("http://{}", test.server.shared.address))
                 .expect("the address is local");
             let redirect = test.get(path, "").await;

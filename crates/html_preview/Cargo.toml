@@ -13,6 +13,7 @@ path = "src/html_preview.rs"
 
 [dependencies]
 anyhow.workspace = true
+browser.workspace = true
 collections.workspace = true
 futures.workspace = true
 gpui.workspace = true

@@ -2114,8 +2114,14 @@ impl ProjectPanel {
         if !html_preview::is_html_path(Path::new(file_name)) {
             return;
         }
-        html_preview::open_in_browser(self.project.clone(), project_path, cx)
-            .detach_and_notify_err(self.workspace.clone(), window, cx);
+        html_preview::open_in_browser(
+            self.project.clone(),
+            project_path,
+            self.workspace.clone(),
+            window,
+            cx,
+        )
+        .detach_and_notify_err(self.workspace.clone(), window, cx);
     }
 
     fn open_internal(

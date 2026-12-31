@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use collections::HashMap;
-use gpui::{App, AppContext as _, Entity, Global, Task};
+use gpui::{App, AppContext as _, Entity, Global, Task, WeakEntity, Window};
 use i18n::t;
 use multi_buffer::MultiBuffer;
 use project::{Project, ProjectPath};
@@ -34,11 +34,9 @@ pub fn init(cx: &mut App) {
             else {
                 return;
             };
-            open_in_browser(workspace.project().clone(), project_path, cx).detach_and_notify_err(
-                cx.weak_entity(),
-                window,
-                cx,
-            );
+            let project = workspace.project().clone();
+            open_in_browser(project, project_path, cx.weak_entity(), window, cx)
+                .detach_and_notify_err(cx.weak_entity(), window, cx);
         });
     })
     .detach();
@@ -59,10 +57,13 @@ pub fn is_html_file(buffer: &Entity<MultiBuffer>, cx: &App) -> bool {
         .is_some_and(|file| file.is_local() && is_html_path(Path::new(file.file_name(cx))))
 }
 
-/// Opens the page in the default browser, where it reloads when a file it uses changes.
+/// Opens the page beside the file, or in the system's browser in builds without one of their own.
+/// It reloads when a file it uses changes.
 pub fn open_in_browser(
     project: Entity<Project>,
     project_path: ProjectPath,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
     cx: &mut App,
 ) -> Task<Result<()>> {
     let file = project.read_with(cx, |project, cx| {
@@ -78,7 +79,7 @@ pub fn open_in_browser(
         ))));
     };
 
-    cx.spawn(async move |cx| {
+    window.spawn(cx, async move |cx| {
         let (root, file) = cx
             .background_spawn(async move {
                 let file = smol::fs::canonicalize(&file).await?;
@@ -100,10 +101,10 @@ pub fn open_in_browser(
             })
             .await?;
 
-        let running_url = cx.update(|cx| {
+        let running_url = cx.update(|_, cx| {
             let running = cx.global::<PreviewServers>().0.get(&root)?;
             running.server.url_for(&file)
-        });
+        })?;
         let url = match running_url {
             Some(url) => url,
             None => {
@@ -111,7 +112,7 @@ pub fn open_in_browser(
                 let url = server
                     .url_for(&file)
                     .context("the file is not in its folder")?;
-                cx.update(|cx| {
+                cx.update(|_, cx| {
                     let serve = cx.background_spawn(serve);
                     cx.global_mut::<PreviewServers>().0.insert(
                         root,
@@ -120,11 +121,16 @@ pub fn open_in_browser(
                             _serve: serve,
                         },
                     );
-                });
+                })?;
                 url
             }
         };
-        cx.update(|cx| cx.open_url(&url));
-        Ok(())
+        workspace.update_in(cx, |workspace, window, cx| {
+            if browser::engine_name(cx).is_some() {
+                browser::open_beside(workspace, url.open, &url.shown, window, cx);
+            } else {
+                cx.open_url(&url.open);
+            }
+        })
     })
 }

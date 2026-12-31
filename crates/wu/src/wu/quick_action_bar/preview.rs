@@ -33,8 +33,14 @@ impl QuickActionBar {
                     else {
                         return;
                     };
-                    html_preview::open_in_browser(project, project_path.clone(), cx)
-                        .detach_and_notify_err(workspace.clone(), window, cx);
+                    html_preview::open_in_browser(
+                        project,
+                        project_path.clone(),
+                        workspace.clone(),
+                        window,
+                        cx,
+                    )
+                    .detach_and_notify_err(workspace.clone(), window, cx);
                 })
                 .into_any_element(),
         )

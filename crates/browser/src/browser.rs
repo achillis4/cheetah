@@ -282,6 +282,33 @@ pub fn engine_name(cx: &App) -> Option<&'static str> {
         .map(|provider| provider.0.name())
 }
 
+/// Shows a page beside the active tab without focusing it, unless a tab shows it already.
+/// `shown_url` is where `url` leads.
+pub fn open_beside(
+    workspace: &mut Workspace,
+    url: String,
+    shown_url: &str,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let existing = workspace
+        .items_of_type::<BrowserView>(cx)
+        .find(|view| view.read(cx).url == shown_url);
+    if let Some(view) = existing {
+        workspace.activate_item(&view, false, false, window, cx);
+        return;
+    }
+    let focused = window.focused(cx);
+    let view = cx.new(|cx| BrowserView::new(Some(url), window, cx));
+    let pane = workspace.adjacent_pane(window, cx);
+    pane.update(cx, |pane, cx| {
+        pane.add_item(Box::new(view), false, false, None, window, cx)
+    });
+    if let Some(focused) = focused {
+        window.focus(&focused, cx);
+    }
+}
+
 #[derive(Clone, Copy, Debug, RegisterSetting)]
 struct BrowserSettings {
     open_links: BrowserLinks,
@@ -878,6 +905,13 @@ impl BrowserView {
                     .on_action(cx.listener(Self::confirm_address))
                     .child(self.address_bar.clone()),
             )
+            .when(is_web_page(&self.url), |this| {
+                this.child(
+                    IconButton::new("browser-open-externally", IconName::ArrowUpRight)
+                        .tooltip(Tooltip::text(t!("Open in System Browser")))
+                        .on_click(cx.listener(|this, _, _, cx| cx.open_url(&this.url))),
+                )
+            })
             .when(self.zoom_percent != 100, |this| {
                 this.child(
                     Button::new("browser-zoom", format!("{}%", self.zoom_percent))
@@ -1356,8 +1390,9 @@ mod tests {
             .collect()
     }
 
-    #[gpui::test]
-    async fn test_links_open_in_the_preferred_browser(cx: &mut TestAppContext) {
+    async fn build_workspace(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Workspace>, &mut VisualTestContext) {
         cx.update(|cx| {
             cx.set_global(db::AppDatabase::test_new());
             AppState::test(cx);
@@ -1365,14 +1400,16 @@ mod tests {
             crate::init(cx);
         });
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
-        let window =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = window
-            .update(cx, |multi_workspace, _, _| {
-                multi_workspace.workspace().clone()
-            })
-            .unwrap();
-        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        (workspace, cx)
+    }
+
+    #[gpui::test]
+    async fn test_links_open_in_the_preferred_browser(cx: &mut TestAppContext) {
+        let (workspace, cx) = build_workspace(cx).await;
         let opened_here = |links, url: &str, cx: &mut VisualTestContext| {
             cx.update(|_, cx| {
                 cx.update_global::<settings::SettingsStore, _>(|store, cx| {
@@ -1412,6 +1449,35 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    async fn test_pages_open_beside_the_active_tab(cx: &mut TestAppContext) {
+        let (workspace, cx) = build_workspace(cx).await;
+        cx.update(|_, cx| set_engine_provider(FakeProvider(Rc::default()), cx));
+        let page = "http://127.0.0.1:4000/index.html";
+        let other = "http://127.0.0.1:4000/other.html";
+        workspace.update_in(cx, |workspace, window, cx| {
+            open(workspace, Some("https://example.com".into()), window, cx);
+        });
+        let active_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        for url in [page, other, page] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                open_beside(workspace, url.into(), url, window, cx);
+            });
+            cx.run_until_parked();
+        }
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.active_pane(), &active_pane);
+            let [_, beside] = workspace.panes() else {
+                panic!("expected two panes, got {}", workspace.panes().len());
+            };
+            let beside = beside.read(cx);
+            assert_eq!(beside.items_len(), 2);
+            let shown = beside.active_item().and_then(|item| item.downcast());
+            let shown: Entity<BrowserView> = shown.unwrap();
+            assert_eq!(shown.read(cx).url, page);
+        });
+    }
+
     #[test]
     fn test_local_pages() {
         for url in [
@@ -1436,22 +1502,8 @@ mod tests {
     #[gpui::test]
     async fn test_browser_view_drives_its_engine(cx: &mut TestAppContext) {
         let log = Rc::new(RefCell::new(EngineLog::default()));
-        cx.update(|cx| {
-            cx.set_global(db::AppDatabase::test_new());
-            AppState::test(cx);
-            editor::init(cx);
-            crate::init(cx);
-            set_engine_provider(FakeProvider(log.clone()), cx);
-        });
-        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
-        let window =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = window
-            .update(cx, |multi_workspace, _, _| {
-                multi_workspace.workspace().clone()
-            })
-            .unwrap();
-        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let (workspace, cx) = build_workspace(cx).await;
+        cx.update(|_, cx| set_engine_provider(FakeProvider(log.clone()), cx));
 
         workspace.update_in(cx, |workspace, window, cx| {
             open(workspace, Some("example.com".into()), window, cx);

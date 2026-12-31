@@ -5353,6 +5353,7 @@ name = "html_preview"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "browser",
  "collections",
  "futures",
  "gpui",

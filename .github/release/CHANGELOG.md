@@ -8,7 +8,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Show lists, tables and headings in the Markdown preview with the spacing and lines that VS Code uses.
 - Collapse and expand `<details>` sections, and draw keys, raised and lowered text and line breaks from HTML, in the Markdown preview.
 - Draw TeX formulas between dollar signs in the Markdown preview.
-- Add a preview for HTML files that opens in your browser and reloads when the page or a file it uses is saved.
+- Add a preview for HTML files that opens beside the file and reloads when the page or a file it uses is saved. In builds without a browser it opens in your own.
 - Keep local file history: the Timeline lists earlier versions of a file each time it is saved, even without Git, to compare or restore, and `git: restore deleted file` brings back a deleted file.
 - Add a merge editor: the incoming and current versions of a file with conflicts are shown side by side above the result. Open it from the conflict in the file or from the Git panel.
 - Review GitHub pull requests: "Review Pull Request…" in the Git panel shows the changes with their comments, where you can comment on lines, reply, resolve, and approve or request changes. It uses the account of the GitHub command line tool (`gh`).
