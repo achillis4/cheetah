@@ -98,6 +98,9 @@ function describe(element) {
     const checked = element.getAttribute("aria-checked") === "true" || element.getAttribute("aria-selected") === "true";
     return `${role} ${quote(nameOf(element))}${checked ? " checked" : ""}`;
   }
+  if (element.getAttribute("draggable") === "true") {
+    return `draggable ${quote(nameOf(element))}`;
+  }
   if (element.hasAttribute("onclick") || (element.tabIndex >= 0 && tag !== "BODY" && getComputedStyle(element).cursor === "pointer")) {
     return `clickable ${quote(nameOf(element))}`;
   }
@@ -224,6 +227,47 @@ function act() {
       setTimeout(() => target.click(), 0);
       return `Clicked [${request.ref}].`;
     }
+    case "drag": {
+      const source = element(request.ref);
+      let target;
+      if (typeof request.to === "number") {
+        target = element(request.to);
+      } else {
+        target = document.querySelector(request.to);
+        if (!target) {
+          throw new Error(`Nothing on the page matches ${request.to}.`);
+        }
+        target.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+      const start = source.getBoundingClientRect();
+      const end = target.getBoundingClientRect();
+      const from = { x: start.left + start.width / 2, y: start.top + start.height / 2 };
+      const to = { x: end.left + end.width / 2, y: end.top + end.height / 2 };
+      const at = (point) => ({ clientX: point.x, clientY: point.y });
+      pointer(source, "pointerdown", { ...at(from), buttons: 1 });
+      pointer(source, "mousedown", { ...at(from), buttons: 1 });
+      // Pointer-based drags (sortable lists, sliders) follow the moves; HTML drag and drop
+      // follows the drag events.
+      for (let step = 1; step <= 5; step++) {
+        const point = { x: from.x + ((to.x - from.x) * step) / 5, y: from.y + ((to.y - from.y) * step) / 5 };
+        const over = document.elementFromPoint(point.x, point.y) ?? target;
+        pointer(over, "pointermove", { ...at(point), buttons: 1 });
+        pointer(over, "mousemove", { ...at(point), buttons: 1 });
+      }
+      const transfer = new DataTransfer();
+      const drag = (node, type, point) =>
+        node.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, composed: true, dataTransfer: transfer, ...at(point) }));
+      if (source.draggable) {
+        drag(source, "dragstart", from);
+        drag(target, "dragenter", to);
+        drag(target, "dragover", to);
+        drag(target, "drop", to);
+        drag(source, "dragend", to);
+      }
+      pointer(target, "pointerup", at(to));
+      pointer(target, "mouseup", at(to));
+      return `Dragged [${request.ref}] to ${typeof request.to === "number" ? `[${request.to}]` : request.to}.`;
+    }
     case "hover": {
       const target = element(request.ref);
       for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "pointermove", "mousemove"]) {
@@ -305,8 +349,23 @@ async function wait() {
   return found();
 }
 
+function area() {
+  const target = element(request.ref);
+  const rect = target.getBoundingClientRect();
+  const left = Math.max(0, rect.left);
+  const top = Math.max(0, rect.top);
+  const right = Math.min(innerWidth, rect.right);
+  const bottom = Math.min(innerHeight, rect.bottom);
+  if (right <= left || bottom <= top) {
+    throw new Error(`Element [${request.ref}] has nothing visible to take.`);
+  }
+  return { x: left, y: top, width: right - left, height: bottom - top };
+}
+
 try {
   switch (request.kind) {
+    case "area":
+      return { ok: area() };
     case "read":
       return { ok: read() };
     case "act":

@@ -122,12 +122,12 @@ mod macos {
     use objc2_foundation::NSError;
     use objc2_foundation::{
         NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration as _,
-        NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSRect, NSString, NSURL,
-        NSURLRequest,
+        NSObjectProtocol, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect, NSSize,
+        NSString, NSURL, NSURLRequest,
     };
     use objc2_web_kit::{
-        WKContentWorld, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
-        WKWebsiteDataStore,
+        WKContentWorld, WKSnapshotConfiguration, WKUserScript, WKUserScriptInjectionTime,
+        WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
     };
 
     use crate::delegate::PageDelegate;
@@ -610,7 +610,7 @@ mod macos {
             }
         }
 
-        fn snapshot(&mut self) -> SnapshotResult {
+        fn snapshot(&mut self, area: Option<gpui::Bounds<f32>>) -> SnapshotResult {
             let (done, result) = oneshot::channel();
             let done = RefCell::new(Some(done));
             let completion_handler =
@@ -632,10 +632,29 @@ mod macos {
                     };
                     done.send(outcome).ok();
                 });
-            // SAFETY: main-thread call on a live web view; WebKit calls the handler once.
+            // SAFETY: main-thread calls on a live web view; WebKit calls the handler once.
             unsafe {
+                let configuration = area.map(|area| {
+                    // The view's points are the page's CSS pixels times its zoom.
+                    let zoom = self.webview.pageZoom();
+                    let configuration = WKSnapshotConfiguration::new(self.webview.mtm());
+                    configuration.setRect(NSRect::new(
+                        NSPoint::new(
+                            f64::from(area.origin.x) * zoom,
+                            f64::from(area.origin.y) * zoom,
+                        ),
+                        NSSize::new(
+                            f64::from(area.size.width) * zoom,
+                            f64::from(area.size.height) * zoom,
+                        ),
+                    ));
+                    configuration
+                });
                 self.webview
-                    .takeSnapshotWithConfiguration_completionHandler(None, &completion_handler)
+                    .takeSnapshotWithConfiguration_completionHandler(
+                        configuration.as_deref(),
+                        &completion_handler,
+                    )
             };
             result
         }

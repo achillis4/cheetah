@@ -497,8 +497,9 @@ pub trait BrowserEngine {
     /// Runs `script` in the page's own world at the start of every later page of the main
     /// frame, before the page's scripts.
     fn add_startup_script(&mut self, _script: &str) {}
-    /// The visible part of the page, as PNG.
-    fn snapshot(&mut self) -> SnapshotResult {
+    /// The visible part of the page, or the part of it within `area` (in the page's CSS pixels,
+    /// from the top left of the viewport), as PNG.
+    fn snapshot(&mut self, _area: Option<Bounds<f32>>) -> SnapshotResult {
         let (done, result) = oneshot::channel();
         done.send(Err(anyhow::anyhow!(
             "this browser engine can't take screenshots"
@@ -1166,9 +1167,10 @@ impl BrowserView {
         true
     }
 
-    /// The visible part of the page, as PNG.
-    pub fn snapshot(&mut self) -> Option<SnapshotResult> {
-        Some(self.engine.as_mut()?.snapshot())
+    /// The visible part of the page, or the part of it within `area` (in the page's CSS pixels),
+    /// as PNG.
+    pub fn snapshot(&mut self, area: Option<Bounds<f32>>) -> Option<SnapshotResult> {
+        Some(self.engine.as_mut()?.snapshot(area))
     }
 
     /// Runs `script` in the page's main frame, in a world of its own apart from the page's

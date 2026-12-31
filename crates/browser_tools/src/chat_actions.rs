@@ -16,7 +16,7 @@ pub(crate) fn init(cx: &mut App) {
             let Some(view) = workspace.active_item_as::<BrowserView>(cx) else {
                 return;
             };
-            let Some(snapshot) = view.update(cx, |view, _| view.snapshot()) else {
+            let Some(snapshot) = view.update(cx, |view, _| view.snapshot(None)) else {
                 return;
             };
             cx.spawn_in(window, async move |workspace, cx| match snapshot.await {

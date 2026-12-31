@@ -110,6 +110,22 @@ fn tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "browser_drag",
+            description: "Drags one element of the page onto another, with pointer moves and HTML drag and drop events.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "page": page,
+                    "ref": reference,
+                    "to": {
+                        "type": ["integer", "string"],
+                        "description": "Where to drop: an element's number from browser_read, or a CSS selector for targets without one.",
+                    },
+                },
+                "required": ["ref", "to"],
+            }),
+        },
+        Tool {
             name: "browser_hover",
             description: "Moves the pointer over an element of the page, to show menus or tooltips.",
             input_schema: json!({
@@ -166,10 +182,13 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "browser_screenshot",
-            description: "Takes a screenshot of the visible part of a page. It is also shown in the chat.",
+            description: "Takes a screenshot of the visible part of a page, or of one element. It is also shown in the chat.",
             input_schema: json!({
                 "type": "object",
-                "properties": { "page": page },
+                "properties": {
+                    "page": page,
+                    "ref": { "type": "integer", "description": "An element's number from browser_read, to take only that element." },
+                },
             }),
         },
         Tool {
@@ -295,11 +314,11 @@ async fn run(state: Rc<RefCell<State>>, call: ToolCall, mut cx: AsyncApp) -> Too
                         result["text"].as_str().unwrap_or_default()
                     )))
                 }
-                "browser_click" | "browser_hover" | "browser_type" | "browser_select"
-                | "browser_press" => {
+                "browser_click" | "browser_drag" | "browser_hover" | "browser_type"
+                | "browser_select" | "browser_press" => {
                     let action = name.trim_start_matches("browser_");
                     let mut request = json!({ "kind": "act", "action": action });
-                    for key in ["ref", "text", "append", "submit", "value", "key"] {
+                    for key in ["ref", "to", "text", "append", "submit", "value", "key"] {
                         if let Some(value) = arguments.get(key) {
                             request[key] = value.clone();
                         }
@@ -337,8 +356,20 @@ async fn run(state: Rc<RefCell<State>>, call: ToolCall, mut cx: AsyncApp) -> Too
                     }
                 }
                 "browser_screenshot" => {
+                    let area = match arguments.get("ref") {
+                        Some(reference) => {
+                            let request = json!({ "kind": "area", "ref": reference });
+                            let area = run_script(&view, request, cx).await?;
+                            let number = |key: &str| area[key].as_f64().unwrap_or_default() as f32;
+                            Some(gpui::Bounds::new(
+                                gpui::point(number("x"), number("y")),
+                                gpui::size(number("width"), number("height")),
+                            ))
+                        }
+                        None => None,
+                    };
                     let snapshot = view
-                        .update(cx, |view, _| view.snapshot())
+                        .update(cx, |view, _| view.snapshot(area))
                         .ok_or_else(|| "The page couldn't start.".to_string())?;
                     let png = snapshot
                         .await
