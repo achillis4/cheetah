@@ -265,11 +265,21 @@ impl BrowserView {
             }
         });
 
-        let subscriptions = vec![cx.on_blur(&focus_handle, window, |this, _, _| {
-            if let Some(engine) = this.engine.as_mut() {
-                engine.blur();
-            }
-        })];
+        let subscriptions = vec![
+            cx.on_blur(&focus_handle, window, |this, _, _| {
+                if let Some(engine) = this.engine.as_mut() {
+                    engine.blur();
+                }
+            }),
+            // A native view takes the keyboard itself, when it is clicked.
+            cx.on_focus(&focus_handle, window, |this, window, _| {
+                if let Some(engine) = this.engine.as_mut()
+                    && !engine.shows_native_view()
+                {
+                    engine.focus(window);
+                }
+            }),
+        ];
 
         let mut this = Self {
             focus_handle,
@@ -531,6 +541,21 @@ impl Render for BrowserView {
             .on_action(
                 cx.listener(|this, action, window, cx| this.focus_address_bar(action, window, cx)),
             )
+            // Keys go to the focused element and those around it, which includes the address bar's.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, _| {
+                if this.focus_handle.is_focused(window) {
+                    this.send_input(BrowserInput::KeyDown {
+                        keystroke: event.keystroke.clone(),
+                    });
+                }
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, _| {
+                if this.focus_handle.is_focused(window) {
+                    this.send_input(BrowserInput::KeyUp {
+                        keystroke: event.keystroke.clone(),
+                    });
+                }
+            }))
             .child(self.render_toolbar(cx))
             .child(div().h(px(2.)).w_full().children(progress))
             .child(
@@ -572,16 +597,6 @@ impl Render for BrowserView {
                         this.send_input(BrowserInput::Scroll {
                             position: this.content_position(event.position),
                             delta: event.delta.pixel_delta(window.line_height()),
-                        });
-                    }))
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
-                        this.send_input(BrowserInput::KeyDown {
-                            keystroke: event.keystroke.clone(),
-                        });
-                    }))
-                    .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
-                        this.send_input(BrowserInput::KeyUp {
-                            keystroke: event.keystroke.clone(),
                         });
                     }))
                     .child(content)
@@ -680,6 +695,14 @@ mod tests {
             self.0.borrow_mut().calls.push(format!("visible {visible}"));
         }
         fn focus(&mut self, _: &mut Window) {}
+        fn handle_input(&mut self, input: BrowserInput) {
+            if let BrowserInput::KeyDown { keystroke } = input {
+                self.0
+                    .borrow_mut()
+                    .calls
+                    .push(format!("key {}", keystroke.key));
+            }
+        }
     }
 
     struct FakeProvider(Rc<RefCell<EngineLog>>);
@@ -759,6 +782,21 @@ mod tests {
             view.reload(&Reload, window, cx);
         });
         assert_eq!(take_calls(&log), ["back", "reload"]);
+
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.focus_handle, cx);
+        });
+        cx.simulate_keystrokes("a");
+        assert_eq!(take_calls(&log), ["key a"]);
+        view.update_in(cx, |view, window, cx| {
+            view.focus_address_bar(&FocusAddressBar, window, cx);
+        });
+        cx.simulate_keystrokes("b");
+        assert_eq!(
+            take_calls(&log),
+            Vec::<String>::new(),
+            "the address bar's keys stay out of the page"
+        );
 
         workspace.update_in(cx, |workspace, window, cx| {
             open(workspace, None, window, cx)
