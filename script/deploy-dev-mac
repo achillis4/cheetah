@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
-# Builds the dev channel release bundle and installs it as /Applications/Cheetah Dev.app.
+# Builds the dev channel bundle and installs it as /Applications/Cheetah Dev.app.
 #
-# Usage: script/deploy-dev-mac [-o] [-j jobs]
+# Usage: script/deploy-dev-mac [-o] [-r] [-j jobs]
 #   -o  Open the app once it is installed.
+#   -r  Build with the release profile, as published builds are. Much slower: release has no
+#       incremental builds and ends with LTO. By default the dev-release profile is used, which
+#       is as optimized apart from LTO and rebuilds only what changed.
 #   -j  Parallel build jobs (default 8).
-#
-# bundle-mac -i installs the app and then fails trying to package the DMG from the app it
-# has just moved, so success is judged by whether a newly built app landed in /Applications.
 
 set -uo pipefail
 
 open_after=false
 jobs=8
-while getopts 'oj:h' flag; do
+profile_args=(-p dev-release)
+while getopts 'orj:h' flag; do
     case "$flag" in
         o) open_after=true ;;
+        r) profile_args=() ;;
         j) jobs="$OPTARG" ;;
-        *) sed -n '2,6p' "$0"; exit 0 ;;
+        *) sed -n '2,9p' "$0"; exit 0 ;;
     esac
 done
 
@@ -43,7 +45,7 @@ touch "$marker"
 
 echo "Building and installing $app (log: $log)"
 start=$(date +%s)
-CARGO_BUILD_JOBS="$jobs" script/bundle-mac -i >"$log" 2>&1
+CARGO_BUILD_JOBS="$jobs" script/bundle-mac -i ${profile_args[@]+"${profile_args[@]}"} >"$log" 2>&1
 bundle_status=$?
 minutes=$(( ($(date +%s) - start) / 60 ))
 

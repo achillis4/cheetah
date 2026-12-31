@@ -926,6 +926,17 @@ debug = "full"
 lto = false
 codegen-units = 16
 
+# Optimized builds for this machine: script/deploy-dev-mac and benchmarks. Release compiles each
+# crate as one unit and ends with LTO, so it never builds incrementally and a small change costs
+# minutes; this profile recompiles only what changed. Published builds still use release.
+[profile.dev-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+# Keeps the debug info in the object files instead of running dsymutil on every link.
+split-debuginfo = "unpacked"
+
 [workspace.lints.rust]
 unexpected_cfgs = { level = "allow" }
 
