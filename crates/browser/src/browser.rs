@@ -38,8 +38,8 @@ use gpui::{
     Action, Anchor, AnyElement, App, Bounds, Context, CursorStyle, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, Global, HitboxBehavior,
     KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, Point, Render, ScrollWheelEvent, Subscription, Task, UTF16Selection,
-    WeakEntity, Window, actions, anchored, canvas, deferred, size,
+    PathPromptOptions, Pixels, Point, Render, ScrollWheelEvent, SharedUri, Subscription, Task,
+    UTF16Selection, WeakEntity, Window, actions, anchored, canvas, deferred, img, size,
 };
 use i18n::t;
 use notifications::status_toast::StatusToast;
@@ -54,7 +54,7 @@ use ui::{
 use util::ResultExt as _;
 use workspace::{
     ItemId, Workspace, WorkspaceId,
-    item::{Item, ItemEvent, SerializableItem},
+    item::{Item, ItemEvent, SerializableItem, TabContentParams},
     searchable::{
         Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
     },
@@ -491,6 +491,26 @@ pub type ScriptResult = oneshot::Receiver<Result<serde_json::Value>>;
 
 const FIND_IN_PAGE_SCRIPT: &str = include_str!("find_in_page.js");
 
+/// Finds the page's icon: of those it lists, the one closest to the 32 pixels a tab draws on a
+/// Retina display, preferring vector icons; or the site's /favicon.ico.
+const FAVICON_SCRIPT: &str = r#"
+const size = (link) => {
+  if (link.type === "image/svg+xml" || /\.svg(\?|$)/i.test(link.href)) return 32;
+  if (link.sizes && link.sizes.value.toLowerCase() === "any") return 32;
+  const match = link.sizes && link.sizes.value.match(/(\d+)x\d+/i);
+  return match ? Number(match[1]) : 16;
+};
+const distance = (link) => {
+  const pixels = size(link);
+  return pixels >= 32 ? pixels - 32 : 1000 + 32 - pixels;
+};
+const icons = [...document.querySelectorAll('link[rel~="icon" i][href]')]
+  .filter((link) => /^https?:/.test(link.href))
+  .sort((a, b) => distance(a) - distance(b));
+if (icons.length > 0) return icons[0].href;
+return /^https?:$/.test(location.protocol) ? new URL("/favicon.ico", location.href).href : null;
+"#;
+
 /// Creates engines. Registered once by the crate that brings the engine.
 pub trait BrowserEngineProvider {
     fn name(&self) -> &'static str;
@@ -526,6 +546,13 @@ impl Settings for BrowserSettings {
                 .filter(|url| url.contains("{query}"))
                 .unwrap_or_else(|| DEFAULT_SEARCH_URL.to_string()),
         }
+    }
+}
+
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
     }
 }
 
@@ -843,6 +870,8 @@ pub struct BrowserView {
     shown: bool,
     zoom: f32,
     dark_mode: Option<bool>,
+    favicon: Option<SharedUri>,
+    _favicon_task: Task<()>,
     /// A restored tab's address, loaded when the tab is first shown so that restoring many
     /// tabs doesn't start a page process for each.
     deferred_url: Option<String>,
@@ -961,6 +990,8 @@ impl BrowserView {
             shown: false,
             zoom,
             dark_mode,
+            favicon: None,
+            _favicon_task: Task::ready(()),
             deferred_url: None,
             _event_task: event_task,
             _request_task: request_task,
@@ -1103,7 +1134,13 @@ impl BrowserView {
                 self.title = title.into();
                 cx.emit(BrowserViewEvent::TitleChanged);
             }
-            BrowserEvent::UrlChanged(url) => self.show_url(url, window, cx),
+            BrowserEvent::UrlChanged(url) => {
+                if !same_origin(&self.url, &url) {
+                    self.favicon = None;
+                    self._favicon_task = Task::ready(());
+                }
+                self.show_url(url, window, cx);
+            }
             BrowserEvent::LoadProgress(progress) => self.progress = progress.clamp(0., 1.),
             BrowserEvent::LoadingChanged(loading) => {
                 self.loading = loading;
@@ -1116,6 +1153,7 @@ impl BrowserView {
                     }
                     // A new page has none of the old page's matches.
                     cx.emit(SearchEvent::MatchesInvalidated);
+                    self.find_favicon(cx);
                 }
             }
             BrowserEvent::NavigationChanged {
@@ -1632,6 +1670,40 @@ impl BrowserView {
         if !self.url.is_empty() {
             cx.open_url(&self.url);
         }
+    }
+
+    fn find_favicon(&mut self, cx: &mut Context<Self>) {
+        if self.load_error.is_some() || self.crash.is_some() {
+            return;
+        }
+        let Some(result) = self
+            .engine
+            .as_mut()
+            .map(|engine| engine.evaluate(FAVICON_SCRIPT, ScriptWorld::Isolated))
+        else {
+            return;
+        };
+        self._favicon_task = cx.spawn(async move |this, cx| {
+            let favicon = match result.await {
+                Ok(Ok(serde_json::Value::String(url)))
+                    if url.starts_with("https://") || url.starts_with("http://") =>
+                {
+                    Some(SharedUri::from(url))
+                }
+                Ok(Ok(_)) | Err(_) => None,
+                Ok(Err(error)) => {
+                    log::debug!("could not find the page's icon: {error:#}");
+                    None
+                }
+            };
+            this.update(cx, |this, cx| {
+                if this.favicon != favicon {
+                    this.favicon = favicon;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
     }
 
     fn update_dark_mode(&mut self, cx: &mut Context<Self>) {
@@ -2442,12 +2514,39 @@ impl Item for BrowserView {
         (!self.url.is_empty()).then(|| self.url.clone())
     }
 
+    fn tab_content(&self, params: TabContentParams, _: &Window, cx: &App) -> AnyElement {
+        let label = Label::new(self.tab_content_text(0, cx))
+            .single_line()
+            .color(params.text_color());
+        let Some(favicon) = self.favicon.clone() else {
+            return label.into_any_element();
+        };
+        // Drawn here rather than as the tab's icon, which only takes Cheetah's own icons. The
+        // slot matches the one panes give tab icons.
+        h_flex()
+            .gap(px(3.))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .size(px(18.))
+                    .justify_center()
+                    .when(!params.selected, |slot| slot.opacity(0.78))
+                    .child(img(favicon).size(px(14.)).with_fallback(|| {
+                        Icon::new(IconName::Public)
+                            .size(IconSize::Small)
+                            .color(Color::Muted)
+                            .into_any_element()
+                    })),
+            )
+            .child(label)
+            .into_any_element()
+    }
+
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
-        Some(Icon::new(if self.is_dev_tools {
-            IconName::Code
-        } else {
-            IconName::Public
-        }))
+        if self.is_dev_tools {
+            return Some(Icon::new(IconName::Code));
+        }
+        self.favicon.is_none().then(|| Icon::new(IconName::Public))
     }
 
     fn added_to_workspace(
@@ -3483,6 +3582,42 @@ mod tests {
                     .is_hidden(&Open)
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_tabs_show_the_page_icon(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        let events = log.borrow().events.clone().unwrap();
+        log.borrow_mut()
+            .script_results
+            .push_back(serde_json::json!("https://example.com/icon.svg"));
+        events
+            .unbounded_send(BrowserEvent::UrlChanged("https://example.com/".into()))
+            .unwrap();
+        events
+            .unbounded_send(BrowserEvent::LoadingChanged(false))
+            .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.favicon.as_ref().map(|uri| uri.as_ref()),
+                Some("https://example.com/icon.svg")
+            );
+        });
+
+        events
+            .unbounded_send(BrowserEvent::UrlChanged("https://example.com/b".into()))
+            .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.favicon.is_some()));
+
+        events
+            .unbounded_send(BrowserEvent::UrlChanged("https://zed.dev/".into()))
+            .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.favicon.is_none()));
     }
 
     #[gpui::test]
