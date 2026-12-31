@@ -152,6 +152,102 @@ pub struct RunRequest {
     /// The agent doesn't keep this run as a saved chat.
     #[serde(default)]
     pub ephemeral: bool,
+    /// MCP servers the agent gets for this run, in addition to its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServer>,
+}
+
+/// An MCP server the agent starts as a child process and talks to over stdio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServer {
+    /// The name the agent knows the server by, which prefixes its tools' names.
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+impl McpServer {
+    /// The servers in the `mcpServers` shape most agents read: Claude Code's `--mcp-config`.
+    pub fn claude_config(servers: &[McpServer]) -> serde_json::Value {
+        let servers = servers
+            .iter()
+            .map(|server| {
+                (
+                    server.name.clone(),
+                    serde_json::json!({
+                        "type": "stdio",
+                        "command": server.command,
+                        "args": server.args,
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        serde_json::json!({ "mcpServers": servers })
+    }
+
+    /// The servers as an ACP `session/new` or `session/load` request lists them.
+    pub fn acp_config(servers: &[McpServer]) -> serde_json::Value {
+        servers
+            .iter()
+            .map(|server| {
+                serde_json::json!({
+                    "name": server.name,
+                    "command": server.command,
+                    "args": server.args,
+                    "env": [],
+                })
+            })
+            .collect()
+    }
+
+    /// Codex's `-c` overrides that add the servers. Values are TOML, which takes JSON strings
+    /// and arrays of them as they are.
+    pub fn codex_overrides(servers: &[McpServer]) -> Vec<String> {
+        servers
+            .iter()
+            .flat_map(|server| {
+                let key = format!("mcp_servers.{}", server.name);
+                [
+                    format!(
+                        "{key}.command={}",
+                        serde_json::Value::from(server.command.as_str())
+                    ),
+                    format!("{key}.args={}", serde_json::json!(server.args)),
+                ]
+            })
+            .collect()
+    }
+
+    /// OpenCode's `OPENCODE_CONFIG_CONTENT` with the servers added to `inherited`, the user's
+    /// own value, which is kept.
+    pub fn opencode_config(servers: &[McpServer], inherited: Option<&str>) -> String {
+        let mut config = inherited
+            .and_then(|inherited| serde_json::from_str::<serde_json::Value>(inherited).ok())
+            .filter(serde_json::Value::is_object)
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(config) = config.as_object_mut() {
+            let mcp = config.entry("mcp").or_insert_with(|| serde_json::json!({}));
+            if !mcp.is_object() {
+                *mcp = serde_json::json!({});
+            }
+            if let Some(mcp) = mcp.as_object_mut() {
+                for server in servers {
+                    let mut command = vec![server.command.clone()];
+                    command.extend(server.args.iter().cloned());
+                    mcp.insert(
+                        server.name.clone(),
+                        serde_json::json!({
+                            "type": "local",
+                            "command": command,
+                            "enabled": true,
+                        }),
+                    );
+                }
+            }
+        }
+        config.to_string()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -685,5 +781,70 @@ mod todo_item_tests {
         assert_eq!(TodoStatus::parse("pending"), TodoStatus::Pending);
         assert_eq!(TodoStatus::parse("cancelled"), TodoStatus::Pending);
         assert_eq!(TodoStatus::parse(""), TodoStatus::Pending);
+    }
+}
+
+#[cfg(test)]
+mod mcp_server_tests {
+    use super::McpServer;
+    use serde_json::json;
+
+    fn servers() -> Vec<McpServer> {
+        vec![McpServer {
+            name: "cheetah-browser".into(),
+            command: "/Applications/Cheetah.app/Contents/MacOS/cheetah".into(),
+            args: vec![
+                "--mcp-relay".into(),
+                "/tmp/a b/socket".into(),
+                "token\"1".into(),
+            ],
+        }]
+    }
+
+    #[test]
+    fn each_agent_gets_the_servers_in_its_own_format() {
+        let command = "/Applications/Cheetah.app/Contents/MacOS/cheetah";
+        let args = json!(["--mcp-relay", "/tmp/a b/socket", "token\"1"]);
+        assert_eq!(
+            McpServer::claude_config(&servers()),
+            json!({ "mcpServers": { "cheetah-browser": {
+                "type": "stdio", "command": command, "args": args,
+            } } })
+        );
+        assert_eq!(
+            McpServer::acp_config(&servers()),
+            json!([{ "name": "cheetah-browser", "command": command, "args": args, "env": [] }])
+        );
+        assert_eq!(
+            McpServer::codex_overrides(&servers()),
+            [
+                format!("mcp_servers.cheetah-browser.command=\"{command}\""),
+                r#"mcp_servers.cheetah-browser.args=["--mcp-relay","/tmp/a b/socket","token\"1"]"#
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn opencode_keeps_the_users_own_config() {
+        let config = McpServer::opencode_config(
+            &servers(),
+            Some(r#"{"model": "x", "mcp": {"mine": {"type": "remote"}}}"#),
+        );
+        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["model"], "x");
+        assert_eq!(config["mcp"]["mine"], json!({ "type": "remote" }));
+        assert_eq!(
+            config["mcp"]["cheetah-browser"]["command"][0],
+            "/Applications/Cheetah.app/Contents/MacOS/cheetah"
+        );
+        assert_eq!(
+            config["mcp"]["cheetah-browser"]["command"][1],
+            "--mcp-relay"
+        );
+
+        let config = McpServer::opencode_config(&servers(), Some("not json"));
+        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["mcp"]["cheetah-browser"]["type"], "local");
     }
 }

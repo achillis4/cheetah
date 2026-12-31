@@ -3273,7 +3273,7 @@ async fn spawned_server_gets_password_username_and_client() {
         .with_executable(fake_opencode(fixture.path()))
         .with_graces(Duration::from_millis(100), Duration::from_millis(100));
     let mut server = harness
-        .boot(project.path().to_str())
+        .boot(project.path().to_str(), &[])
         .unwrap()
         .await
         .unwrap();
@@ -3316,7 +3316,7 @@ async fn crashed_server_reports_its_stderr() {
     .unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     let harness = OpencodeHarness::new().with_executable(executable);
-    let error = harness.boot(None).unwrap().await.err().unwrap().to_string();
+    let error = harness.boot(None, &[]).unwrap().await.err().unwrap().to_string();
     assert!(error.contains("exit code 3"), "{error}");
     assert!(error.contains("config is broken"), "{error}");
 }

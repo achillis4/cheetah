@@ -206,6 +206,13 @@ impl ClaudeHarness {
         if request.ephemeral {
             cmd.arg("--no-session-persistence");
         }
+        if !request.mcp_servers.is_empty() {
+            // `--mcp-config` takes several values, so with a space it could take the next one.
+            cmd.arg(format!(
+                "--mcp-config={}",
+                crate::McpServer::claude_config(&request.mcp_servers)
+            ));
+        }
         let settings = flag_settings(request);
         if !settings.is_empty() {
             cmd.arg("--settings");
@@ -1723,6 +1730,7 @@ mod tests {
             chrome: false,
             drop_prompt: None,
             ephemeral: false,
+            mcp_servers: Vec::new(),
         };
         assert!(flag_settings(&request).is_empty());
         request.auto_compact_tokens = Some(150_000);
@@ -1749,6 +1757,7 @@ mod tests {
             chrome: true,
             drop_prompt: None,
             ephemeral: false,
+            mcp_servers: Vec::new(),
         };
         let harness = ClaudeHarness::new();
         let args = |request: &RunRequest| -> Vec<String> {
@@ -1785,6 +1794,7 @@ mod tests {
             chrome: false,
             drop_prompt: None,
             ephemeral: false,
+            mcp_servers: Vec::new(),
         };
         let harness = ClaudeHarness::new();
         let persists = |request: &RunRequest| {

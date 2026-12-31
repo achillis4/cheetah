@@ -1958,6 +1958,7 @@ impl AgentSession {
             chrome: AgentChatSettings::get_global(cx).claude_in_chrome,
             drop_prompt,
             ephemeral: false,
+            mcp_servers: Vec::new(),
         };
         let (steering_tx, steering_rx) = tokio::sync::mpsc::channel(32);
         let interrupt = CancellationToken::new();

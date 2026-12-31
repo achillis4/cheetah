@@ -176,9 +176,11 @@ impl Server {
             .await
     }
 
+    /// `config` replaces `OPENCODE_CONFIG_CONTENT` when given.
     pub(super) async fn spawn(
         executable: &Path,
         cwd: Option<&str>,
+        config: Option<&str>,
         startup: Duration,
     ) -> Result<Self, HarnessError> {
         if let Some(cwd) = cwd
@@ -204,6 +206,9 @@ impl Server {
             .env("OPENCODE_SERVER_PASSWORD", &password)
             .env("OPENCODE_SERVER_USERNAME", SERVER_USERNAME)
             .env("OPENCODE_CLIENT", "cheetah");
+        if let Some(config) = config {
+            command.env("OPENCODE_CONFIG_CONTENT", config);
+        }
         crate::compose_child_path(&mut command, executable);
         match cwd {
             Some(cwd) => command.current_dir(cwd),

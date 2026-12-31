@@ -826,7 +826,11 @@ async fn open_session(
     let mut problems = Vec::new();
     let mut opened = None;
     if let Some(resume) = &request.resume {
-        let params = json!({ "sessionId": resume, "cwd": cwd, "mcpServers": [] });
+        let params = json!({
+            "sessionId": resume,
+            "cwd": cwd,
+            "mcpServers": crate::McpServer::acp_config(&request.mcp_servers),
+        });
         // Loading replays the whole chat, which the chat already shows, so resuming is preferred.
         let method = if can_resume || !can_load {
             "session/resume"
@@ -851,7 +855,10 @@ async fn open_session(
     let (session_id, mut config) = match opened {
         Some(opened) => opened,
         None => {
-            let params = json!({ "cwd": cwd, "mcpServers": [] });
+            let params = json!({
+                "cwd": cwd,
+                "mcpServers": crate::McpServer::acp_config(&request.mcp_servers),
+            });
             let (result, _) = request_collecting(client, incoming, "session/new", params).await?;
             (session_id(agent, &result)?, Config::from_result(&result))
         }

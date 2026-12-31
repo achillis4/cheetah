@@ -647,6 +647,10 @@ impl CodexHarness {
             cmd.arg("-c");
             cmd.arg(format!("model_auto_compact_token_limit={tokens}"));
         }
+        for setting in crate::McpServer::codex_overrides(&request.mcp_servers) {
+            cmd.arg("-c");
+            cmd.arg(setting);
+        }
         crate::compose_child_path(&mut cmd, &exe);
         if request.cwd.is_empty() {
             cmd.current_dir(crate::executable::scratch_dir());

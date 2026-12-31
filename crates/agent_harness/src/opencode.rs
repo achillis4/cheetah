@@ -478,7 +478,11 @@ impl OpencodeHarness {
         crate::model_context::context(self.id(), &self.resolve_executable()?, &[])
     }
 
-    fn boot(&self, cwd: Option<&str>) -> Result<ServerBoot, HarnessError> {
+    fn boot(
+        &self,
+        cwd: Option<&str>,
+        mcp_servers: &[crate::McpServer],
+    ) -> Result<ServerBoot, HarnessError> {
         if let Some(cwd) = cwd {
             existing_folder(cwd)?;
         }
@@ -489,8 +493,12 @@ impl OpencodeHarness {
         let executable = self.resolve_executable()?;
         let cwd = cwd.map(str::to_owned);
         let startup = self.startup_timeout;
+        let config = (!mcp_servers.is_empty()).then(|| {
+            let inherited = std::env::var("OPENCODE_CONFIG_CONTENT").ok();
+            crate::McpServer::opencode_config(mcp_servers, inherited.as_deref())
+        });
         Ok(Box::pin(async move {
-            Server::spawn(&executable, cwd.as_deref(), startup).await
+            Server::spawn(&executable, cwd.as_deref(), config.as_deref(), startup).await
         }))
     }
 
@@ -517,7 +525,7 @@ impl OpencodeHarness {
             lookups.commands.clear();
             let runtime = tokio::runtime::Handle::try_current()
                 .map_err(|error| HarnessError::Protocol(error.to_string()))?;
-            let server = self.boot(None)?.await?;
+            let server = self.boot(None, &[])?.await?;
             let handle = server.handle();
             lookups.server = Some(LookupServer {
                 server,
@@ -745,7 +753,7 @@ impl Harness for OpencodeHarness {
             plan_prompt(&request.prompt, &request.skills, &request.attachments);
         let permission = request.permission.for_harness(HarnessId::Opencode);
         let cwd = (!request.cwd.is_empty()).then(|| request.cwd.clone());
-        let server = self.boot(cwd.as_deref())?;
+        let server = self.boot(cwd.as_deref(), &request.mcp_servers)?;
         let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
         tokio::spawn(run_session(Session {
             server,
