@@ -1261,6 +1261,7 @@ dependencies = [
  "raw-window-handle",
  "schemars",
  "serde",
+ "serde_json",
  "settings",
  "tempfile",
  "ui",
@@ -1304,6 +1305,7 @@ dependencies = [
  "objc2-web-kit",
  "security-framework",
  "security-framework-sys",
+ "serde_json",
  "sha2 0.10.9",
 ]
 

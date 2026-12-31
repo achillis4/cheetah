@@ -44,7 +44,13 @@ mod macos {
     use std::{ffi::c_void, ptr, time::Duration};
 
     use anyhow::{Context as _, Result};
-    use browser::{BrowserEngine, BrowserEvent, EngineChannels, native_view};
+    use std::cell::RefCell;
+
+    use block2::RcBlock;
+    use browser::{
+        BrowserEngine, BrowserEvent, EngineChannels, ScriptResult, ScriptWorld, native_view,
+    };
+    use futures::channel::oneshot;
     use futures::{StreamExt as _, channel::mpsc};
     use gpui::{App, BackgroundExecutor, Bounds, ForegroundExecutor, Pixels, Task, Window};
     use objc2::{
@@ -53,12 +59,13 @@ mod macos {
         runtime::{AnyObject, ProtocolObject},
     };
     use objc2_app_kit::{NSView, NSWindow};
+    use objc2_foundation::NSError;
     use objc2_foundation::{
         NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration as _,
         NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSRect, NSString, NSURL,
         NSURLRequest,
     };
-    use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
+    use objc2_web_kit::{WKContentWorld, WKWebView, WKWebViewConfiguration};
 
     use crate::delegate::PageDelegate;
 
@@ -431,6 +438,46 @@ mod macos {
             // SAFETY: main-thread call on a live web view.
             unsafe { self.webview.setPageZoom(f64::from(zoom)) };
         }
+
+        fn evaluate(&mut self, script: &str, world: ScriptWorld) -> ScriptResult {
+            let (done, result) = oneshot::channel();
+            let main_thread = self.webview.mtm();
+            // SAFETY: content worlds are created on the main thread.
+            let world = unsafe {
+                match world {
+                    ScriptWorld::Page => WKContentWorld::pageWorld(main_thread),
+                    ScriptWorld::Isolated => WKContentWorld::worldWithName(
+                        &NSString::from_str(ISOLATED_WORLD_NAME),
+                        main_thread,
+                    ),
+                }
+            };
+            // WebKit returns plain objects as dictionaries; JSON keeps the script's values exact.
+            let body =
+                format!("return JSON.stringify(await (async () => {{\n{script}\n}})() ?? null);");
+            let done = RefCell::new(Some(done));
+            let completion_handler =
+                RcBlock::new(move |value: *mut AnyObject, error: *mut NSError| {
+                    let Some(done) = done.borrow_mut().take() else {
+                        return;
+                    };
+                    // SAFETY: WebKit passes valid objects or null.
+                    let outcome = unsafe { script_outcome(value.as_ref(), error.as_ref()) };
+                    done.send(outcome).ok();
+                });
+            // SAFETY: main-thread call on a live web view; the handler is copied by WebKit.
+            unsafe {
+                self.webview
+                    .callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+                        &NSString::from_str(&body),
+                        None,
+                        None,
+                        &world,
+                        Some(&completion_handler),
+                    );
+            }
+            result
+        }
     }
 
     impl WebKitEngine {
@@ -444,6 +491,30 @@ mod macos {
                 window.makeFirstResponder(Some(&self.parent));
             }
         }
+    }
+
+    /// The content world Cheetah's own scripts run in, apart from the page's and from other
+    /// clients'.
+    const ISOLATED_WORLD_NAME: &str = "Cheetah";
+
+    fn script_outcome(
+        value: Option<&AnyObject>,
+        error: Option<&NSError>,
+    ) -> anyhow::Result<serde_json::Value> {
+        if let Some(error) = error {
+            // A script's exception carries its message in the error's user info.
+            let message = error
+                .userInfo()
+                .objectForKey(&NSString::from_str("WKJavaScriptExceptionMessage"))
+                .and_then(|message| message.downcast::<NSString>().ok())
+                .map(|message| message.to_string())
+                .unwrap_or_else(|| error.localizedDescription().to_string());
+            anyhow::bail!("{message}");
+        }
+        let Some(json) = value.and_then(|value| value.downcast_ref::<NSString>()) else {
+            return Ok(serde_json::Value::Null);
+        };
+        Ok(serde_json::from_str(&json.to_string())?)
     }
 
     impl Drop for WebKitEngine {

@@ -53,6 +53,9 @@ use util::ResultExt as _;
 use workspace::{
     ItemId, Workspace, WorkspaceId,
     item::{Item, ItemEvent, SerializableItem},
+    searchable::{
+        Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
+    },
 };
 
 use crate::persistence::BrowserDb;
@@ -448,7 +451,32 @@ pub trait BrowserEngine {
     fn handle_input(&mut self, _input: BrowserInput) {}
     /// Scales the page's content, 1 being its own size.
     fn set_zoom(&mut self, _zoom: f32) {}
+    /// Runs `script` in the page's main frame as the body of an async function, and answers
+    /// with what it returns, as JSON.
+    fn evaluate(&mut self, _script: &str, _world: ScriptWorld) -> ScriptResult {
+        let (done, result) = oneshot::channel();
+        done.send(Err(anyhow::anyhow!(
+            "this browser engine can't run scripts"
+        )))
+        .ok();
+        result
+    }
 }
+
+/// Where a script runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptWorld {
+    /// Among the page's own scripts, sharing their globals.
+    Page,
+    /// In a world of Cheetah's own, which shares the page's DOM but not its globals, so the page
+    /// can neither see the script nor change what it relies on.
+    Isolated,
+}
+
+/// What a script returned, once it finishes.
+pub type ScriptResult = oneshot::Receiver<Result<serde_json::Value>>;
+
+const FIND_IN_PAGE_SCRIPT: &str = include_str!("find_in_page.js");
 
 /// Creates engines. Registered once by the crate that brings the engine.
 pub trait BrowserEngineProvider {
@@ -1034,8 +1062,12 @@ impl BrowserView {
                 if loading {
                     self.progress = 0.;
                     self.load_error = None;
-                } else if self.find_bar.is_some() {
-                    self.find(false, true, cx);
+                } else {
+                    if self.find_bar.is_some() {
+                        self.find(false, true, cx);
+                    }
+                    // A new page has none of the old page's matches.
+                    cx.emit(SearchEvent::MatchesInvalidated);
                 }
             }
             BrowserEvent::NavigationChanged {
@@ -1528,6 +1560,13 @@ impl BrowserView {
         }
     }
 
+    /// Runs a call to the find script in the page, defining the script first if needed.
+    fn run_find_script(&mut self, call: &str) -> Option<ScriptResult> {
+        let engine = self.engine.as_mut()?;
+        let script = format!("{FIND_IN_PAGE_SCRIPT}\nreturn __cheetahFind.{call};");
+        Some(engine.evaluate(&script, ScriptWorld::Isolated))
+    }
+
     fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         self.zoom = zoom;
         self.zoom_percent = zoom_percent(zoom);
@@ -2018,6 +2057,131 @@ impl EntityInputHandler for BrowserView {
 
 impl EventEmitter<BrowserViewEvent> for BrowserView {}
 
+impl EventEmitter<SearchEvent> for BrowserView {}
+
+/// Matches are kept by the find script in the page; the item only knows their number.
+impl SearchableItem for BrowserView {
+    type Match = usize;
+
+    fn supported_options(&self) -> SearchOptions {
+        SearchOptions {
+            case: true,
+            word: true,
+            regex: true,
+            replacement: false,
+            selection: false,
+            select_all: false,
+            find_in_results: false,
+        }
+    }
+
+    fn search_bar_visibility_changed(
+        &mut self,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !visible {
+            self.clear_matches(window, cx);
+        }
+    }
+
+    fn clear_matches(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.run_find_script("clear()");
+    }
+
+    fn update_matches(
+        &mut self,
+        _: &[Self::Match],
+        active_match_index: Option<usize>,
+        _: SearchToken,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        if let Some(index) = active_match_index {
+            self.run_find_script(&format!("activate({index})"));
+        }
+    }
+
+    fn query_suggestion(
+        &mut self,
+        _: Option<settings::SeedQuerySetting>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> String {
+        String::new()
+    }
+
+    fn activate_match(
+        &mut self,
+        index: usize,
+        _: &[Self::Match],
+        _: SearchToken,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.run_find_script(&format!("activate({index})"));
+    }
+
+    fn select_matches(
+        &mut self,
+        _: &[Self::Match],
+        _: SearchToken,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn replace(
+        &mut self,
+        _: &Self::Match,
+        _: &project::search::SearchQuery,
+        _: SearchToken,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+    }
+
+    fn find_matches(
+        &mut self,
+        query: std::sync::Arc<project::search::SearchQuery>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Vec<Self::Match>> {
+        let query = serde_json::json!({
+            "text": query.as_str(),
+            "caseSensitive": query.case_sensitive(),
+            "wholeWord": query.whole_word(),
+            "regex": query.is_regex(),
+        });
+        let Some(result) = self.run_find_script(&format!("search({query})")) else {
+            return Task::ready(Vec::new());
+        };
+        cx.background_spawn(async move {
+            let count = match result.await {
+                Ok(Ok(count)) => count.as_u64().unwrap_or(0),
+                Ok(Err(error)) => {
+                    log::error!("could not search the page: {error:#}");
+                    0
+                }
+                Err(_) => 0,
+            };
+            (0..count as usize).collect()
+        })
+    }
+
+    fn active_match_index(
+        &mut self,
+        _: Direction,
+        matches: &[Self::Match],
+        _: SearchToken,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        (!matches.is_empty()).then_some(0)
+    }
+}
+
 impl Focusable for BrowserView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -2194,6 +2358,14 @@ impl Item for BrowserView {
         self.answer_script_dialog(false, window, cx);
         self.hide();
     }
+
+    fn as_searchable(
+        &self,
+        handle: &Entity<Self>,
+        _: &App,
+    ) -> Option<Box<dyn SearchableItemHandle>> {
+        Some(Box::new(handle.clone()))
+    }
 }
 
 #[cfg(test)]
@@ -2213,6 +2385,7 @@ mod tests {
         tools_events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         requests: Option<mpsc::UnboundedSender<BrowserRequest>>,
+        script_results: VecDeque<serde_json::Value>,
     }
 
     struct FakeEngine(Rc<RefCell<EngineLog>>);
@@ -2311,6 +2484,15 @@ mod tests {
         }
         fn set_zoom(&mut self, zoom: f32) {
             self.0.borrow_mut().calls.push(format!("zoom {zoom}"));
+        }
+        fn evaluate(&mut self, script: &str, world: ScriptWorld) -> ScriptResult {
+            let mut log = self.0.borrow_mut();
+            let last_line = script.lines().last().unwrap_or_default();
+            log.calls.push(format!("evaluate {world:?} {last_line}"));
+            let (done, result) = oneshot::channel();
+            done.send(Ok(log.script_results.pop_front().unwrap_or_default()))
+                .ok();
+            result
         }
     }
 
@@ -3201,6 +3383,47 @@ mod tests {
         assert_eq!(next_zoom_level(0.25, false), 0.25);
         assert_eq!(next_zoom_level(5., true), 5.);
         assert_eq!(next_zoom_level(1.05, true), 1.1);
+    }
+
+    #[gpui::test]
+    async fn test_find_in_page_counts_and_activates_matches(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        take_calls(&log);
+
+        log.borrow_mut()
+            .script_results
+            .push_back(serde_json::json!(3));
+        let query = project::search::SearchQuery::text(
+            "needle",
+            true,
+            false,
+            false,
+            Default::default(),
+            Default::default(),
+            false,
+            None,
+        )
+        .unwrap();
+        let matches = view
+            .update_in(cx, |view, window, cx| {
+                view.find_matches(std::sync::Arc::new(query), window, cx)
+            })
+            .await;
+        assert_eq!(matches, [0, 1, 2]);
+        view.update_in(cx, |view, window, cx| {
+            view.activate_match(2, &matches, SearchToken::default(), window, cx);
+            view.clear_matches(window, cx);
+        });
+        assert_eq!(
+            take_calls(&log),
+            [
+                r#"evaluate Isolated return __cheetahFind.search({"text":"needle","caseSensitive":false,"wholeWord":true,"regex":false});"#,
+                "evaluate Isolated return __cheetahFind.activate(2);",
+                "evaluate Isolated return __cheetahFind.clear();",
+            ]
+        );
     }
 
     #[test]
