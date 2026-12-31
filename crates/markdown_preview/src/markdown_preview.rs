@@ -1,6 +1,7 @@
 use gpui::{App, actions};
 use workspace::Workspace;
 
+pub mod markdown_html;
 pub mod markdown_preview_settings;
 pub mod markdown_preview_view;
 
