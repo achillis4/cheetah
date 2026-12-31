@@ -75,7 +75,7 @@
   // gives VS Code's 13px sidebar text.
   "ui_font_size": 14.86,
   // The default font size for the commit editor in the git panel and commit modal.
-  "git_commit_buffer_font_size": 12,
+  "git_commit_buffer_font_size": 13,
   // How much to fade out unused code.
   "unnecessary_code_fade": 0.3,
   // Active pane styling settings.
@@ -166,7 +166,7 @@
   // Markdown preview settings
   "markdown_preview": {
     // The default font size for the markdown preview. Falls back to the UI font size if unset.
-    "font_size": null,
+    "font_size": 14,
     // The font family for the markdown preview. Falls back to the UI font family if unset.
     "font_family": null,
     // The font family for code blocks in the markdown preview. Falls back to the editor font family if unset.
@@ -1870,7 +1870,7 @@
       "show": null,
     },
     // Set the terminal's font size. Set it to null to match the buffer's font size.
-    "font_size": 13.5,
+    "font_size": 12,
     // Set the terminal's font family. If this option is not included,
     // the terminal will default to matching the buffer's font family.
     // "font_family": "JetBrains Mono",

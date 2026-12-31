@@ -8978,6 +8978,10 @@ mod tests {
 
         cx.update(|cx| {
             settings::SettingsStore::update_global(cx, |store, cx| {
+                // The default of 14 would otherwise stand in for an unset size.
+                store.update_default_settings(cx, |settings| {
+                    settings.markdown_preview.get_or_insert_default().font_size = None;
+                });
                 store.update_user_settings(cx, |settings| {
                     settings.theme.ui_font_size = Some(16.0.into());
                     settings.markdown_preview.get_or_insert_default().font_size = None;
@@ -9006,6 +9010,10 @@ mod tests {
 
         cx.update(|cx| {
             settings::SettingsStore::update_global(cx, |store, cx| {
+                // The default of 14 would otherwise stand in for an unset size.
+                store.update_default_settings(cx, |settings| {
+                    settings.markdown_preview.get_or_insert_default().font_size = None;
+                });
                 store.update_user_settings(cx, |settings| {
                     settings.theme.ui_font_size = Some(20.0.into());
                     settings.markdown_preview.get_or_insert_default().font_size = None;
