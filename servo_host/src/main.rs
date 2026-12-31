@@ -237,7 +237,12 @@ struct Running {
 }
 
 enum App {
-    Starting { waker: Waker, frames_path: PathBuf },
+    Starting {
+        waker: Waker,
+        frames_path: PathBuf,
+        /// Commands that arrived before Servo was ready, such as the first resize.
+        pending: Vec<Command>,
+    },
     Running(Box<Running>),
     Failed,
 }
@@ -312,7 +317,8 @@ impl Running {
                 let size =
                     PhysicalSize::new(width.clamp(1, MAX_WIDTH), height.clamp(1, MAX_HEIGHT));
                 self.scale.set(scale);
-                self.rendering_context.resize(size);
+                // This resizes the rendering context too, and does nothing if the context
+                // already has the size, so the context must not be resized first.
                 self.webview.resize(size);
                 self.webview.set_hidpi_scale_factor(Scale::new(scale));
             }
@@ -447,11 +453,20 @@ fn key_from_name(name: &str, text: Option<String>) -> Key {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let Self::Starting { waker, frames_path } = self else {
+        let Self::Starting {
+            waker,
+            frames_path,
+            pending,
+        } = self
+        else {
             return;
         };
+        let pending = std::mem::take(pending);
         match App::start(event_loop, waker.clone(), frames_path) {
-            Ok(running) => {
+            Ok(mut running) => {
+                for command in pending {
+                    running.handle(command, event_loop);
+                }
                 *self = Self::Running(Box::new(running));
                 send(&Event::Ready);
             }
@@ -466,6 +481,14 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        if let Self::Starting { pending, .. } = self {
+            match event {
+                UserEvent::Command(command) => pending.push(command),
+                UserEvent::StdinClosed => event_loop.exit(),
+                UserEvent::Wake => {}
+            }
+            return;
+        }
         let Self::Running(running) = self else {
             return;
         };
@@ -523,6 +546,7 @@ fn main() -> Result<()> {
     let mut app = App::Starting {
         waker: Waker(proxy),
         frames_path,
+        pending: Vec::new(),
     };
     event_loop.run_app(&mut app)?;
     Ok(())
