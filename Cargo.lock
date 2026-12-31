@@ -1265,6 +1265,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser_webkit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "browser",
+ "futures",
+ "gpui",
+ "log",
+ "objc2 0.6.3",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "objc2-web-kit",
+]
+
+[[package]]
 name = "bstr"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8587,6 +8602,19 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.3",
  "objc2-core-location",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-web-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2e5aaab980c433cf470df9d7af96a7b46a9d892d521a2cbbb2f8a4c16751e7f"
+dependencies = [
+ "bitflags 2.13.1",
+ "objc2 0.6.3",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
  "objc2-foundation 0.3.2",
 ]
 
@@ -16711,6 +16739,7 @@ dependencies = [
  "auto_update_ui",
  "breadcrumbs",
  "browser",
+ "browser_webkit",
  "call_hierarchy",
  "chrono",
  "clap",
