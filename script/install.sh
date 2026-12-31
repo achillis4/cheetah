@@ -130,7 +130,12 @@ linux() {
 
     libexec="$HOME/.local/cheetah$suffix.app/libexec"
     check_libraries "$libexec/cheetah-editor" "Cheetah"
-    check_libraries "$libexec/cheetah-chromium-host/cheetah-chromium-host" "Cheetah's browser"
+    browser="$libexec/cheetah-chromium-host/cheetah-chromium-host"
+    check_libraries "$browser" "Cheetah's browser"
+    if [ -f "$browser" ] && ! sandbox_error="$("$browser" --check-sandbox 2>&1)"; then
+        echo "Warning: Cheetah's browser won't start yet."
+        echo "$sandbox_error" | sed 's/^Error: /    /'
+    fi
 
     # Setup ~/.local directories
     mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"

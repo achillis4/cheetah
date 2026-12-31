@@ -13,7 +13,7 @@ built="$CARGO_TARGET_DIR/release"
 bundle="$CARGO_TARGET_DIR/bundle"
 rm -rf "$bundle"
 mkdir -p "$bundle/locales"
-cp "$built/cheetah-chromium-host" "$bundle/"
+cp "$built/cheetah-chromium-host" allow-sandbox "$bundle/"
 # Symbols are 1.1 GB of the library's 1.4 GB.
 strip -o "$bundle/libcef.so" "$built/libcef.so"
 for file in chrome_100_percent.pak chrome_200_percent.pak icudtl.dat libvk_swiftshader.so \

@@ -1,0 +1,35 @@
+#!/bin/sh
+# Lets Chromium's sandbox start where AppArmor restricts unprivileged user namespaces, as on Ubuntu
+# 23.10 and later: adds a profile for the cheetah-chromium-host next to this script that allows
+# them. Run it with sudo, again if Cheetah moves.
+set -eu
+
+directory="$(dirname "$(readlink -f "$0")")"
+program="$directory/cheetah-chromium-host"
+name="$(echo "${program#/}" | tr '/ ' '..')"
+profile="/etc/apparmor.d/$name"
+
+case "$program" in
+    *[]\"*?[{}^,\\]*)
+        echo "AppArmor can't take a path with these characters: $program" >&2
+        exit 1
+        ;;
+esac
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run this as root: sudo \"$directory/allow-sandbox\"" >&2
+    exit 1
+fi
+
+cat >"$profile" <<PROFILE
+abi <abi/4.0>,
+include <tunables/global>
+
+profile "$name" "$program" flags=(unconfined) {
+  userns,
+}
+PROFILE
+if ! apparmor_parser --replace "$profile"; then
+    rm -f "$profile"
+    exit 1
+fi
+echo "Added $profile"

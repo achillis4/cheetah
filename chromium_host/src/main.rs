@@ -1161,14 +1161,26 @@ fn check_sandbox() -> Result<()> {
     if allowed {
         return Ok(());
     }
+    let restricted_by_app_armor =
+        std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+            .is_ok_and(|value| value.trim() == "1");
+    let script = std::env::current_exe()?.with_file_name("allow-sandbox");
+    if restricted_by_app_armor && script.exists() {
+        return Err(anyhow!(
+            "Chromium's sandbox isn't allowed to start on this system. To allow it, run this in a \
+            terminal, then reload: sudo \"{}\"",
+            script.display()
+        ));
+    }
     Err(anyhow!(
-        "Chromium's sandbox needs unprivileged user namespaces, which this system doesn't allow. \
-        Ubuntu 23.10 and later need an AppArmor profile for {}.",
-        std::env::current_exe()?.display()
+        "Chromium's sandbox needs unprivileged user namespaces, which this system doesn't allow."
     ))
 }
 
 fn main() -> Result<()> {
+    if std::env::args().any(|argument| argument == "--check-sandbox") {
+        return check_sandbox();
+    }
     let result = run();
     if let Err(error) = &result {
         // Tab 0 stands for all of them.
