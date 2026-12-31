@@ -1323,9 +1323,13 @@ impl Render for BrowserView {
                     .when_some(self.overlay(cx), |this, overlay| {
                         this.child(
                             div()
+                                .id("browser-overlay")
                                 .absolute()
                                 .inset_0()
                                 .bg(cx.theme().colors().editor_background)
+                                // Only hitboxes that block the mouse keep clicks from the page
+                                // drawn below the window.
+                                .occlude()
                                 .child(overlay),
                         )
                     }),
