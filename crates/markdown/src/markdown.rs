@@ -3277,7 +3277,7 @@ impl Element for MarkdownElement {
                 MarkdownEvent::InlineHtml => {
                     if let Some(block) = parsed_markdown.html_blocks.get(&range.start) {
                         for element in &block.children {
-                            if let ParsedHtmlElement::Image(image) = element {
+                            if let ParsedHtmlElement::Image(image, _) = element {
                                 self.render_html_image(image, &mut builder, cx);
                             }
                         }

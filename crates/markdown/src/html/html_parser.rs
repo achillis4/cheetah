@@ -26,7 +26,8 @@ pub(crate) enum ParsedHtmlElement {
     Table(ParsedHtmlTable),
     BlockQuote(ParsedHtmlBlockQuote),
     Paragraph(ParsedHtmlParagraph),
-    Image(HtmlImage),
+    /// An image outside of a paragraph, with the alignment of the HTML around it.
+    Image(HtmlImage, Option<TextAlign>),
     Details(ParsedHtmlDetails),
 }
 
@@ -60,7 +61,7 @@ impl ParsedHtmlElement {
                 HtmlParagraphChunk::Image(image) => image.source_range.clone(),
                 HtmlParagraphChunk::Break(range) => range.clone(),
             },
-            Self::Image(image) => image.source_range.clone(),
+            Self::Image(image, _) => image.source_range.clone(),
             Self::Details(details) => details.source_range.clone(),
         })
     }
@@ -288,7 +289,7 @@ fn parse_html_node(
 
             if name.local == local_name!("img") {
                 if let Some(image) = extract_image(source_range, attrs) {
-                    elements.push(ParsedHtmlElement::Image(image));
+                    elements.push(ParsedHtmlElement::Image(image, text_align));
                 }
             } else if name.local == local_name!("p") {
                 let mut paragraph = HtmlParagraph::new();
@@ -1143,6 +1144,22 @@ mod tests {
         assert_eq!(after.contents.as_ref(), "H2");
         assert_eq!(after.highlights[0].0, 1..2);
         assert_eq!(after.highlights[0].1.script, Some(Script::Sub));
+    }
+
+    #[test]
+    fn keeps_the_alignment_of_images_outside_paragraphs() {
+        let source = "<div align=\"center\">\n  <img src=\"icon.png\" width=\"128\">\n  <h1>Title</h1>\n</div>";
+        let parsed = parse_html_block(source, 0..source.len()).unwrap();
+        let [
+            ParsedHtmlElement::Image(image, image_align),
+            ParsedHtmlElement::Heading(heading),
+        ] = parsed.children.as_slice()
+        else {
+            panic!("expected an image and a heading, got {:?}", parsed.children);
+        };
+        assert_eq!(image.dest_url.as_ref(), "icon.png");
+        assert_eq!(*image_align, Some(TextAlign::Center));
+        assert_eq!(heading.text_align, Some(TextAlign::Center));
     }
 
     #[test]

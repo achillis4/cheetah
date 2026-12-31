@@ -136,8 +136,12 @@ impl MarkdownElement {
             ParsedHtmlElement::Table(table) => {
                 self.render_html_table(table, source_allocator, builder, markdown_end, cx);
             }
-            ParsedHtmlElement::Image(image) => {
+            ParsedHtmlElement::Image(image, text_align) => {
+                // Its own block, so that the flex row that lays out images stays inside
+                // it and does not take in the elements after it.
+                self.push_markdown_paragraph(builder, &source_range, markdown_end, *text_align);
                 self.render_html_image(image, builder, cx);
+                self.pop_markdown_paragraph(builder);
             }
             ParsedHtmlElement::Details(details) => {
                 self.render_html_details(details, source_allocator, builder, markdown_end, cx);
