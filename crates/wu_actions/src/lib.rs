@@ -338,6 +338,8 @@ pub mod git {
             ViewStash,
             /// Opens both sides of a file with merge conflicts next to each other, above the result.
             OpenMergeEditor,
+            /// Shows the differences between two branches.
+            CompareBranches,
             /// Shows the changes of an open pull request on GitHub, to comment on and approve.
             ReviewPullRequest,
             /// Writes a review comment about the line with the cursor in a pull request.

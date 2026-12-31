@@ -50,6 +50,10 @@
     "name": "提交",
     "description": "用已暂存的更改创建新的提交。"
   },
+  "git::CompareBranches": {
+    "name": "比较分支",
+    "description": "显示两个分支之间的差异。"
+  },
   "git::CompareWithBranch": {
     "name": "与分支比较",
     "description": "与指定的分支进行比较。"

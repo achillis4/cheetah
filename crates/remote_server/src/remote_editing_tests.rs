@@ -4008,6 +4008,9 @@ async fn test_remote_commit_operations(cx: &mut TestAppContext, server_cx: &mut 
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree("/code", json!({ "project1": { ".git": {}, "a.txt": "a" } }))
         .await;
+    let dot_git = Path::new("/code/project1/.git");
+    fs.set_head_for_repo(dot_git, &[("a.txt", "a".into())], "head");
+    fs.set_merge_base_content_for_repo(dot_git, &[("a.txt", "old".into())]);
     let (project, _headless) = init_test(&fs, cx, server_cx).await;
     project
         .update(cx, |project, cx| {
@@ -4035,6 +4038,19 @@ async fn test_remote_commit_operations(cx: &mut TestAppContext, server_cx: &mut 
             .unwrap();
         assert_eq!(outcome, MergeOutcome::Completed);
     }
+    let changes = repository
+        .read_with(cx, |repository, cx| {
+            repository.load_changes_between("main".into(), "HEAD".into(), false, cx)
+        })
+        .await
+        .unwrap();
+    let [file] = &changes.files[..] else {
+        panic!("one file should have changed");
+    };
+    assert_eq!(file.path.as_unix_str(), "a.txt");
+    assert_eq!(file.old_text.as_deref(), Some("old"));
+    assert_eq!(file.new_text.as_deref(), Some("a"));
+
     let operations = fs
         .with_git_state(Path::new("/code/project1/.git"), false, |state| {
             state.commit_operations.clone()

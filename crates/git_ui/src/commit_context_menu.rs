@@ -1,5 +1,6 @@
 use crate::{
-    CheckoutTarget, commit_view::CommitView, create_branch_at_commit, create_tag_at_commit,
+    CheckoutTarget, commit_view::CommitView, compare_view, create_branch_at_commit,
+    create_tag_at_commit,
 };
 use git::{Oid, repository::ResetMode};
 use gpui::{Action, ClipboardItem, Entity, FocusHandle, SharedString, WeakEntity, Window, actions};
@@ -82,6 +83,9 @@ pub(crate) fn commit_context_menu(
         }
         _ => (!is_head).then(|| (t!("Check Out Commit"), CheckoutTarget::Commit(sha))),
     };
+    let selected_for_compare = repository
+        .as_ref()
+        .and_then(|repository| compare_view::selected_for_compare(sha, repository.entity_id(), cx));
     let header = match &ref_name {
         Some(ref_name) => t!("Ref {ref_name}", ref_name = ref_name),
         None => t!("Commit {sha}", sha = sha_short),
@@ -108,6 +112,54 @@ pub(crate) fn commit_context_menu(
                         cx,
                     );
                 }
+            })
+            .when_some(repository.clone(), |menu, repository| {
+                menu.entry(t!("Compare with Branch…"), None, {
+                    let repository = repository.clone();
+                    let workspace = workspace.clone();
+                    move |window, cx| {
+                        if let Some(repository) = repository.upgrade() {
+                            compare_view::choose_and_compare(
+                                Some(sha),
+                                repository,
+                                workspace.clone(),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                })
+                .entry(t!("Select for Compare"), None, {
+                    let repository = repository.clone();
+                    move |_window, cx| {
+                        if let Some(repository) = repository.upgrade() {
+                            compare_view::select_for_compare(sha, &repository, cx);
+                        }
+                    }
+                })
+                .when_some(selected_for_compare, |menu, selected| {
+                    let workspace = workspace.clone();
+                    let label = t!("Compare with {sha}", sha = selected.display_short());
+                    menu.entry(label, None, move |window, cx| {
+                        let Some(repository) = repository.upgrade() else {
+                            return;
+                        };
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                compare_view::open(
+                                    selected.display_short().into(),
+                                    sha.display_short().into(),
+                                    false,
+                                    repository,
+                                    workspace,
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .log_err();
+                    })
+                })
+                .separator()
             })
             .when_some(
                 repository

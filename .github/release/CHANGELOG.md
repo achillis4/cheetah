@@ -13,6 +13,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Add a merge editor: the incoming and current versions of a file with conflicts are shown side by side above the result. Open it from the conflict in the file or from the Git panel.
 - Review GitHub pull requests: "Review Pull Request…" in the Git panel shows the changes with their comments, where you can comment on lines, reply, resolve, and approve or request changes. It uses the account of the GitHub command line tool (`gh`).
 - Check out, revert or rebase onto a commit, or create a branch at it, from its menu in the Graph. A rebase with conflicts is undone.
+- Compare two branches with "Compare Branches…" in the Git panel, or any commit with a branch or another commit from its menu in the Graph.
 
 ## 1.9.1 - 2026-12-30
 

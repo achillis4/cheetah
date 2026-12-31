@@ -499,6 +499,10 @@ fn git_panel_context_menu(
             .action(t!("View Stash"), wu_actions::git::ViewStash.boxed_clone())
             .separator()
             .action(
+                t!("Compare Branches…"),
+                wu_actions::git::CompareBranches.boxed_clone(),
+            )
+            .action(
                 t!("Review Pull Request…"),
                 wu_actions::git::ReviewPullRequest.boxed_clone(),
             )

@@ -6,6 +6,7 @@ use workspace::{Toast, notifications::NotificationId};
 
 mod blame_ui;
 pub mod clone;
+mod compare_view;
 
 use git::{
     Oid,
@@ -141,6 +142,7 @@ pub fn init(cx: &mut App) {
         file_versions::register(workspace);
         merge_editor::register(workspace);
         pull_request_view::register(workspace);
+        compare_view::register(workspace);
         saved_versions::register(workspace);
         git_picker::register(workspace);
 
@@ -2318,6 +2320,8 @@ mod view_commit_tests {
 
         context_menu.update_in(cx, |menu, window, cx| {
             menu.select_first(&menu::SelectFirst, window, cx);
+            menu.select_next(&menu::SelectNext, window, cx);
+            menu.select_next(&menu::SelectNext, window, cx);
             menu.select_next(&menu::SelectNext, window, cx);
             menu.select_next(&menu::SelectNext, window, cx);
             menu.confirm(&Confirm, window, cx);

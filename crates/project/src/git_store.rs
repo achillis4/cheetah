@@ -609,6 +609,40 @@ pub enum AbortableMerge {
     Revert,
 }
 
+fn commit_diff_to_proto(commit_diff: CommitDiff) -> proto::LoadCommitDiffResponse {
+    proto::LoadCommitDiffResponse {
+        files: commit_diff
+            .files
+            .into_iter()
+            .map(|file| proto::CommitFile {
+                path: file.path.as_unix_str().to_owned(),
+                old_text: file.old_text,
+                new_text: file.new_text,
+                is_binary: file.is_binary,
+            })
+            .collect(),
+        is_shallow_boundary: commit_diff.is_shallow_boundary,
+    }
+}
+
+fn commit_diff_from_proto(response: proto::LoadCommitDiffResponse) -> Result<CommitDiff> {
+    Ok(CommitDiff {
+        files: response
+            .files
+            .into_iter()
+            .map(|file| {
+                Ok(CommitFile {
+                    path: RepoPath::from_proto(&file.path)?,
+                    old_text: file.old_text,
+                    new_text: file.new_text,
+                    is_binary: file.is_binary,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
+        is_shallow_boundary: response.is_shallow_boundary,
+    })
+}
+
 fn merge_outcome_to_proto(outcome: MergeOutcome) -> proto::GitMergeResponse {
     use proto::git_merge_response::Outcome;
     let outcome = match outcome {
@@ -1136,6 +1170,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_compare_checkpoints);
         client.add_entity_request_handler(Self::handle_diff_checkpoints);
         client.add_entity_request_handler(Self::handle_load_commit_diff);
+        client.add_entity_request_handler(Self::handle_load_changes_between);
         client.add_entity_request_handler(Self::handle_checkout_files);
         client.add_entity_request_handler(Self::handle_add_path_to_gitignore);
         client.add_entity_request_handler(Self::handle_add_path_to_git_info_exclude);
@@ -4792,19 +4827,27 @@ impl GitStore {
                 )
             })
             .await?;
-        Ok(proto::LoadCommitDiffResponse {
-            files: commit_diff
-                .files
-                .into_iter()
-                .map(|file| proto::CommitFile {
-                    path: file.path.as_unix_str().to_owned(),
-                    old_text: file.old_text,
-                    new_text: file.new_text,
-                    is_binary: file.is_binary,
-                })
-                .collect(),
-            is_shallow_boundary: commit_diff.is_shallow_boundary,
-        })
+        Ok(commit_diff_to_proto(commit_diff))
+    }
+
+    async fn handle_load_changes_between(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::LoadChangesBetween>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::LoadCommitDiffResponse> {
+        let repository_id = RepositoryId::from_proto(envelope.payload.repository_id);
+        let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
+        let changes = repository_handle
+            .update(&mut cx, |repository_handle, cx| {
+                repository_handle.load_changes_between(
+                    envelope.payload.base,
+                    envelope.payload.head,
+                    envelope.payload.from_merge_base,
+                    cx,
+                )
+            })
+            .await?;
+        Ok(commit_diff_to_proto(changes))
     }
 
     async fn handle_reset(
@@ -7621,21 +7664,7 @@ impl Repository {
                             ignore_shallow_boundary,
                         })
                         .await?;
-                    Ok(CommitDiff {
-                        files: response
-                            .files
-                            .into_iter()
-                            .map(|file| {
-                                Ok(CommitFile {
-                                    path: RepoPath::from_proto(&file.path)?,
-                                    old_text: file.old_text,
-                                    new_text: file.new_text,
-                                    is_binary: file.is_binary,
-                                })
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                        is_shallow_boundary: response.is_shallow_boundary,
-                    })
+                    commit_diff_from_proto(response)
                 }
             }
         })
@@ -11150,28 +11179,47 @@ impl Repository {
         })
     }
 
-    /// What `head` changed since it was split from `base`. Only for repositories on this computer.
+    /// The differences between `base` and `head`, or what `head` changed since it was split from
+    /// `base`.
     pub fn load_changes_between(
         &self,
         base: String,
         head: String,
+        from_merge_base: bool,
         cx: &App,
     ) -> Task<Result<CommitDiff>> {
+        let id = self.id;
         let repository_state = self.repository_state.clone();
         let object_read_limiter = self.object_read_limiter.clone();
         cx.background_spawn(async move {
             let _permit = object_read_limiter.acquire_arc().await;
-            let RepositoryState::Local(LocalRepositoryState { backend, .. }) =
-                repository_state.await.map_err(|err| anyhow::anyhow!(err))?
-            else {
-                anyhow::bail!("the repository is on another computer");
+            let backend = match repository_state.await.map_err(|err| anyhow::anyhow!(err))? {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => backend,
+                RepositoryState::Remote(RemoteRepositoryState { client, project_id }) => {
+                    let response = client
+                        .request(proto::LoadChangesBetween {
+                            project_id: project_id.0,
+                            repository_id: id.to_proto(),
+                            base,
+                            head,
+                            from_merge_base,
+                        })
+                        .await?;
+                    return commit_diff_from_proto(response);
+                }
             };
-            let changes = backend
-                .diff_tree(DiffTreeType::MergeBase {
+            let request = if from_merge_base {
+                DiffTreeType::MergeBase {
                     base: base.into(),
                     head: head.clone().into(),
-                })
-                .await?;
+                }
+            } else {
+                DiffTreeType::Since {
+                    base: base.into(),
+                    head: head.clone().into(),
+                }
+            };
+            let changes = backend.diff_tree(request).await?;
             let mut changes = changes.entries.into_iter().collect::<Vec<_>>();
             changes.sort_by(|(left, _), (right, _)| left.cmp(right));
             let revisions = changes

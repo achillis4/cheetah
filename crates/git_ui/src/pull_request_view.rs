@@ -421,6 +421,7 @@ impl PullRequestView {
                         repository.load_changes_between(
                             pull_request.base_ref_oid.clone(),
                             pull_request.head_ref_oid.clone(),
+                            true,
                             cx,
                         )
                     })
@@ -1531,7 +1532,7 @@ mod tests {
         };
         let changes = repository
             .read_with(cx, |repository, cx| {
-                repository.load_changes_between("base".into(), "head".into(), cx)
+                repository.load_changes_between("base".into(), "head".into(), true, cx)
             })
             .await
             .expect("changes");
