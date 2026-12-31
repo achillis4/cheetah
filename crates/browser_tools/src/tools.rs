@@ -13,6 +13,8 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 use workspace::{Pane, SaveIntent, Workspace};
 
 const PAGE_TOOLS: &str = include_str!("page_tools.js");
+const CONSOLE_RECORDER: &str = include_str!("console.js");
+const CONSOLE_READER: &str = "return window[Symbol.for(\"cheetah.console\")]?.take() ?? null;";
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(40);
 
@@ -161,6 +163,35 @@ fn tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "browser_screenshot",
+            description: "Takes a screenshot of the visible part of a page. It is also shown in the chat.",
+            input_schema: json!({
+                "type": "object",
+                "properties": { "page": page },
+            }),
+        },
+        Tool {
+            name: "browser_console",
+            description: "Gives the console messages and errors a page has logged since the last call.",
+            input_schema: json!({
+                "type": "object",
+                "properties": { "page": page },
+            }),
+        },
+        Tool {
+            name: "browser_dialog",
+            description: "Answers the alert, confirm or prompt dialog a page has open.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "page": page,
+                    "accept": { "type": "boolean", "description": "OK rather than Cancel." },
+                    "text": { "type": "string", "description": "The answer to a prompt." },
+                },
+                "required": ["accept"],
+            }),
+        },
+        Tool {
             name: "browser_close",
             description: "Closes a page this chat opened.",
             input_schema: json!({
@@ -290,6 +321,85 @@ async fn run(state: Rc<RefCell<State>>, call: ToolCall, mut cx: AsyncApp) -> Too
                     } else {
                         Err("It didn't show up in time.".into())
                     }
+                }
+                "browser_screenshot" => {
+                    let snapshot = view
+                        .update(cx, |view, _| view.snapshot())
+                        .ok_or_else(|| "The page couldn't start.".to_string())?;
+                    let png = snapshot
+                        .await
+                        .map_err(|_| "The page closed.".to_string())?
+                        .map_err(|error| format!("The screenshot failed: {error:#}"))?;
+                    let page = cx.update(|cx| page_id(&view, cx));
+                    let shown = cx
+                        .update(|cx| agent_chat::add_chat_image(chat, png.clone(), cx))
+                        .await;
+                    let note = match shown {
+                        Ok(path) => format!(
+                            "Screenshot of page {page}, also shown in the chat and saved at {}.",
+                            path.display()
+                        ),
+                        Err(error) => format!("Screenshot of page {page}. ({error:#})"),
+                    };
+                    Ok(vec![Content::Image { png }, Content::Text(note)])
+                }
+                "browser_console" => {
+                    let result = view
+                        .update(cx, |view, _| view.evaluate_in_page(CONSOLE_READER))
+                        .ok_or_else(|| "The page couldn't start.".to_string())?;
+                    let value = with_timeout(result, cx).await?;
+                    if value.is_null() {
+                        return Ok(text(
+                            "This page keeps no console messages: it was open before it was the agent's. Reload it to start.",
+                        ));
+                    }
+                    let mut lines = value["entries"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|entry| {
+                            format!(
+                                "[{}] {}",
+                                entry["level"].as_str().unwrap_or("log"),
+                                entry["text"].as_str().unwrap_or_default()
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(dropped) = value["dropped"].as_u64().filter(|dropped| *dropped > 0)
+                    {
+                        lines.insert(0, format!("({dropped} older messages were dropped.)"));
+                    }
+                    if lines.is_empty() {
+                        Ok(text("No new console messages."))
+                    } else {
+                        Ok(text(lines.join("\n")))
+                    }
+                }
+                "browser_dialog" => {
+                    let accept = arguments
+                        .get("accept")
+                        .and_then(Value::as_bool)
+                        .ok_or_else(|| "Give accept.".to_string())?;
+                    let answer = arguments.get("text").and_then(Value::as_str);
+                    let answered = location
+                        .window
+                        .update(cx, |_, window, cx| {
+                            view.update(cx, |view, cx| {
+                                view.answer_agent_dialog(accept, answer, window, cx)
+                            })
+                        })
+                        .map_err(|error| format!("{error:#}"))?;
+                    if !answered {
+                        return Err("The page has no open dialog.".into());
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    wait_for_load(&view, cx).await;
+                    Ok(text(format!(
+                        "Answered the dialog.\n{}",
+                        cx.update(|cx| describe_page(&view, cx))
+                    )))
                 }
                 "browser_close" => {
                     location
@@ -423,13 +533,16 @@ fn open_page(
             let pane = target_pane(workspace, existing.as_ref(), location, window, cx);
             let weak_workspace = cx.weak_entity();
             let view = cx.new(|cx| {
-                BrowserView::for_agent(
-                    Some(url.to_string()),
+                let mut view = BrowserView::for_agent(
+                    None,
                     chat.to_string().into(),
                     weak_workspace,
                     window,
                     cx,
-                )
+                );
+                view.add_startup_script(CONSOLE_RECORDER);
+                view.navigate(url, window, cx);
+                view
             });
             pane.update(cx, |pane, cx| {
                 pane.add_item(Box::new(view.clone()), true, false, None, window, cx)
@@ -515,12 +628,18 @@ fn page_id(view: &Entity<BrowserView>, _: &App) -> u64 {
 fn describe_page(view: &Entity<BrowserView>, cx: &App) -> String {
     let page = view.read(cx);
     let loading = if page.is_loading() { " (loading)" } else { "" };
-    format!(
+    let mut description = format!(
         "Page {}: {} - {}{loading}",
         page_id(view, cx),
         page.title(),
         page.url()
-    )
+    );
+    if let Some((kind, message)) = page.agent_dialog() {
+        description.push_str(&format!(
+            "\nThe page has a {kind} dialog open: {message:?}. Answer it with browser_dialog."
+        ));
+    }
+    description
 }
 
 async fn wait_for_load(view: &Entity<BrowserView>, cx: &mut AsyncApp) {
@@ -541,17 +660,21 @@ async fn run_script(
     let result = view
         .update(cx, |view, _| view.evaluate_isolated(&script))
         .ok_or_else(|| "The page couldn't start.".to_string())?;
-    let timeout = cx.background_executor().timer(SCRIPT_TIMEOUT);
-    let value = futures::select_biased! {
-        value = result.fuse() => value
-            .map_err(|_| "The page closed.".to_string())?
-            .map_err(|error| format!("The page didn't answer: {error:#}"))?,
-        _ = timeout.fuse() => return Err("The page didn't answer in time.".into()),
-    };
+    let value = with_timeout(result, cx).await?;
     if let Some(error) = value.get("error").and_then(Value::as_str) {
         return Err(error.to_string());
     }
     Ok(value.get("ok").cloned().unwrap_or(Value::Null))
+}
+
+async fn with_timeout(result: browser::ScriptResult, cx: &mut AsyncApp) -> Result<Value, String> {
+    let timeout = cx.background_executor().timer(SCRIPT_TIMEOUT);
+    futures::select_biased! {
+        value = result.fuse() => value
+            .map_err(|_| "The page closed.".to_string())?
+            .map_err(|error| format!("The page didn't answer: {error:#}")),
+        _ = timeout.fuse() => Err("The page didn't answer in time.".into()),
+    }
 }
 
 #[cfg(test)]

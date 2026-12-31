@@ -139,6 +139,37 @@ pub struct ChatLocation {
     pub view: Option<gpui::Entity<ChatView>>,
 }
 
+/// Saves a PNG that a tool made for `chat`, such as a screenshot, and shows it in the chat.
+pub fn add_chat_image(
+    chat: &str,
+    png: Vec<u8>,
+    cx: &mut App,
+) -> gpui::Task<anyhow::Result<std::path::PathBuf>> {
+    let Some(store) = cx
+        .try_global::<session::GlobalAgentStore>()
+        .map(|store| store.0.clone())
+    else {
+        return gpui::Task::ready(Err(anyhow::anyhow!("there are no chats")));
+    };
+    let directory = store.read(cx).images_directory(chat);
+    let chat = chat.to_string();
+    cx.spawn(async move |cx| {
+        let path = cx
+            .background_spawn(async move {
+                std::fs::create_dir_all(&directory)?;
+                let path = directory.join(format!("{}.png", uuid::Uuid::new_v4().simple()));
+                std::fs::write(&path, png)?;
+                anyhow::Ok(path)
+            })
+            .await?;
+        let session = store.read_with(cx, |store, _| store.live_session(&chat).cloned());
+        if let Some(session) = session {
+            session.update(cx, |session, cx| session.add_image(path.clone(), cx));
+        }
+        Ok(path)
+    })
+}
+
 pub fn chat_location(chat: &str, cx: &App) -> Option<ChatLocation> {
     let store = cx.try_global::<session::GlobalAgentStore>()?.0.read(cx);
     let windows = cx

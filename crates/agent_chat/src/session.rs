@@ -1219,6 +1219,13 @@ impl AgentSession {
         }
     }
 
+    pub(crate) fn add_image(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.transcript.text_block_open = false;
+        self.transcript.entries.push(Entry::Image { path });
+        self.save_entries(cx);
+        cx.notify();
+    }
+
     pub fn metadata(&self) -> &SessionMetadata {
         &self.metadata
     }
@@ -2293,11 +2300,7 @@ impl AgentSession {
                 self.turn_prompt_id.get_or_insert(id);
             }
             AgentEvent::TitleChanged { title } => self.adopt_agent_title(&title, cx),
-            AgentEvent::GeneratedImage { path, .. } => {
-                self.transcript.text_block_open = false;
-                self.transcript.entries.push(Entry::Image { path: path.into() });
-                self.save_entries(cx);
-            }
+            AgentEvent::GeneratedImage { path, .. } => self.add_image(path.into(), cx),
             AgentEvent::Compacting { active } => {
                 if active {
                     self.resume_working();
@@ -3891,6 +3894,11 @@ impl AgentStore {
 
     pub(crate) fn live_session(&self, id: &str) -> Option<&Entity<AgentSession>> {
         self.live.get(id)
+    }
+
+    /// Where images that Cheetah's tools made for a chat are kept.
+    pub(crate) fn images_directory(&self, chat: &str) -> PathBuf {
+        self.directory.join("images").join(chat)
     }
 
     pub fn sessions_metadata(&self) -> impl Iterator<Item = &SessionMetadata> {

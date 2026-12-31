@@ -830,8 +830,10 @@ fn open_requested_page(
     cx: &mut Context<Workspace>,
 ) {
     let weak_workspace = cx.weak_entity();
-    // An agent's tab opens its pages as the agent's too, in the same storage.
+    // An agent's tab opens its pages as the agent's too, in the same storage. A popup shares
+    // its opener's configuration, and so its startup scripts, already.
     let agent = opener.read(cx).agent.clone();
+    let startup_scripts = opener.read(cx).startup_scripts.clone();
     let (view, background) = match request {
         BrowserRequest::NewPage { page, background } => (
             cx.new(|cx| {
@@ -843,7 +845,14 @@ fn open_requested_page(
         ),
         BrowserRequest::OpenInNewTab { url, background } => (
             cx.new(|cx| match agent {
-                Some(chat) => BrowserView::for_agent(Some(url), chat, weak_workspace, window, cx),
+                Some(chat) => {
+                    let mut view = BrowserView::for_agent(None, chat, weak_workspace, window, cx);
+                    for script in &startup_scripts {
+                        view.add_startup_script(script);
+                    }
+                    view.navigate(&url, window, cx);
+                    view
+                }
                 None => BrowserView::new(Some(url), weak_workspace, window, cx),
             }),
             background,
@@ -1010,6 +1019,8 @@ pub struct BrowserView {
     webview: Option<WebviewMode>,
     /// The chat whose agent drives this tab, in storage apart from the user's.
     agent: Option<SharedString>,
+    /// Scripts added with `add_startup_script`, which tabs this one opens get too.
+    startup_scripts: Vec<SharedString>,
     /// A restored tab's address, loaded when the tab is first shown so that restoring many
     /// tabs doesn't start a page process for each.
     deferred_url: Option<String>,
@@ -1086,9 +1097,17 @@ impl BrowserView {
     /// Runs `script` in the page's own world at the start of every later page, before the
     /// page's scripts.
     pub fn add_startup_script(&mut self, script: &str) {
+        self.startup_scripts.push(script.to_string().into());
         if let Some(engine) = self.engine.as_mut() {
             engine.add_startup_script(script);
         }
+    }
+
+    /// Runs `script` in the page's own world, as the body of an async function, and answers
+    /// with what it returns.
+    pub fn evaluate_in_page(&mut self, script: &str) -> Option<ScriptResult> {
+        let engine = self.engine.as_mut()?;
+        Some(engine.evaluate(script, ScriptWorld::Page))
     }
 
     /// The page's open alert, confirm or prompt, which an agent may answer, as its kind and
@@ -1417,6 +1436,7 @@ impl BrowserView {
             pending_reload: Task::ready(()),
             webview: None,
             agent: None,
+            startup_scripts: Vec::new(),
             deferred_url: None,
             _event_task: event_task,
             _request_task: request_task,
@@ -1523,6 +1543,9 @@ impl BrowserView {
                 engine.set_zoom(self.zoom);
             }
             engine.set_dark_mode(self.dark_mode);
+            for script in &self.startup_scripts {
+                engine.add_startup_script(script);
+            }
         }
         (self._event_task, self._request_task) = Self::listen(streams, window, cx);
         self.loading = false;

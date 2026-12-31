@@ -220,7 +220,8 @@ function act() {
       for (const type of ["pointerup", "mouseup"]) {
         pointer(target, type);
       }
-      target.click();
+      // Later, so that a dialog the click opens doesn't hold up this answer.
+      setTimeout(() => target.click(), 0);
       return `Clicked [${request.ref}].`;
     }
     case "hover": {
@@ -244,11 +245,13 @@ function act() {
         throw new Error(`Element [${request.ref}] doesn't take text.`);
       }
       if (request.submit) {
-        key(target, "Enter", "keydown");
-        if (target.form) {
-          target.form.requestSubmit();
-        }
-        key(target, "Enter", "keyup");
+        setTimeout(() => {
+          key(target, "Enter", "keydown");
+          if (target.form) {
+            target.form.requestSubmit();
+          }
+          key(target, "Enter", "keyup");
+        }, 0);
       }
       return `Typed into [${request.ref}]${request.submit ? " and submitted" : ""}.`;
     }
@@ -267,14 +270,16 @@ function act() {
     }
     case "press": {
       const target = document.activeElement || document.body;
-      key(target, request.key, "keydown");
-      if (request.key.length === 1) {
-        key(target, request.key, "keypress");
-      }
-      if (request.key === "Enter" && target.form) {
-        target.form.requestSubmit();
-      }
-      key(target, request.key, "keyup");
+      setTimeout(() => {
+        key(target, request.key, "keydown");
+        if (request.key.length === 1) {
+          key(target, request.key, "keypress");
+        }
+        if (request.key === "Enter" && target.form) {
+          target.form.requestSubmit();
+        }
+        key(target, request.key, "keyup");
+      }, 0);
       return `Pressed ${request.key}.`;
     }
     default:
