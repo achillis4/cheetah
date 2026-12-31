@@ -5,9 +5,13 @@
 
 #[cfg(target_os = "macos")]
 mod delegate;
+#[cfg(target_os = "macos")]
+mod webview;
 
 use anyhow::Result;
 use browser::{BrowserEngine, BrowserEngineProvider, EngineChannels};
+#[cfg(target_os = "macos")]
+use browser::{WebviewBootstrap, WebviewOptions};
 use gpui::{App, Window};
 
 pub fn init(cx: &mut App) {
@@ -37,6 +41,20 @@ impl BrowserEngineProvider for WebKitProvider {
             Err(anyhow::anyhow!("the WebKit engine is only built for macOS"))
         }
     }
+
+    #[cfg(target_os = "macos")]
+    fn create_webview(
+        &self,
+        channels: EngineChannels,
+        options: &WebviewOptions,
+        bootstrap: &WebviewBootstrap,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Box<dyn BrowserEngine>> {
+        Ok(Box::new(macos::WebKitEngine::new_webview(
+            channels, options, bootstrap, window, cx,
+        )?))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -48,7 +66,8 @@ mod macos {
 
     use block2::RcBlock;
     use browser::{
-        BrowserEngine, BrowserEvent, EngineChannels, ScriptResult, ScriptWorld, native_view,
+        BrowserEngine, BrowserEvent, EngineChannels, ScriptResult, ScriptWorld, WebviewBootstrap,
+        WebviewOptions, native_view,
     };
     use futures::channel::oneshot;
     use futures::{StreamExt as _, channel::mpsc};
@@ -266,7 +285,51 @@ mod macos {
                     .setElementFullscreenEnabled(true);
                 configuration
             };
-            Ok(Self::build(&configuration, context, channels, main_thread))
+            Ok(Self::build(
+                &configuration,
+                context,
+                channels,
+                false,
+                main_thread,
+            ))
+        }
+
+        /// A web view: the owner's files, with the bridge, in the owner's own data store.
+        pub fn new_webview(
+            channels: EngineChannels,
+            options: &WebviewOptions,
+            bootstrap: &WebviewBootstrap,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Result<Self> {
+            anyhow::ensure!(
+                supported(),
+                "The browser needs macOS {} or later.",
+                MINIMUM_MACOS.majorVersion
+            );
+            let main_thread = MainThreadMarker::new().context("not on the main thread")?;
+            let parent =
+                native_view::window_content_view(window).context("the window has no view")?;
+            let context = EngineContext {
+                parent,
+                foreground_executor: cx.foreground_executor().clone(),
+                background_executor: cx.background_executor().clone(),
+            };
+            let configuration = crate::webview::configuration(
+                &channels,
+                options,
+                bootstrap,
+                context.foreground_executor.clone(),
+                context.background_executor.clone(),
+                main_thread,
+            )?;
+            Ok(Self::build(
+                &configuration,
+                context,
+                channels,
+                true,
+                main_thread,
+            ))
         }
 
         /// A page with the given configuration. Popups must use the one WebKit passes for them,
@@ -275,6 +338,7 @@ mod macos {
             configuration: &WKWebViewConfiguration,
             context: EngineContext,
             channels: EngineChannels,
+            is_webview: bool,
             main_thread: MainThreadMarker,
         ) -> Self {
             let EngineContext {
@@ -295,7 +359,7 @@ mod macos {
             // SAFETY: main-thread call on a live web view.
             unsafe { webview.setInspectable(true) };
             let events = channels.events.clone();
-            let delegate = PageDelegate::new(channels, context, main_thread);
+            let delegate = PageDelegate::new(channels, context, is_webview, main_thread);
             // SAFETY: the engine keeps the delegate alive for as long as the web view.
             unsafe {
                 webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate)));

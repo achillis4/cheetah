@@ -25,7 +25,7 @@ block2.workspace = true
 core-foundation.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSAppearance", "NSEvent"] }
-objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSPathUtilities", "NSProcessInfo", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLProtectionSpace", "NSURLRequest", "NSURLResponse", "NSURLSession"] }
+objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSPathUtilities", "NSProcessInfo", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLProtectionSpace", "NSDictionary", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "objc2-app-kit",
     "objc2-core-foundation",
@@ -44,7 +44,14 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "WKNavigationResponse",
     "WKOpenPanelParameters",
     "WKPreferences",
+    "WKScriptMessage",
+    "WKScriptMessageHandler",
     "WKSecurityOrigin",
+    "WKURLSchemeHandler",
+    "WKURLSchemeTask",
+    "WKUserContentController",
+    "WKUserScript",
+    "WKWebsiteDataStore",
     "WKWindowFeatures",
 ] }
 security-framework.workspace = true

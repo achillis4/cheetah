@@ -80,6 +80,9 @@ const MIDDLE_BUTTON: isize = 2;
 pub struct DelegateIvars {
     channels: EngineChannels,
     context: EngineContext,
+    /// Whether the page is a web view, which keeps to its owner's files: links that leave them
+    /// open in a browser tab.
+    webview: bool,
     /// Downloads in progress, with where each is saved.
     downloads: RefCell<Vec<(Retained<WKDownload>, PathBuf)>>,
 }
@@ -105,6 +108,14 @@ define_class!(
             // SAFETY: a getter on the action WebKit passed, on the main thread.
             if unsafe { action.shouldPerformDownload() } {
                 decision_handler.call((WKNavigationActionPolicy::Download,));
+                return;
+            }
+            if let Some(url) = self.url_leaving_webview(action) {
+                self.request(BrowserRequest::OpenInNewTab {
+                    url,
+                    background: opens_in_background(action),
+                });
+                decision_handler.call((WKNavigationActionPolicy::Cancel,));
                 return;
             }
             // SAFETY: getters on the action WebKit passed, on the main thread.
@@ -286,23 +297,12 @@ define_class!(
             action: &WKNavigationAction,
             _window_features: &WKWindowFeatures,
         ) -> Option<Retained<WKWebView>> {
-            let main_thread = self.mtm();
-            let (channels, streams) = browser::engine_channels();
-            let engine = WebKitEngine::build(
-                configuration,
-                self.ivars().context.clone(),
-                channels,
-                main_thread,
-            );
-            let webview = engine.webview.clone();
-            self.request(BrowserRequest::NewPage {
-                page: EnginePage {
-                    engine: Box::new(engine),
-                    streams,
-                },
-                background: opens_in_background(action),
-            });
-            Some(webview)
+            if self.ivars().webview {
+                self.open_popup_in_tab(action);
+                None
+            } else {
+                self.create_popup(configuration, action)
+            }
         }
 
         #[unsafe(method(webViewDidClose:))]
@@ -589,15 +589,78 @@ impl PageDelegate {
     pub fn new(
         channels: EngineChannels,
         context: EngineContext,
+        webview: bool,
         main_thread: MainThreadMarker,
     ) -> Retained<Self> {
         let this = Self::alloc(main_thread).set_ivars(DelegateIvars {
             channels,
             context,
+            webview,
             downloads: RefCell::default(),
         });
         // SAFETY: `NSObject`'s designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// A web view keeps to its owner's files, so its popups open in a browser tab instead.
+    fn open_popup_in_tab(&self, action: &WKNavigationAction) {
+        // SAFETY: getters on the action WebKit passed, on the main thread.
+        let url = unsafe { action.request().URL() }.and_then(|url| url.absoluteString());
+        if let Some(url) = url {
+            self.request(BrowserRequest::OpenInNewTab {
+                url: url.to_string(),
+                background: opens_in_background(action),
+            });
+        }
+    }
+
+    /// A popup's page, which opens in a tab next to its opener.
+    fn create_popup(
+        &self,
+        configuration: &WKWebViewConfiguration,
+        action: &WKNavigationAction,
+    ) -> Option<Retained<WKWebView>> {
+        let main_thread = self.mtm();
+        let (channels, streams) = browser::engine_channels();
+        let engine = WebKitEngine::build(
+            configuration,
+            self.ivars().context.clone(),
+            channels,
+            false,
+            main_thread,
+        );
+        let webview = engine.webview.clone();
+        self.request(BrowserRequest::NewPage {
+            page: EnginePage {
+                engine: Box::new(engine),
+                streams,
+            },
+            background: opens_in_background(action),
+        });
+        Some(webview)
+    }
+
+    /// For a web view, where a top-level navigation to somewhere other than its owner's files
+    /// would go.
+    fn url_leaving_webview(&self, action: &WKNavigationAction) -> Option<String> {
+        if !self.ivars().webview {
+            return None;
+        }
+        // SAFETY: getters on the action WebKit passed, on the main thread.
+        let (in_main_frame, url) = unsafe {
+            (
+                action.targetFrame().is_none_or(|frame| frame.isMainFrame()),
+                action.request().URL()?,
+            )
+        };
+        let scheme = url.scheme().map(|scheme| scheme.to_string());
+        if !in_main_frame || scheme.as_deref() == Some(browser::WEBVIEW_SCHEME) {
+            return None;
+        }
+        if url.absoluteString()?.to_string() == "about:blank" {
+            return None;
+        }
+        Some(url.absoluteString()?.to_string())
     }
 
     fn ask_for_credentials(
