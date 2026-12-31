@@ -1,5 +1,5 @@
 use crate::{commit_view::CommitView, create_tag_at_commit};
-use git::Oid;
+use git::{Oid, repository::ResetMode};
 use gpui::{Action, ClipboardItem, Entity, FocusHandle, SharedString, WeakEntity, Window, actions};
 use i18n::t;
 use project::{GIT_COMMAND_TASK_TAG, git_store::Repository};
@@ -52,6 +52,15 @@ pub(crate) fn commit_context_menu(
         &workspace,
         cx,
     );
+    // Uncommitting applies to the commit HEAD points at; any other commit can be reset to.
+    let is_head = repository
+        .as_ref()
+        .and_then(WeakEntity::upgrade)
+        .and_then(|repository| {
+            let head = repository.read(cx).head_commit.as_ref()?.sha.clone();
+            Some(head.as_ref() == sha.to_string())
+        })
+        .unwrap_or(false);
     let header = match &ref_name {
         Some(ref_name) => t!("Ref {ref_name}", ref_name = ref_name),
         None => t!("Commit {sha}", sha = sha_short),
@@ -84,16 +93,54 @@ pub(crate) fn commit_context_menu(
                     .clone()
                     .filter(|_| source == CommitContextMenuSource::GitGraph),
                 |menu, repository| {
-                    let workspace = workspace.clone();
-                    menu.entry(t!("Cherry-pick"), None, move |_window, cx| {
-                        crate::merge_into_current_branch(
-                            crate::MergeSource::Commit(sha),
-                            repository.clone(),
-                            workspace.clone(),
-                            cx,
-                        );
-                    })
-                    .separator()
+                    let cherry_pick = {
+                        let repository = repository.clone();
+                        let workspace = workspace.clone();
+                        move |_window: &mut Window, cx: &mut App| {
+                            crate::merge_into_current_branch(
+                                crate::MergeSource::Commit(sha),
+                                repository.clone(),
+                                workspace.clone(),
+                                cx,
+                            );
+                        }
+                    };
+                    let menu = menu.entry(t!("Cherry-pick"), None, cherry_pick);
+                    let menu = if is_head {
+                        menu.entry(
+                            t!("Uncommit"),
+                            Some(git::Uncommit.boxed_clone()),
+                            |window, cx| {
+                                window.dispatch_action(git::Uncommit.boxed_clone(), cx);
+                            },
+                        )
+                    } else {
+                        let workspace = workspace.clone();
+                        menu.submenu(
+                            t!("Reset Current Branch to Here"),
+                            move |menu, _window, _cx| {
+                                let reset_entry = |label, mode| {
+                                    let repository = repository.clone();
+                                    let workspace = workspace.clone();
+                                    move |menu: ContextMenu| {
+                                        menu.entry(label, None, move |window, cx| {
+                                            crate::reset_current_branch_to_commit(
+                                                sha,
+                                                mode,
+                                                repository.clone(),
+                                                workspace.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                    }
+                                };
+                                menu.map(reset_entry(t!("Keep Changes Staged"), ResetMode::Soft))
+                                    .map(reset_entry(t!("Keep Changes Unstaged"), ResetMode::Mixed))
+                            },
+                        )
+                    };
+                    menu.separator()
                 },
             )
             .entry(

@@ -10,14 +10,15 @@ pub mod clone;
 use git::{
     Oid,
     repository::{
-        Branch, CommitDetails, MergeOutcome, Upstream, UpstreamTracking, UpstreamTrackingStatus,
+        Branch, CommitDetails, MergeOutcome, ResetMode, Upstream, UpstreamTracking,
+        UpstreamTrackingStatus,
     },
     status::{FileStatus, StatusCode, UnmergedStatus, UnmergedStatusCode},
 };
 use git_ui_core::notifications::show_error_toast;
 use gpui::{
     App, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    SharedString, Subscription, Task, TaskExt, WeakEntity, Window,
+    PromptButton, PromptLevel, SharedString, Subscription, Task, TaskExt, WeakEntity, Window,
 };
 use i18n::t;
 use menu::{Cancel, Confirm};
@@ -1080,6 +1081,81 @@ pub(crate) enum MergeSource {
     Commit(Oid),
 }
 
+/// Moves the current branch to `sha`, after a confirmation that says what happens to the
+/// commits after it, and whether they were already pushed.
+pub(crate) fn reset_current_branch_to_commit(
+    sha: Oid,
+    mode: ResetMode,
+    repository: WeakEntity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window
+        .spawn(cx, async move |cx| {
+            let pushed_to = repository
+                .update(cx, |repository, _| repository.check_for_pushed_commits())?
+                .await??;
+            let (branch, short_sha) = repository.read_with(cx, |repository, _| {
+                (
+                    repository
+                        .branch
+                        .as_ref()
+                        .map(|branch| branch.name().to_string()),
+                    sha.display_short(),
+                )
+            })?;
+            let message = match branch {
+                Some(branch) => t!("Reset {branch} to {sha}?", branch = branch, sha = short_sha),
+                None => t!("Reset HEAD to {sha}?", sha = short_sha),
+            };
+            let mut detail = match mode {
+                ResetMode::Soft => t!(
+                    "The commits after it leave the branch. Their changes stay in your files, staged."
+                ),
+                ResetMode::Mixed => t!(
+                    "The commits after it leave the branch. Their changes stay in your files, unstaged."
+                ),
+            }
+            .to_string();
+            if !pushed_to.is_empty() {
+                detail.push_str("\n\n");
+                detail.push_str(&t!(
+                    "The latest of them was already pushed to {remotes}.",
+                    remotes = pushed_to.join(", ")
+                ));
+            }
+            let answer = cx.update(|window, cx| {
+                window.prompt(
+                    PromptLevel::Warning,
+                    &message,
+                    Some(&detail),
+                    &[
+                        PromptButton::new(t!("Reset")),
+                        PromptButton::cancel(t!("Cancel")),
+                    ],
+                    cx,
+                )
+            })?;
+            if answer.await != Ok(0) {
+                return anyhow::Ok(());
+            }
+
+            let result = repository
+                .update(cx, |repository, cx| {
+                    repository.reset(sha.to_string(), mode, cx)
+                })?
+                .await?;
+            if let Err(error) = result
+                && let Some(workspace) = workspace.upgrade()
+            {
+                cx.update(|_, cx| show_error_toast(workspace, "reset", error, cx))?;
+            }
+            Ok(())
+        })
+        .detach_and_log_err(cx);
+}
+
 pub(crate) fn merge_into_current_branch(
     source: MergeSource,
     repository: WeakEntity<Repository>,
@@ -1815,6 +1891,63 @@ mod view_commit_tests {
             })
             .expect("fake git state should exist");
         assert_eq!(tagged_commit, Some(commit.to_string()));
+    }
+
+    #[gpui::test]
+    async fn test_reset_current_branch_to_commit_asks_first(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = setup_git_repo(cx).await;
+        let older = "1234567890abcdef1234567890abcdef12345678";
+        let head = "abcdef1234567890abcdef1234567890abcdef12";
+        fs.set_head_for_repo(Path::new("/root/project/.git"), &[], head.to_string());
+        fs.with_git_state(Path::new("/root/project/.git"), true, |state| {
+            for sha in [older, head] {
+                state.commit_history.push(fs::FakeCommitSnapshot {
+                    head_contents: Default::default(),
+                    index_contents: Default::default(),
+                    sha: sha.to_string(),
+                });
+            }
+        })
+        .expect("fake git state should exist");
+        let (_project, workspace) = create_test_workspace(fs.clone(), cx).await;
+        let cx = &mut VisualTestContext::from_window(*workspace, cx);
+        cx.executor().run_until_parked();
+
+        let (repository, workspace_handle) = workspace
+            .update(cx, |workspace, _, cx| {
+                let repository = workspace
+                    .project()
+                    .read(cx)
+                    .active_repository(cx)
+                    .expect("active repository should exist");
+                (repository.downgrade(), cx.weak_entity())
+            })
+            .expect("workspace should exist");
+        let head_ref = || {
+            fs.with_git_state(Path::new("/root/project/.git"), false, |state| {
+                state.refs.get("HEAD").cloned()
+            })
+            .expect("fake git state should exist")
+        };
+        let older_oid = Oid::try_from(older).expect("SHA should be valid");
+
+        for (answer, expected_head) in [("Cancel", head), ("Reset", older)] {
+            cx.update(|window, cx| {
+                reset_current_branch_to_commit(
+                    older_oid,
+                    ResetMode::Soft,
+                    repository.clone(),
+                    workspace_handle.clone(),
+                    window,
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+            assert_eq!(head_ref().as_deref(), Some(expected_head), "after {answer}");
+        }
     }
 
     #[gpui::test]
