@@ -1293,6 +1293,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser_tools"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "collections",
+ "futures",
+ "gpui",
+ "log",
+ "net",
+ "serde_json",
+ "tempfile",
+ "util",
+ "uuid",
+]
+
+[[package]]
 name = "browser_webkit"
 version = "0.1.0"
 dependencies = [

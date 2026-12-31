@@ -13,6 +13,7 @@ members = [
     "crates/breadcrumbs",
     "crates/browser",
     "crates/browser_chromium",
+    "crates/browser_tools",
     "crates/browser_webkit",
     "crates/buffer_diff",
     "crates/call_hierarchy",
@@ -217,6 +218,7 @@ auto_update_ui = { path = "crates/auto_update_ui" }
 breadcrumbs = { path = "crates/breadcrumbs" }
 browser = { path = "crates/browser" }
 browser_chromium = { path = "crates/browser_chromium" }
+browser_tools = { path = "crates/browser_tools" }
 browser_webkit = { path = "crates/browser_webkit" }
 buffer_diff = { path = "crates/buffer_diff" }
 call_hierarchy = { path = "crates/call_hierarchy" }
