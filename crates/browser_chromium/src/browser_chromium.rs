@@ -22,14 +22,14 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use browser::{
     BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, Download, DownloadState,
-    FileRequest, PageDialog, PageDialogKind,
+    FileRequest, PageDialog, PageDialogKind, PageEdit, PageMenu,
 };
 use futures::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, StreamExt as _, channel::mpsc,
 };
 use gpui::{
     App, AppContext as _, Bounds, CursorStyle, MouseButton, NavigationDirection, Pixels,
-    SurfaceFrame, SurfaceId, Task, Window,
+    SurfaceFrame, SurfaceId, Task, Window, point, px,
 };
 use serde::{Deserialize, Serialize};
 
@@ -100,6 +100,18 @@ enum HostCommand {
     CancelDownload {
         id: u32,
     },
+    Download {
+        url: String,
+    },
+    Edit {
+        edit: HostEdit,
+    },
+    ReplaceMisspelling {
+        replacement: String,
+    },
+    AddToDictionary {
+        word: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -118,6 +130,29 @@ enum DialogKind {
     Leave,
     Reload,
     FolderUploadUnsupported,
+}
+
+#[derive(Debug, Deserialize)]
+struct HostMenu {
+    x: f32,
+    y: f32,
+    link_url: Option<String>,
+    image_url: Option<String>,
+    misspelled_word: Option<String>,
+    spelling_suggestions: Vec<String>,
+    is_editable: bool,
+    edits: Vec<HostEdit>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HostEdit {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,6 +207,11 @@ enum HostEvent {
         default_text: String,
     },
     DialogClosed,
+    Menu(HostMenu),
+    OpenTab {
+        url: String,
+        in_background: bool,
+    },
     Download {
         id: u32,
         path: PathBuf,
@@ -397,6 +437,29 @@ async fn read_events(
                 message,
             }),
             HostEvent::DialogClosed => BrowserEvent::DialogClosed,
+            HostEvent::Menu(menu) => BrowserEvent::MenuRequested(PageMenu {
+                position: point(px(menu.x), px(menu.y)),
+                link_url: menu.link_url,
+                image_url: menu.image_url,
+                misspelled_word: menu.misspelled_word,
+                spelling_suggestions: menu.spelling_suggestions,
+                is_editable: menu.is_editable,
+                edits: menu
+                    .edits
+                    .into_iter()
+                    .map(|edit| match edit {
+                        HostEdit::Undo => PageEdit::Undo,
+                        HostEdit::Redo => PageEdit::Redo,
+                        HostEdit::Cut => PageEdit::Cut,
+                        HostEdit::Copy => PageEdit::Copy,
+                        HostEdit::Paste => PageEdit::Paste,
+                        HostEdit::SelectAll => PageEdit::SelectAll,
+                    })
+                    .collect(),
+            }),
+            HostEvent::OpenTab { url, in_background } => {
+                BrowserEvent::TabRequested { url, in_background }
+            }
             HostEvent::Download {
                 id,
                 path,
@@ -610,6 +673,37 @@ impl BrowserEngine for ChromiumEngine {
 
     fn cancel_download(&mut self, id: u32) {
         self.send(HostCommand::CancelDownload { id });
+    }
+
+    fn download(&mut self, url: &str) {
+        self.send(HostCommand::Download {
+            url: url.to_string(),
+        });
+    }
+
+    fn edit(&mut self, edit: PageEdit) {
+        self.send(HostCommand::Edit {
+            edit: match edit {
+                PageEdit::Undo => HostEdit::Undo,
+                PageEdit::Redo => HostEdit::Redo,
+                PageEdit::Cut => HostEdit::Cut,
+                PageEdit::Copy => HostEdit::Copy,
+                PageEdit::Paste => HostEdit::Paste,
+                PageEdit::SelectAll => HostEdit::SelectAll,
+            },
+        });
+    }
+
+    fn replace_misspelling(&mut self, replacement: &str) {
+        self.send(HostCommand::ReplaceMisspelling {
+            replacement: replacement.to_string(),
+        });
+    }
+
+    fn add_to_dictionary(&mut self, word: &str) {
+        self.send(HostCommand::AddToDictionary {
+            word: word.to_string(),
+        });
     }
 
     fn frame(&mut self) -> Option<SurfaceFrame> {

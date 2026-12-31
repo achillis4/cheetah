@@ -11,27 +11,29 @@ mod downloads;
 #[cfg(target_os = "macos")]
 pub mod native_view;
 mod page_dialog;
+mod page_menu;
 
 use std::{collections::HashSet, path::PathBuf, rc::Rc};
 
 pub use downloads::{Download, DownloadState};
 pub use page_dialog::{PageDialog, PageDialogKind};
+pub use page_menu::{PageEdit, PageMenu};
 
 use anyhow::Result;
 use editor::Editor;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
-    Action, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable,
-    Global, HitboxBehavior, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, ScrollWheelEvent,
-    Subscription, Task, WeakEntity, Window, actions, canvas,
+    Action, Anchor, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle,
+    Focusable, Global, HitboxBehavior, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render,
+    ScrollWheelEvent, Subscription, Task, WeakEntity, Window, actions, anchored, canvas, deferred,
 };
 use i18n::t;
 use page_dialog::OpenDialog;
 use project::DirectoryLister;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use ui::{IconButton, IconName, Tooltip, prelude::*};
+use ui::{ContextMenu, IconButton, IconName, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
     Workspace,
@@ -88,6 +90,13 @@ pub enum BrowserEvent {
     DialogRequested(PageDialog),
     /// The page no longer waits for an answer.
     DialogClosed,
+    /// The user opened the menu of a page in a frames-mode engine.
+    MenuRequested(PageMenu),
+    /// The page or the user opens a link in a tab of its own.
+    TabRequested {
+        url: String,
+        in_background: bool,
+    },
     /// A download started or got further.
     DownloadChanged(Download),
     /// The page waits for files, through [`BrowserEngine::choose_files`].
@@ -162,6 +171,11 @@ pub trait BrowserEngine {
     /// chose nothing.
     fn choose_files(&mut self, _paths: Vec<PathBuf>) {}
     fn cancel_download(&mut self, _id: u32) {}
+    fn download(&mut self, _url: &str) {}
+    /// Acts on the page's selection or focused field.
+    fn edit(&mut self, _edit: PageEdit) {}
+    fn replace_misspelling(&mut self, _replacement: &str) {}
+    fn add_to_dictionary(&mut self, _word: &str) {}
     /// The latest frame of a frames-mode engine.
     #[cfg(target_os = "macos")]
     fn frame(&mut self) -> Option<core_video::pixel_buffer::CVPixelBuffer> {
@@ -272,6 +286,7 @@ pub struct BrowserView {
     /// A new tooltip gets its own element, because one on screen keeps its text.
     tooltip_generation: usize,
     dialog: Option<OpenDialog>,
+    page_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
     /// The latest first.
     downloads: Vec<Download>,
     dismissed_downloads: HashSet<u32>,
@@ -326,6 +341,7 @@ impl BrowserView {
             tooltip: SharedString::default(),
             tooltip_generation: 0,
             dialog: None,
+            page_menu: None,
             downloads: Vec::new(),
             dismissed_downloads: HashSet::default(),
             content_bounds: None,
@@ -453,6 +469,10 @@ impl BrowserView {
             BrowserEvent::DialogClosed => {
                 self.close_dialog(window, cx);
             }
+            BrowserEvent::MenuRequested(menu) => self.show_page_menu(menu, window, cx),
+            BrowserEvent::TabRequested { url, in_background } => {
+                self.open_tab(url, in_background, window, cx)
+            }
             BrowserEvent::DownloadChanged(download) => self.update_download(download),
             BrowserEvent::FilesRequested(request) => self.ask_for_files(request, window, cx),
             BrowserEvent::PageFocused => window.focus(&self.focus_handle, cx),
@@ -512,6 +532,39 @@ impl BrowserView {
             })
         })
         .detach_and_log_err(cx);
+    }
+
+    fn open_tab(
+        &mut self,
+        url: String,
+        in_background: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.upgrade())
+        else {
+            return;
+        };
+        // Showing the new tab hides this one, which is being updated here.
+        window.defer(cx, move |window, cx| {
+            let view = cx.new(|cx| BrowserView::new(Some(url), window, cx));
+            let pane = workspace.read(cx).active_pane().clone();
+            pane.update(cx, |pane, cx| {
+                let shows_view = !in_background;
+                pane.add_item_inner(
+                    Box::new(view),
+                    shows_view,
+                    shows_view,
+                    shows_view,
+                    None,
+                    window,
+                    cx,
+                );
+            });
+        });
     }
 
     fn show_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -595,6 +648,13 @@ impl BrowserView {
         if let Some(engine) = self.engine.as_mut() {
             engine.handle_input(input);
         }
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.send_input(BrowserInput::MouseUp {
+            position: self.content_position(event.position),
+            button: event.button,
+        });
     }
 
     fn content_position(&self, position: Point<Pixels>) -> Point<Pixels> {
@@ -738,29 +798,20 @@ impl Render for BrowserView {
                     .relative()
                     .bg(gpui::white())
                     .cursor(self.cursor)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            window.focus(&this.focus_handle, cx);
-                            if let Some(engine) = this.engine.as_mut() {
-                                engine.focus(window);
-                            }
-                            this.send_input(BrowserInput::MouseDown {
-                                position: this.content_position(event.position),
-                                button: event.button,
-                                click_count: event.click_count,
-                            });
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseUpEvent, _, _| {
-                            this.send_input(BrowserInput::MouseUp {
-                                position: this.content_position(event.position),
-                                button: event.button,
-                            });
-                        }),
-                    )
+                    .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        if let Some(engine) = this.engine.as_mut() {
+                            engine.focus(window);
+                        }
+                        this.send_input(BrowserInput::MouseDown {
+                            position: this.content_position(event.position),
+                            button: event.button,
+                            click_count: event.click_count,
+                        });
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(Self::mouse_up))
+                    .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
                         this.send_input(BrowserInput::MouseMove {
                             position: this.content_position(event.position),
@@ -797,6 +848,15 @@ impl Render for BrowserView {
                     ),
             )
             .children(self.render_downloads(cx))
+            .children(self.page_menu.as_ref().map(|(menu, position, _)| {
+                deferred(
+                    anchored()
+                        .position(*position)
+                        .anchor(Anchor::TopLeft)
+                        .child(menu.clone()),
+                )
+                .with_priority(1)
+            }))
     }
 }
 
@@ -901,6 +961,9 @@ mod tests {
         }
         fn choose_files(&mut self, paths: Vec<PathBuf>) {
             self.0.borrow_mut().calls.push(format!("files {paths:?}"));
+        }
+        fn edit(&mut self, edit: PageEdit) {
+            self.0.borrow_mut().calls.push(format!("edit {edit:?}"));
         }
         fn cancel_download(&mut self, id: u32) {
             self.0.borrow_mut().calls.push(format!("cancel {id}"));
@@ -1117,6 +1180,23 @@ mod tests {
         download(3, DownloadState::InProgress);
         cx.run_until_parked();
 
+        events
+            .unbounded_send(BrowserEvent::MenuRequested(PageMenu {
+                edits: vec![PageEdit::Copy],
+                ..Default::default()
+            }))
+            .unwrap();
+        cx.run_until_parked();
+        take_calls(&log);
+        cx.dispatch_action(menu::SelectFirst);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_eq!(take_calls(&log), ["edit Copy"]);
+        view.update_in(cx, |view, window, _| {
+            assert!(view.page_menu.is_none());
+            assert!(view.focus_handle.is_focused(window));
+        });
+
         view.update_in(cx, |view, window, cx| {
             view.focus_address_bar(&FocusAddressBar, window, cx);
         });
@@ -1163,6 +1243,26 @@ mod tests {
                 [(3, DownloadState::Failed), (2, DownloadState::Failed)]
             );
         });
+
+        let request_tab = |in_background| {
+            let events = log.borrow().events.clone().unwrap();
+            events
+                .unbounded_send(BrowserEvent::TabRequested {
+                    url: "https://b.example/".into(),
+                    in_background,
+                })
+                .unwrap();
+        };
+        let tabs = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                let pane = workspace.active_pane().read(cx);
+                (pane.items_len(), pane.active_item_index())
+            })
+        };
+        request_tab(true);
+        cx.run_until_parked();
+        assert_eq!(take_calls(&log), ["navigate https://b.example/"]);
+        assert_eq!(tabs(cx), (2, 0));
 
         workspace.update_in(cx, |workspace, window, cx| {
             open(workspace, None, window, cx)

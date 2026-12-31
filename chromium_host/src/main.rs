@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use cef::args::Args;
+use cef::sys::cef_context_menu_edit_state_flags_t as EditFlags;
 use cef::*;
 use serde::{Deserialize, Serialize};
 
@@ -102,7 +103,30 @@ enum Command {
     CancelDownload {
         id: u32,
     },
+    Download {
+        url: String,
+    },
+    Edit {
+        edit: Edit,
+    },
+    ReplaceMisspelling {
+        replacement: String,
+    },
+    AddToDictionary {
+        word: String,
+    },
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Edit {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,6 +176,21 @@ enum Event {
         default_text: String,
     },
     DialogClosed,
+    /// The user opened the page's menu, at a position in logical pixels.
+    Menu {
+        x: i32,
+        y: i32,
+        link_url: Option<String>,
+        image_url: Option<String>,
+        misspelled_word: Option<String>,
+        spelling_suggestions: Vec<String>,
+        is_editable: bool,
+        edits: Vec<Edit>,
+    },
+    OpenTab {
+        url: String,
+        in_background: bool,
+    },
     Download {
         id: u32,
         path: String,
@@ -795,6 +834,33 @@ fn handle(id: u64, command: Command) {
                 callback.cancel();
             }
         }
+        Command::Download { url } => {
+            if let Some(host) = host {
+                host.start_download(Some(&url.as_str().into()));
+            }
+        }
+        Command::Edit { edit } => {
+            if let Some(frame) = browser.focused_frame().or_else(|| browser.main_frame()) {
+                match edit {
+                    Edit::Undo => frame.undo(),
+                    Edit::Redo => frame.redo(),
+                    Edit::Cut => frame.cut(),
+                    Edit::Copy => frame.copy(),
+                    Edit::Paste => frame.paste(),
+                    Edit::SelectAll => frame.select_all(),
+                }
+            }
+        }
+        Command::ReplaceMisspelling { replacement } => {
+            if let Some(host) = host {
+                host.replace_misspelling(Some(&replacement.as_str().into()));
+            }
+        }
+        Command::AddToDictionary { word } => {
+            if let Some(host) = host {
+                host.add_word_to_dictionary(Some(&word.as_str().into()));
+            }
+        }
         Command::Blur => {
             if let Some(host) = host {
                 host.set_focus(0);
@@ -998,12 +1064,16 @@ wrap_client! {
             Some(HostDownloadHandler::new(self.tab))
         }
 
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(HostContextMenuHandler::new(self.tab))
+        }
+
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(HostLoadHandler::new(self.tab))
         }
 
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(HostLifeSpanHandler::new())
+            Some(HostLifeSpanHandler::new(self.tab))
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
@@ -1364,6 +1434,65 @@ wrap_dialog_handler! {
     }
 }
 
+wrap_context_menu_handler! {
+    struct HostContextMenuHandler {
+        tab: u64,
+    }
+
+    impl ContextMenuHandler {
+        /// Cheetah draws the menu, and sends commands for what the user picks.
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(params) = params else {
+                return 0;
+            };
+            let text = |text: CefStringUserfree| {
+                Some(CefString::from(&text).to_string()).filter(|text| !text.is_empty())
+            };
+            let flags = params.edit_state_flags();
+            let edits = [
+                (Edit::Undo, EditFlags::CM_EDITFLAG_CAN_UNDO),
+                (Edit::Redo, EditFlags::CM_EDITFLAG_CAN_REDO),
+                (Edit::Cut, EditFlags::CM_EDITFLAG_CAN_CUT),
+                (Edit::Copy, EditFlags::CM_EDITFLAG_CAN_COPY),
+                (Edit::Paste, EditFlags::CM_EDITFLAG_CAN_PASTE),
+                (Edit::SelectAll, EditFlags::CM_EDITFLAG_CAN_SELECT_ALL),
+            ]
+            .into_iter()
+            .filter(|(_, flag)| flags.as_ref().0 & flag.0 != 0)
+            .map(|(edit, _)| edit)
+            .collect();
+            let mut suggestions = CefStringList::new();
+            params.dictionary_suggestions(Some(&mut suggestions));
+            send(
+                self.tab,
+                &Event::Menu {
+                    x: params.xcoord(),
+                    y: params.ycoord(),
+                    link_url: text(params.link_url()),
+                    image_url: text(params.source_url())
+                        .filter(|_| params.media_type() == ContextMenuMediaType::IMAGE),
+                    misspelled_word: text(params.misspelled_word()),
+                    spelling_suggestions: suggestions.into_iter().collect(),
+                    is_editable: params.is_editable() != 0,
+                    edits,
+                },
+            );
+            // This frees what `params` refers to.
+            if let Some(callback) = callback {
+                callback.cancel();
+            }
+            1
+        }
+    }
+}
+
 struct RunningDownload {
     path: PathBuf,
     /// CEF hands it over once the download has started.
@@ -1533,8 +1662,29 @@ wrap_load_handler! {
     }
 }
 
+fn open_tab(
+    tab: u64,
+    url: Option<&CefString>,
+    disposition: WindowOpenDisposition,
+    user_gesture: bool,
+) {
+    let url = url.map(CefString::to_string).unwrap_or_default();
+    // Into an empty window the page would write itself, which it can't do in a tab.
+    if user_gesture && !url.is_empty() && url != "about:blank" {
+        send(
+            tab,
+            &Event::OpenTab {
+                url,
+                in_background: disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB,
+            },
+        );
+    }
+}
+
 wrap_life_span_handler! {
-    struct HostLifeSpanHandler;
+    struct HostLifeSpanHandler {
+        tab: u64,
+    }
 
     impl LifeSpanHandler {
         fn on_after_created(&self, _browser: Option<&mut Browser>) {
@@ -1548,16 +1698,16 @@ wrap_life_span_handler! {
             }
         }
 
-        /// A tab shows one page: links that would open a window open in place instead.
+        /// A tab shows one page, so windows open as tabs. Only the user can open one.
         fn on_before_popup(
             &self,
-            browser: Option<&mut Browser>,
+            _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             _popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
-            _target_disposition: WindowOpenDisposition,
-            _user_gesture: ::std::os::raw::c_int,
+            disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
             _popup_features: Option<&PopupFeatures>,
             _window_info: Option<&mut WindowInfo>,
             _client: Option<&mut Option<Client>>,
@@ -1565,11 +1715,7 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
-            if let (Some(browser), Some(url)) = (browser, target_url)
-                && let Some(frame) = browser.main_frame()
-            {
-                frame.load_url(Some(url));
-            }
+            open_tab(self.tab, target_url, disposition, user_gesture != 0);
             1
         }
     }
@@ -1581,6 +1727,19 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        /// Links opened with the middle button or a key held down.
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            open_tab(self.tab, target_url, disposition, user_gesture != 0);
+            1
+        }
+
         fn on_render_process_terminated(
             &self,
             _browser: Option<&mut Browser>,
