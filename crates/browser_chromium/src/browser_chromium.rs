@@ -21,7 +21,8 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow};
 use browser::{
-    BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, PageDialog, PageDialogKind,
+    BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, FileRequest, PageDialog,
+    PageDialogKind,
 };
 use futures::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, StreamExt as _, channel::mpsc,
@@ -92,6 +93,9 @@ enum HostCommand {
         accept: bool,
         text: Option<String>,
     },
+    ChooseFiles {
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -109,6 +113,15 @@ enum DialogKind {
     Prompt,
     Leave,
     Reload,
+    FolderUploadUnsupported,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FileDialogKind {
+    Open,
+    OpenMultiple,
+    Save,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,6 +159,10 @@ enum HostEvent {
         default_text: String,
     },
     DialogClosed,
+    FileDialog {
+        kind: FileDialogKind,
+        suggested_name: Option<String>,
+    },
     Crashed {
         reason: String,
     },
@@ -349,11 +366,20 @@ async fn read_events(
                     DialogKind::Prompt => PageDialogKind::Prompt { default_text },
                     DialogKind::Leave => PageDialogKind::LeavePage { reloading: false },
                     DialogKind::Reload => PageDialogKind::LeavePage { reloading: true },
+                    DialogKind::FolderUploadUnsupported => PageDialogKind::FolderUploadUnsupported,
                 },
                 url,
                 message,
             }),
             HostEvent::DialogClosed => BrowserEvent::DialogClosed,
+            HostEvent::FileDialog {
+                kind,
+                suggested_name,
+            } => BrowserEvent::FilesRequested(match kind {
+                FileDialogKind::Open => FileRequest::Open { multiple: false },
+                FileDialogKind::OpenMultiple => FileRequest::Open { multiple: true },
+                FileDialogKind::Save => FileRequest::Save { suggested_name },
+            }),
             HostEvent::Loading { loading } => BrowserEvent::LoadingChanged(loading),
             HostEvent::History {
                 can_go_back,
@@ -523,6 +549,20 @@ impl BrowserEngine for ChromiumEngine {
 
     fn answer_dialog(&mut self, accept: bool, text: Option<String>) {
         self.send(HostCommand::AnswerDialog { accept, text });
+    }
+
+    fn choose_files(&mut self, paths: Vec<PathBuf>) {
+        let paths = paths
+            .into_iter()
+            .filter_map(|path| match path.into_os_string().into_string() {
+                Ok(path) => Some(path),
+                Err(path) => {
+                    log::error!("Chromium can't open {path:?}: its name isn't valid text");
+                    None
+                }
+            })
+            .collect();
+        self.send(HostCommand::ChooseFiles { paths });
     }
 
     fn frame(&mut self) -> Option<SurfaceFrame> {

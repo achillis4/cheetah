@@ -95,6 +95,10 @@ enum Command {
         accept: bool,
         text: Option<String>,
     },
+    /// No paths cancels the file dialog.
+    ChooseFiles {
+        paths: Vec<String>,
+    },
     Quit,
 }
 
@@ -145,6 +149,11 @@ enum Event {
         default_text: String,
     },
     DialogClosed,
+    /// The page waits for `ChooseFiles`.
+    FileDialog {
+        kind: &'static str,
+        suggested_name: Option<String>,
+    },
     Crashed {
         reason: String,
     },
@@ -425,6 +434,7 @@ struct Tab {
     pressed_buttons: Cell<u32>,
     last_click: Cell<Option<Click>>,
     dialog: RefCell<Option<JsdialogCallback>>,
+    file_dialog: RefCell<Option<FileDialogCallback>>,
 }
 
 impl Default for Tab {
@@ -438,6 +448,7 @@ impl Default for Tab {
             pressed_buttons: Cell::default(),
             last_click: Cell::default(),
             dialog: RefCell::default(),
+            file_dialog: RefCell::default(),
         }
     }
 }
@@ -488,6 +499,12 @@ wrap_app! {
             command_line.append_switch_with_value(
                 Some(&"password-store".into()),
                 Some(&"basic".into()),
+            );
+            // Asking for a folder or to write a file crashes Chromium, because it has no window to
+            // ask for permission in. Sites fall back to file inputs and downloads.
+            command_line.append_switch_with_value(
+                Some(&"disable-blink-features".into()),
+                Some(&"FileSystemAccessLocal".into()),
             );
             command_line.append_switch_with_value(
                 Some(&"disable-features".into()),
@@ -595,6 +612,9 @@ fn handle(id: u64, command: Command) {
             let closed = TABS.with(|tabs| tabs.borrow_mut().remove(&id));
             if let Some(dialog) = closed.as_ref().and_then(|state| state.dialog.take()) {
                 dialog.cont(0, None);
+            }
+            if let Some(dialog) = closed.as_ref().and_then(|state| state.file_dialog.take()) {
+                dialog.cancel();
             }
             let browser = closed.and_then(|state| state.browser.borrow_mut().take());
             if let Some(host) = browser.and_then(|browser| browser.host()) {
@@ -728,6 +748,19 @@ fn handle(id: u64, command: Command) {
             if let Some(dialog) = state.dialog.take() {
                 let text = text.map(|text| CefString::from(text.as_str()));
                 dialog.cont(accept.into(), text.as_ref());
+            }
+        }
+        Command::ChooseFiles { paths } => {
+            if let Some(dialog) = state.file_dialog.take() {
+                if paths.is_empty() {
+                    dialog.cancel();
+                } else {
+                    let mut list = CefStringList::new();
+                    for path in &paths {
+                        list.append(path);
+                    }
+                    dialog.cont(Some(&mut list));
+                }
             }
         }
         Command::Blur => {
@@ -923,6 +956,10 @@ wrap_client! {
 
         fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
             Some(HostDialogHandler::new(self.tab))
+        }
+
+        fn dialog_handler(&self) -> Option<DialogHandler> {
+            Some(HostFileDialogHandler::new(self.tab))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
@@ -1227,6 +1264,66 @@ wrap_jsdialog_handler! {
             if tab(self.tab).is_some_and(|state| state.dialog.take().is_some()) {
                 send(self.tab, &Event::DialogClosed);
             }
+        }
+    }
+}
+
+wrap_dialog_handler! {
+    struct HostFileDialogHandler {
+        tab: u64,
+    }
+
+    impl DialogHandler {
+        fn on_file_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            mode: FileDialogMode,
+            _title: Option<&CefString>,
+            default_path: Option<&CefString>,
+            _accept_filters: Option<&mut CefStringList>,
+            _accept_extensions: Option<&mut CefStringList>,
+            _accept_descriptions: Option<&mut CefStringList>,
+            callback: Option<&mut FileDialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(state), Some(callback)) = (tab(self.tab), callback) else {
+                return 0;
+            };
+            if mode == FileDialogMode::OPEN_FOLDER {
+                // Chromium would ask to confirm in a dialog of its own, and crashes without a
+                // window to show it in.
+                callback.cancel();
+                send(
+                    self.tab,
+                    &Event::Dialog {
+                        kind: "folder_upload_unsupported",
+                        url: String::new(),
+                        message: String::new(),
+                        default_text: String::new(),
+                    },
+                );
+                return 1;
+            }
+            if let Some(previous) = state.file_dialog.replace(Some(callback.clone())) {
+                previous.cancel();
+            }
+            let suggested_name = default_path
+                .filter(|_| mode == FileDialogMode::SAVE)
+                .map(CefString::to_string)
+                .as_deref()
+                .and_then(|path| Path::new(path).file_name())
+                .map(|name| name.to_string_lossy().into_owned());
+            send(
+                self.tab,
+                &Event::FileDialog {
+                    kind: match mode {
+                        FileDialogMode::OPEN_MULTIPLE => "open_multiple",
+                        FileDialogMode::SAVE => "save",
+                        _ => "open",
+                    },
+                    suggested_name,
+                },
+            );
+            1
         }
     }
 }

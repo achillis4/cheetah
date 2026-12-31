@@ -28,6 +28,8 @@ pub enum PageDialogKind {
     LeavePage {
         reloading: bool,
     },
+    /// Not a question: the user tried to upload a folder, and the engine can't.
+    FolderUploadUnsupported,
 }
 
 pub(crate) struct OpenDialog {
@@ -41,6 +43,7 @@ impl OpenDialog {
         match self.dialog.kind {
             PageDialogKind::LeavePage { reloading: true } => t!("Reload this page?"),
             PageDialogKind::LeavePage { reloading: false } => t!("Leave this page?"),
+            PageDialogKind::FolderUploadUnsupported => t!("Folders can't be uploaded here"),
             _ => match site_name(&self.dialog.url) {
                 Some(site) => t!("{site} says", site = site),
                 None => t!("This page says"),
@@ -51,6 +54,9 @@ impl OpenDialog {
     fn message(&self) -> SharedString {
         match self.dialog.kind {
             PageDialogKind::LeavePage { .. } => t!("Changes you made may not be saved."),
+            PageDialogKind::FolderUploadUnsupported => {
+                t!("Cheetah's browser can upload files, but not a whole folder.")
+            }
             _ => truncate_and_trailoff(&self.dialog.message, MAX_MESSAGE_LENGTH).into(),
         }
     }
@@ -65,7 +71,7 @@ impl OpenDialog {
 
     fn refuse_label(&self) -> Option<SharedString> {
         match self.dialog.kind {
-            PageDialogKind::Alert => None,
+            PageDialogKind::Alert | PageDialogKind::FolderUploadUnsupported => None,
             PageDialogKind::LeavePage { .. } => Some(t!("Stay")),
             _ => Some(t!("Cancel")),
         }

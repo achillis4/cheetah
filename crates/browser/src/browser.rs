@@ -11,7 +11,7 @@
 pub mod native_view;
 mod page_dialog;
 
-use std::rc::Rc;
+use std::{path::PathBuf, rc::Rc};
 
 pub use page_dialog::{PageDialog, PageDialogKind};
 
@@ -21,11 +21,12 @@ use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
     Action, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable,
     Global, HitboxBehavior, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollWheelEvent, Subscription, Task,
-    Window, actions, canvas,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, ScrollWheelEvent,
+    Subscription, Task, WeakEntity, Window, actions, canvas,
 };
 use i18n::t;
 use page_dialog::OpenDialog;
+use project::DirectoryLister;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use ui::{IconButton, IconName, Tooltip, prelude::*};
@@ -85,6 +86,15 @@ pub enum BrowserEvent {
     DialogRequested(PageDialog),
     /// The page no longer waits for an answer.
     DialogClosed,
+    /// The page waits for files, through [`BrowserEngine::choose_files`].
+    FilesRequested(FileRequest),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FileRequest {
+    Open { multiple: bool },
+    OpenFolder,
+    Save { suggested_name: Option<String> },
 }
 
 /// Input for frames-mode engines. Positions are in logical pixels from the top left of the
@@ -144,6 +154,9 @@ pub trait BrowserEngine {
     /// Answers the page's last [`BrowserEvent::DialogRequested`]. `text` is what was typed when
     /// a [`PageDialogKind::Prompt`] is accepted.
     fn answer_dialog(&mut self, _accept: bool, _text: Option<String>) {}
+    /// Answers the page's last [`BrowserEvent::FilesRequested`]. No paths means that the user
+    /// chose nothing.
+    fn choose_files(&mut self, _paths: Vec<PathBuf>) {}
     /// The latest frame of a frames-mode engine.
     #[cfg(target_os = "macos")]
     fn frame(&mut self) -> Option<core_video::pixel_buffer::CVPixelBuffer> {
@@ -238,6 +251,7 @@ pub enum BrowserViewEvent {
 
 pub struct BrowserView {
     focus_handle: FocusHandle,
+    workspace: Option<WeakEntity<Workspace>>,
     address_bar: Entity<Editor>,
     engine: Option<Box<dyn BrowserEngine>>,
     engine_error: Option<SharedString>,
@@ -289,6 +303,7 @@ impl BrowserView {
 
         let mut this = Self {
             focus_handle,
+            workspace: None,
             address_bar,
             engine,
             engine_error,
@@ -426,6 +441,7 @@ impl BrowserView {
             BrowserEvent::DialogClosed => {
                 self.close_dialog(window, cx);
             }
+            BrowserEvent::FilesRequested(request) => self.ask_for_files(request, window, cx),
             BrowserEvent::PageFocused => window.focus(&self.focus_handle, cx),
             BrowserEvent::Crashed(reason) => {
                 self.close_dialog(window, cx);
@@ -434,6 +450,48 @@ impl BrowserView {
             }
         }
         cx.notify();
+    }
+
+    fn ask_for_files(&mut self, request: FileRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.upgrade())
+            .map(|workspace| {
+                workspace.update(cx, |workspace, cx| {
+                    let lister = DirectoryLister::Local(
+                        workspace.project().clone(),
+                        workspace.app_state().fs.clone(),
+                    );
+                    match request {
+                        FileRequest::Save { suggested_name } => {
+                            workspace.prompt_for_new_path(lister, suggested_name, window, cx)
+                        }
+                        FileRequest::Open { .. } | FileRequest::OpenFolder => {
+                            let directories = request == FileRequest::OpenFolder;
+                            let options = PathPromptOptions {
+                                files: !directories,
+                                directories,
+                                multiple: request == FileRequest::Open { multiple: true },
+                                prompt: None,
+                            };
+                            workspace.prompt_for_open_path(options, lister, window, cx)
+                        }
+                    }
+                })
+            });
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = match paths {
+                Some(paths) => paths.await.ok().flatten().unwrap_or_default(),
+                None => Vec::new(),
+            };
+            this.update(cx, |this, _| {
+                if let Some(engine) = this.engine.as_mut() {
+                    engine.choose_files(paths);
+                }
+            })
+        })
+        .detach_and_log_err(cx);
     }
 
     fn show_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -756,6 +814,15 @@ impl Item for BrowserView {
         Some(Icon::new(IconName::Public))
     }
 
+    fn added_to_workspace(
+        &mut self,
+        workspace: &mut Workspace,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        self.workspace = Some(workspace.weak_handle());
+    }
+
     fn deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.answer_dialog(false, window, cx);
         self.hide();
@@ -810,6 +877,9 @@ mod tests {
                 .borrow_mut()
                 .calls
                 .push(format!("answer {accept} {text:?}"));
+        }
+        fn choose_files(&mut self, paths: Vec<PathBuf>) {
+            self.0.borrow_mut().calls.push(format!("files {paths:?}"));
         }
         fn handle_input(&mut self, input: BrowserInput) {
             if let BrowserInput::KeyDown { keystroke } = input {
@@ -966,6 +1036,24 @@ mod tests {
             assert!(view.focus_handle.is_focused(window));
         });
         assert_eq!(take_calls(&log), Vec::<String>::new());
+
+        for chosen in [Some(vec!["/a.txt".into(), "/b.txt".into()]), None] {
+            events
+                .unbounded_send(BrowserEvent::FilesRequested(FileRequest::Open {
+                    multiple: true,
+                }))
+                .unwrap();
+            cx.run_until_parked();
+            cx.simulate_path_prompt_response(|options| {
+                assert!(options.files && options.multiple && !options.directories);
+                chosen
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            take_calls(&log),
+            [r#"files ["/a.txt", "/b.txt"]"#, "files []"]
+        );
 
         view.update_in(cx, |view, window, cx| {
             view.focus_address_bar(&FocusAddressBar, window, cx);
