@@ -4,9 +4,8 @@
 //! buffers that the browser item draws.
 
 use std::{
-    io::{BufReader, Write as _},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -15,8 +14,10 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow};
 use browser::{BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput};
-use futures::channel::mpsc;
-use gpui::{App, Bounds, MouseButton, NavigationDirection, Pixels, Window};
+use futures::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, StreamExt as _, channel::mpsc,
+};
+use gpui::{App, AppContext as _, Bounds, MouseButton, NavigationDirection, Pixels, Task, Window};
 use serde::{Deserialize, Serialize};
 
 const HOST_BINARY: &str = "cheetah-servo-host";
@@ -140,15 +141,17 @@ impl BrowserEngineProvider for ServoProvider {
         &self,
         events: mpsc::UnboundedSender<BrowserEvent>,
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> Result<Box<dyn BrowserEngine>> {
-        Ok(Box::new(ServoEngine::start(events)?))
+        Ok(Box::new(ServoEngine::start(events, cx)?))
     }
 }
 
 struct ServoEngine {
-    child: Child,
-    commands: std::sync::mpsc::Sender<HostCommand>,
+    // Killed when dropped.
+    _child: smol::process::Child,
+    commands: mpsc::UnboundedSender<HostCommand>,
+    _tasks: [Task<()>; 2],
     frames_path: PathBuf,
     latest_frame: Arc<Mutex<Option<FrameInfo>>>,
     #[cfg(target_os = "macos")]
@@ -162,7 +165,7 @@ struct ServoEngine {
 }
 
 impl ServoEngine {
-    fn start(events: mpsc::UnboundedSender<BrowserEvent>) -> Result<Self> {
+    fn start(events: mpsc::UnboundedSender<BrowserEvent>, cx: &mut App) -> Result<Self> {
         static NEXT_ENGINE: AtomicUsize = AtomicUsize::new(0);
         let frames_path = std::env::temp_dir().join(format!(
             "cheetah-servo-{}-{}.frames",
@@ -170,52 +173,47 @@ impl ServoEngine {
             NEXT_ENGINE.fetch_add(1, Ordering::Relaxed)
         ));
         let binary = host_binary()?;
-        let mut child = Command::new(&binary)
+        let mut child = smol::process::Command::new(&binary)
             .arg("--frames")
             .arg(&frames_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
+            .kill_on_drop(true)
             .spawn()
             .with_context(|| format!("starting {}", binary.display()))?;
         let mut stdin = child.stdin.take().context("no stdin")?;
         let stdout = child.stdout.take().context("no stdout")?;
 
-        // Writes happen on their own thread so that a busy host never blocks the UI.
-        let (commands, command_queue) = std::sync::mpsc::channel::<HostCommand>();
-        std::thread::Builder::new()
-            .name("servo-host-commands".into())
-            .spawn(move || {
-                for command in command_queue {
-                    let line = match serde_json::to_string(&command) {
-                        Ok(line) => line,
-                        Err(error) => {
-                            log::error!("could not encode {command:?}: {error}");
-                            continue;
-                        }
-                    };
-                    if writeln!(stdin, "{line}")
-                        .and_then(|()| stdin.flush())
-                        .is_err()
-                    {
-                        break;
+        let (commands, mut command_queue) = mpsc::unbounded::<HostCommand>();
+        let write_task = cx.background_spawn(async move {
+            while let Some(command) = command_queue.next().await {
+                let mut line = match serde_json::to_string(&command) {
+                    Ok(line) => line,
+                    Err(error) => {
+                        log::error!("could not encode {command:?}: {error}");
+                        continue;
                     }
+                };
+                line.push('\n');
+                if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                    break;
                 }
-            })?;
+            }
+        });
 
         let latest_frame = Arc::new(Mutex::new(None));
-        std::thread::Builder::new()
-            .name("servo-host-events".into())
-            .spawn({
-                let latest_frame = latest_frame.clone();
-                move || read_events(BufReader::new(stdout), events, latest_frame)
-            })?;
+        let read_task = cx.background_spawn({
+            let latest_frame = latest_frame.clone();
+            read_events(smol::io::BufReader::new(stdout), events, latest_frame)
+        });
 
         Ok(Self {
-            child,
+            _child: child,
             commands,
             frames_path,
             latest_frame,
+            _tasks: [write_task, read_task],
             #[cfg(target_os = "macos")]
             drawn_frame: None,
             #[cfg(target_os = "macos")]
@@ -226,7 +224,7 @@ impl ServoEngine {
     }
 
     fn send(&self, command: HostCommand) {
-        if self.commands.send(command).is_err() {
+        if self.commands.unbounded_send(command).is_err() {
             log::debug!("the Servo host has stopped");
         }
     }
@@ -309,13 +307,14 @@ impl ServoEngine {
     }
 }
 
-fn read_events(
-    stdout: impl std::io::BufRead,
+async fn read_events(
+    stdout: impl AsyncBufRead + Unpin,
     events: mpsc::UnboundedSender<BrowserEvent>,
     latest_frame: Arc<Mutex<Option<FrameInfo>>>,
 ) {
     let mut sequence = 0;
-    for line in stdout.lines() {
+    let mut lines = stdout.lines();
+    while let Some(line) = lines.next().await {
         let Ok(line) = line else { break };
         let event = match serde_json::from_str::<HostEvent>(&line) {
             Ok(event) => event,
@@ -472,9 +471,6 @@ fn key_command(keystroke: gpui::Keystroke, down: bool) -> HostCommand {
 
 impl Drop for ServoEngine {
     fn drop(&mut self) {
-        if let Err(error) = self.child.kill().and_then(|()| self.child.wait().map(drop)) {
-            log::debug!("stopping the Servo host: {error}");
-        }
         if let Err(error) = std::fs::remove_file(&self.frames_path) {
             log::debug!("removing {}: {error}", self.frames_path.display());
         }
