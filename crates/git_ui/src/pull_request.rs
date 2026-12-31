@@ -28,8 +28,31 @@ const THREADS_QUERY: &str =
       reviewThreads(first: 100, after: $cursor) {
         pageInfo { hasNextPage endCursor }
         nodes {
-          id isResolved isOutdated path line diffSide
+          id isResolved isOutdated path line startLine diffSide
           comments(first: 100) { nodes { author { login } body } }
+        }
+      }
+    }
+  }
+}";
+const CHECKS_QUERY: &str =
+    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              contexts(first: 100, after: $cursor) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion detailsUrl }
+                  ... on StatusContext { context state targetUrl }
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -109,6 +132,8 @@ pub(crate) struct ReviewThread {
     pub(crate) path: String,
     /// Counted from 1. Missing when the line is no longer part of the changes.
     pub(crate) line: Option<u32>,
+    /// The first line of a comment about several lines
+    pub(crate) start_line: Option<u32>,
     pub(crate) diff_side: DiffSide,
     comments: Nodes<ThreadComment>,
 }
@@ -132,7 +157,29 @@ pub(crate) struct DraftComment {
     /// Counted from 1
     pub(crate) line: u32,
     pub(crate) side: DiffSide,
+    /// The first line of a comment about several lines
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) start_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) start_side: Option<DiffSide>,
     pub(crate) body: String,
+}
+
+/// Ordered by how much attention a check needs
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CheckState {
+    Failed,
+    Running,
+    Passed,
+    Skipped,
+}
+
+/// The result of a workflow or another service for the latest commit
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Check {
+    pub(crate) name: String,
+    pub(crate) state: CheckState,
+    pub(crate) url: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -265,6 +312,64 @@ impl GitHubRepository {
         }
     }
 
+    /// The checks of the latest commit, the ones that need attention first
+    pub(crate) async fn checks(&self, number: u64) -> Result<Vec<Check>> {
+        let mut checks = Vec::new();
+        let mut cursor = None;
+        loop {
+            let data: RepositoryData<ChecksPullRequestData> = self
+                .query(
+                    CHECKS_QUERY,
+                    json!({
+                        "owner": self.owner,
+                        "name": self.name,
+                        "number": number,
+                        "cursor": cursor,
+                    }),
+                )
+                .await?;
+            let page = data
+                .repository
+                .pull_request
+                .commits
+                .nodes
+                .into_iter()
+                .next()
+                .and_then(|node| node.commit.status_check_rollup)
+                .map(|rollup| rollup.contexts);
+            let mut has_next_page = false;
+            if let Some(page) = page {
+                checks.extend(page.nodes.into_iter().map(Check::from));
+                has_next_page = page.page_info.has_next_page;
+                cursor = page.page_info.end_cursor;
+            }
+            if !has_next_page || cursor.is_none() {
+                checks.sort_by(|left, right| {
+                    (left.state, &left.name).cmp(&(right.state, &right.name))
+                });
+                return Ok(checks);
+            }
+        }
+    }
+
+    /// Switches to a local branch with the commits of the pull request. This also works for
+    /// pull requests from forks, and `git push` then updates the pull request.
+    pub(crate) async fn check_out(&self, number: u64) -> Result<()> {
+        self.run(
+            &self.tool,
+            &[
+                "pr",
+                "checkout",
+                &number.to_string(),
+                "--repo",
+                &format!("{}/{}/{}", self.host, self.owner, self.name),
+            ],
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn submit_review(
         &self,
         pull_request: &PullRequest,
@@ -339,6 +444,95 @@ struct PullRequestData {
 #[serde(rename_all = "camelCase")]
 struct ReviewThreadsData {
     review_threads: ThreadsPage,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChecksPullRequestData {
+    pull_request: ChecksData,
+}
+
+#[derive(Deserialize)]
+struct ChecksData {
+    commits: Nodes<CommitNode>,
+}
+
+#[derive(Deserialize)]
+struct CommitNode {
+    commit: CheckedCommit,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckedCommit {
+    /// Missing if nothing checks the commit
+    status_check_rollup: Option<ChecksRollup>,
+}
+
+#[derive(Deserialize)]
+struct ChecksRollup {
+    contexts: ChecksPage,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChecksPage {
+    page_info: PageInfo,
+    nodes: Vec<CheckContext>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum CheckContext {
+    #[serde(rename_all = "camelCase")]
+    CheckRun {
+        name: String,
+        status: String,
+        /// Missing until it is completed
+        conclusion: Option<String>,
+        details_url: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    StatusContext {
+        context: String,
+        state: String,
+        target_url: Option<String>,
+    },
+}
+
+impl From<CheckContext> for Check {
+    fn from(context: CheckContext) -> Self {
+        match context {
+            CheckContext::CheckRun {
+                name,
+                status,
+                conclusion,
+                details_url,
+            } => Self {
+                name,
+                state: match conclusion.as_deref() {
+                    _ if status != "COMPLETED" => CheckState::Running,
+                    Some("SUCCESS") => CheckState::Passed,
+                    Some("NEUTRAL" | "SKIPPED") => CheckState::Skipped,
+                    _ => CheckState::Failed,
+                },
+                url: details_url,
+            },
+            CheckContext::StatusContext {
+                context,
+                state,
+                target_url,
+            } => Self {
+                name: context,
+                state: match state.as_str() {
+                    "SUCCESS" => CheckState::Passed,
+                    "PENDING" | "EXPECTED" => CheckState::Running,
+                    _ => CheckState::Failed,
+                },
+                url: target_url,
+            },
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -434,14 +628,23 @@ mod tests {
             path: "a.rs".into(),
             line: 3,
             side: DiffSide::Left,
+            start_line: None,
+            start_side: None,
             body: "Hm".into(),
+        };
+        let comment_on_several_lines = DraftComment {
+            line: 5,
+            side: DiffSide::Right,
+            start_line: Some(3),
+            start_side: Some(DiffSide::Left),
+            ..comment.clone()
         };
         repository
             .submit_review(
                 &pull_request,
                 Verdict::RequestChanges,
                 "Please fix",
-                &[comment],
+                &[comment, comment_on_several_lines],
             )
             .await?;
         assert_eq!(
@@ -456,9 +659,67 @@ mod tests {
                 "commit_id": "abc",
                 "event": "REQUEST_CHANGES",
                 "body": "Please fix",
-                "comments": [{ "path": "a.rs", "line": 3, "side": "LEFT", "body": "Hm" }],
+                "comments": [
+                    { "path": "a.rs", "line": 3, "side": "LEFT", "body": "Hm" },
+                    {
+                        "path": "a.rs", "line": 5, "side": "RIGHT", "body": "Hm",
+                        "start_line": 3, "start_side": "LEFT",
+                    },
+                ],
             })
         );
+
+        repository.check_out(3).await?;
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("arguments"))?.trim(),
+            "pr checkout 3 --repo github.com/owner/name"
+        );
+
+        let run = |name: &str, status: &str, conclusion: serde_json::Value| {
+            json!({
+                "__typename": "CheckRun", "name": name, "status": status,
+                "conclusion": conclusion, "detailsUrl": "https://example.com"
+            })
+        };
+        let checks = |rollup: serde_json::Value| {
+            json!({ "data": { "repository": { "pullRequest": { "commits": { "nodes": [
+                { "commit": { "statusCheckRollup": rollup } }
+            ] } } } } })
+            .to_string()
+        };
+        let answer = checks(json!({ "contexts": {
+            "pageInfo": { "hasNextPage": false, "endCursor": null },
+            "nodes": [
+                run("skipped", "COMPLETED", json!("SKIPPED")),
+                run("passed", "COMPLETED", json!("SUCCESS")),
+                run("running", "IN_PROGRESS", json!(null)),
+                run("timed out", "COMPLETED", json!("TIMED_OUT")),
+                {
+                    "__typename": "StatusContext", "context": "service",
+                    "state": "ERROR", "targetUrl": null
+                },
+            ],
+        } }));
+        std::fs::write(directory.path().join("answer"), answer)?;
+        let states = repository
+            .checks(3)
+            .await?
+            .into_iter()
+            .map(|check| (check.name, check.state))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            states,
+            [
+                ("service", CheckState::Failed),
+                ("timed out", CheckState::Failed),
+                ("running", CheckState::Running),
+                ("passed", CheckState::Passed),
+                ("skipped", CheckState::Skipped),
+            ]
+            .map(|(name, state)| (name.to_string(), state))
+        );
+        std::fs::write(directory.path().join("answer"), checks(json!(null)))?;
+        assert_eq!(repository.checks(3).await?, []);
         Ok(())
     }
 }

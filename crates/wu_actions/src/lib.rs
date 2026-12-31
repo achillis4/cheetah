@@ -342,7 +342,7 @@ pub mod git {
             CompareBranches,
             /// Shows the changes of an open pull request on GitHub, to comment on and approve.
             ReviewPullRequest,
-            /// Writes a review comment about the line with the cursor in a pull request.
+            /// Writes a review comment about the selected lines in a pull request.
             AddReviewComment,
             /// Restores a deleted file from the versions that were kept when it was saved.
             RestoreDeletedFile,

@@ -30,7 +30,10 @@ use markdown::{Markdown, MarkdownElement};
 use multi_buffer::{MultiBufferRow, MultiBufferSnapshot, ToPoint as _};
 use project::{Project, git_store::Repository};
 use settings::Settings as _;
-use ui::{Chip, ContextMenu, Disclosure, Tooltip, WithScrollbar, prelude::*};
+use ui::{
+    Chip, ContextMenu, ContextMenuEntry, Disclosure, PopoverMenu, Tooltip, WithScrollbar,
+    prelude::*,
+};
 use util::{ResultExt as _, truncate_and_trailoff};
 use workspace::{
     Item, ItemNavHistory, Workspace,
@@ -44,8 +47,8 @@ use crate::{
     commit_view::show_files,
     picker_prompt,
     pull_request::{
-        DiffSide, DraftComment, GitHubRepository, PullRequest, ReviewDecision, ReviewThread,
-        Verdict,
+        Check, CheckState, DiffSide, DraftComment, GitHubRepository, PullRequest, ReviewDecision,
+        ReviewThread, Verdict,
     },
 };
 
@@ -69,10 +72,14 @@ pub(crate) struct PullRequestView {
     composer: Option<Composer>,
     review: Option<Entity<Editor>>,
     blocks: Vec<(Entity<Editor>, CustomBlockId)>,
+    /// `None` until they are loaded
+    checks: Option<Vec<Check>>,
     is_loading: bool,
     is_sending: bool,
+    is_checking_out: bool,
     error: Option<SharedString>,
     _load: Task<()>,
+    _load_checks: Task<()>,
 }
 
 struct Thread {
@@ -105,6 +112,8 @@ struct CommentLine {
     /// Counted from 1
     line: u32,
     side: DiffSide,
+    /// The first line, if the comment is about several
+    start: Option<(u32, DiffSide)>,
 }
 
 #[derive(Clone, Copy)]
@@ -383,10 +392,13 @@ impl PullRequestView {
             composer: None,
             review: None,
             blocks: Vec::new(),
+            checks: None,
             is_loading: true,
             is_sending: false,
+            is_checking_out: false,
             error: None,
             _load: Task::ready(()),
+            _load_checks: Task::ready(()),
         };
         this.drafts = drafts
             .into_iter()
@@ -407,6 +419,19 @@ impl PullRequestView {
         self.is_loading = true;
         self.error = None;
         self.description = Self::markdown(&self.pull_request.body, &self.project, cx);
+        self._load_checks = cx.spawn({
+            let github = self.github.clone();
+            let number = self.pull_request.number;
+            async move |this, cx| {
+                // The changes can be reviewed without the checks.
+                let checks = github.checks(number).await.log_err();
+                this.update(cx, |this, cx| {
+                    this.checks = checks;
+                    cx.notify();
+                })
+                .ok();
+            }
+        });
         let github = self.github.clone();
         let pull_request = self.pull_request.clone();
         let repository = self.repository.clone();
@@ -756,6 +781,7 @@ impl PullRequestView {
                                         .truncate()
                                 }))
                         })
+                        .children(lines_label(thread.start_line, thread.line))
                         .when(is_resolved, |this| this.child(Chip::new(t!("Resolved"))))
                         .when(is_outdated, |this| this.child(Chip::new(t!("Outdated")))),
                 )
@@ -834,6 +860,10 @@ impl PullRequestView {
         Some(
             v_flex()
                 .gap_2()
+                .children(lines_label(
+                    draft.comment.start_line,
+                    Some(draft.comment.line),
+                ))
                 .child(Self::render_comment(
                     t!("Your comment (not sent yet)"),
                     &draft.markdown,
@@ -871,8 +901,15 @@ impl PullRequestView {
 
     fn render_composer(&self, composer: &Composer, cx: &Context<Self>) -> AnyElement {
         let is_reply = matches!(composer.target, ComposerTarget::Reply { .. });
+        let lines = match &composer.target {
+            ComposerTarget::Line(line) => {
+                lines_label(line.start.map(|(start, _)| start), Some(line.line))
+            }
+            _ => None,
+        };
         v_flex()
             .gap_2()
+            .children(lines)
             .child(input_field(&composer.editor, cx))
             .child(
                 h_flex()
@@ -917,9 +954,16 @@ impl PullRequestView {
             let editor = self.editor.read(cx).focused_editor().clone();
             let rhs_snapshot = rhs_editor.read(cx).buffer().read(cx).snapshot(cx);
             let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
-            let position = editor.read(cx).selections.newest_anchor().head();
-            let row = position.to_point(&snapshot).row;
-            comment_line(&snapshot, &rhs_snapshot, row)
+            let selection = editor.read(cx).selections.newest_anchor().clone();
+            let start = selection.start.to_point(&snapshot);
+            let end = selection.end.to_point(&snapshot);
+            // A selection of whole lines ends at the start of the next one.
+            let last_row = if end.column == 0 && end.row > start.row {
+                end.row - 1
+            } else {
+                end.row
+            };
+            comment_lines(&snapshot, &rhs_snapshot, start.row..last_row + 1)
         };
         match line {
             Some(line) => self.compose(ComposerTarget::Line(line), window, cx),
@@ -1004,6 +1048,8 @@ impl PullRequestView {
                         path: line.path,
                         line: line.line,
                         side: line.side,
+                        start_line: line.start.map(|(line, _)| line),
+                        start_side: line.start.map(|(_, side)| side),
                         body,
                     },
                 });
@@ -1102,6 +1148,69 @@ impl PullRequestView {
         );
     }
 
+    fn check_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_checking_out = true;
+        cx.notify();
+        let github = self.github.clone();
+        let number = self.pull_request.number;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = github.check_out(number).await;
+            this.update(cx, |this, cx| {
+                this.is_checking_out = false;
+                cx.notify();
+            })?;
+            result
+        })
+        .detach_and_prompt_err(
+            &t!("Failed to check out the pull request"),
+            window,
+            cx,
+            |error, _, _| Some(error.to_string()),
+        );
+    }
+
+    fn render_checks(&self) -> Option<impl IntoElement> {
+        let checks = self.checks.clone().filter(|checks| !checks.is_empty())?;
+        let count = |state| checks.iter().filter(|check| check.state == state).count();
+        let (label, state) = match (count(CheckState::Failed), count(CheckState::Running)) {
+            (0, 0) => (t!("Checks passed"), CheckState::Passed),
+            (0, running) => (
+                t!("{count} checks running", count = running),
+                CheckState::Running,
+            ),
+            (failed, _) => (
+                t!("{count} checks failed", count = failed),
+                CheckState::Failed,
+            ),
+        };
+        let (icon, color) = check_icon(state);
+        Some(
+            PopoverMenu::new("pull-request-checks")
+                .trigger(
+                    Button::new("checks", label)
+                        .label_size(LabelSize::Small)
+                        .start_icon(Icon::new(icon).size(IconSize::Small).color(color)),
+                )
+                .menu(move |window, cx| {
+                    let checks = checks.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                        checks.into_iter().fold(menu, |menu, check| {
+                            let (icon, color) = check_icon(check.state);
+                            let entry = ContextMenuEntry::new(check.name)
+                                .icon(icon)
+                                .icon_color(color)
+                                .disabled(check.url.is_none());
+                            menu.item(entry.handler(move |_, cx| {
+                                if let Some(url) = &check.url {
+                                    cx.open_url(url);
+                                }
+                            }))
+                        })
+                    }))
+                }),
+        )
+    }
+
     fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pull_request = &self.pull_request;
         let author = author_name(pull_request.author.as_ref().map(|author| &author.login));
@@ -1151,10 +1260,19 @@ impl PullRequestView {
                             }),
                     )
                     .child(
+                        Button::new("check-out", t!("Check Out"))
+                            .label_size(LabelSize::Small)
+                            .disabled(self.is_checking_out)
+                            .tooltip(Tooltip::text(t!("Switch to a branch with these changes")))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.check_out(window, cx)),
+                            ),
+                    )
+                    .child(
                         Button::new("add-comment", t!("Add Comment"))
                             .label_size(LabelSize::Small)
                             .disabled(self.is_loading)
-                            .tooltip(Tooltip::text(t!("Comment on the line with the cursor")))
+                            .tooltip(Tooltip::text(t!("Comment on the selected lines")))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.add_comment(&AddReviewComment, window, cx)
                             })),
@@ -1213,6 +1331,7 @@ impl PullRequestView {
                         }
                         ReviewDecision::ReviewRequired => Chip::new(t!("Review required")),
                     }))
+                    .children(self.render_checks())
                     .when(self.is_loading, |this| {
                         this.child(small(t!("Loading the changes…")))
                     })
@@ -1296,7 +1415,43 @@ fn comment_line(
             .to_string(),
         line: row + 1,
         side,
+        start: None,
     })
+}
+
+/// `None` if the rows are not all in one file and close to its changes.
+fn comment_lines(
+    snapshot: &MultiBufferSnapshot,
+    rhs_snapshot: &MultiBufferSnapshot,
+    rows: Range<u32>,
+) -> Option<CommentLine> {
+    let mut lines = rows.map(|row| comment_line(snapshot, rhs_snapshot, row));
+    let first = lines.next()??;
+    let mut last = first.clone();
+    for line in lines {
+        last = line.filter(|line| line.path == first.path)?;
+    }
+    if (first.line, first.side) != (last.line, last.side) {
+        last.start = Some((first.line, first.side));
+    }
+    Some(last)
+}
+
+fn lines_label(start: Option<u32>, end: Option<u32>) -> Option<Label> {
+    Some(
+        Label::new(t!("Lines {start}–{end}", start = start?, end = end?))
+            .size(LabelSize::Small)
+            .color(Color::Muted),
+    )
+}
+
+fn check_icon(state: CheckState) -> (IconName, Color) {
+    match state {
+        CheckState::Failed => (IconName::XCircle, Color::Error),
+        CheckState::Running => (IconName::ArrowCircle, Color::Warning),
+        CheckState::Passed => (IconName::Check, Color::Success),
+        CheckState::Skipped => (IconName::Dash, Color::Muted),
+    }
 }
 
 fn input_field(editor: &Entity<Editor>, cx: &App) -> impl IntoElement {
@@ -1631,6 +1786,7 @@ mod tests {
                         path: "a.txt".into(),
                         line,
                         side,
+                        start: None,
                     })
                 });
                 assert_eq!(target, expected, "{text}");
@@ -1666,9 +1822,40 @@ mod tests {
                 path: "a.txt".into(),
                 line: 34,
                 side: DiffSide::Right,
+                start_line: None,
+                start_side: None,
                 body: "Please keep".into(),
             }]
         );
+
+        view.read_with(cx, |view, cx| {
+            let editor = view.editor.read(cx).rhs_editor().read(cx);
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let text = snapshot.text();
+            let row = |line: &str| {
+                text.lines()
+                    .position(|text| text == line)
+                    .expect("the line is shown") as u32
+            };
+            let lines = |first, last| {
+                comment_lines(&snapshot, &snapshot, row(first)..row(last) + 1)
+                    .map(|line| (line.start, line.line, line.side))
+            };
+            assert_eq!(
+                lines("line 11", "line 12"),
+                Some((Some((11, DiffSide::Left)), 11, DiffSide::Right))
+            );
+            assert_eq!(
+                lines("line 12", "line 12"),
+                Some((None, 11, DiffSide::Right))
+            );
+            assert_eq!(
+                lines("line 12", "line 23"),
+                None,
+                "too far from the changes"
+            );
+            assert_eq!(lines("line 36", "one"), None, "not in one file");
+        });
     }
 
     #[gpui::test]

@@ -9,7 +9,7 @@
   },
   "git::AddReviewComment": {
     "name": "添加审查评论",
-    "description": "在拉取请求中，为光标所在行撰写审查评论。"
+    "description": "在拉取请求中为所选行撰写审查评论。"
   },
   "git::AddToGitInfoExclude": {
     "name": "添加到 .git/info/exclude",
