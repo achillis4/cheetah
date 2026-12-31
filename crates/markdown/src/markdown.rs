@@ -321,9 +321,10 @@ impl MarkdownStyle {
         self.container_style.text.font_size = Some(body_font_size.into());
 
         self.base_text_style.color = colors.text;
-        self.base_text_style.line_height = relative(1.5);
+        // VS Code's preview line height.
+        self.base_text_style.line_height = relative(1.6);
         self.paragraph_spacing = px(16.);
-        self.paragraph_line_height = relative(1.5);
+        self.paragraph_line_height = relative(1.6);
         self.list_spacing = px(10.);
         self.list_marker_width = Some(px(40.));
         self.table_cell_padding = point(px(10.), px(5.));
