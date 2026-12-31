@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Prints the workspace packages with files changed since <base>, one per line.
+#
+# Usage: script/changed-crates <base>
+
+set -euo pipefail
+
+base="${1:?usage: script/changed-crates <base>}"
+
+git diff --name-only "${base}...HEAD" -- crates extensions tooling |
+    awk -F/ 'NF > 2 { print $1 "/" $2 }' |
+    sort -u |
+    while read -r directory; do
+        manifest="${directory}/Cargo.toml"
+        # A deleted crate has nothing left to test.
+        [[ -f "$manifest" ]] || continue
+        sed -n '/^\[package\]/,/^\[/ s/^name *= *"\(.*\)"/\1/p' "$manifest" | head -1
+    done

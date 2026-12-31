@@ -1,0 +1,83 @@
+name: ci
+
+on:
+  pull_request:
+  # Runs on main save the build cache that pull requests start from.
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # .cargo/config.toml links aarch64-apple-darwin with Homebrew's lld.
+      - name: Install lld
+        run: brew install lld
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Find the changed crates
+        id: changed
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$BASE_REF" ]]; then
+            base="origin/$BASE_REF"
+          elif [[ -n "$BEFORE" && "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            base="$BEFORE"
+          else
+            base=""
+          fi
+          packages=""
+          if [[ -n "$base" ]]; then
+            for package in $(script/changed-crates "$base"); do
+              packages="$packages -p $package"
+            done
+          fi
+          echo "Changed: ${packages:-none}"
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+
+      - name: Check the editor
+        run: cargo check --locked -p wu
+
+      - name: Test the changed crates
+        if: steps.changed.outputs.packages != ''
+        timeout-minutes: 90
+        env:
+          PACKAGES: ${{ steps.changed.outputs.packages }}
+        run: |
+          # shellcheck disable=SC2086
+          cargo test --locked $PACKAGES
+
+      - name: Lint the changed crates
+        if: steps.changed.outputs.packages != ''
+        timeout-minutes: 90
+        env:
+          PACKAGES: ${{ steps.changed.outputs.packages }}
+        run: |
+          # shellcheck disable=SC2086
+          ./script/clippy --locked $PACKAGES
+
+      - name: Check the translations
+        run: script/check-translations --strings-only
