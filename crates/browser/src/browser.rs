@@ -22,6 +22,7 @@ pub use page_dialog::{PageDialog, PageDialogKind};
 pub use page_menu::{PageEdit, PageMenu};
 
 use anyhow::Result;
+use command_palette_hooks::CommandPaletteFilter;
 use editor::Editor;
 use find_bar::FindBar;
 use futures::{StreamExt as _, channel::mpsc};
@@ -37,7 +38,7 @@ use page_dialog::OpenDialog;
 use project::DirectoryLister;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use settings::{BrowserLinks, RegisterSetting, Settings};
+use settings::{BrowserLinks, RegisterSetting, Settings, SettingsStore};
 use ui::{ContextMenu, IconButton, IconName, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
@@ -269,6 +270,27 @@ pub trait BrowserEngineProvider {
     ) -> Result<Box<dyn BrowserEngine>>;
 }
 
+#[derive(Clone, Debug, RegisterSetting)]
+pub struct BrowserSettings {
+    pub enabled: bool,
+    pub open_links: BrowserLinks,
+}
+
+impl Settings for BrowserSettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        let browser = content.browser.clone().unwrap_or_default();
+        Self {
+            enabled: browser.enabled.unwrap_or_default(),
+            open_links: browser.open_links.unwrap_or_default(),
+        }
+    }
+}
+
+/// Whether the browser is turned on in settings and a browser engine is built in.
+pub fn is_enabled(cx: &App) -> bool {
+    BrowserSettings::get_global(cx).enabled && cx.has_global::<GlobalEngineProvider>()
+}
+
 struct GlobalEngineProvider(Rc<dyn BrowserEngineProvider>);
 
 impl Global for GlobalEngineProvider {}
@@ -309,32 +331,39 @@ pub fn open_beside(
     }
 }
 
-#[derive(Clone, Copy, Debug, RegisterSetting)]
-struct BrowserSettings {
-    open_links: BrowserLinks,
-}
-
-impl Settings for BrowserSettings {
-    fn from_settings(content: &settings::SettingsContent) -> Self {
-        let browser = content.browser.clone().unwrap();
-        Self {
-            open_links: browser.open_links.unwrap(),
-        }
-    }
-}
-
 pub fn init(cx: &mut App) {
     workspace::set_link_opener(open_link, cx);
+    update_command_palette(cx);
+    cx.observe_global::<SettingsStore>(update_command_palette)
+        .detach();
+
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace
             .register_action(|workspace, _: &Open, window, cx| {
-                open(workspace, None, window, cx);
+                if is_enabled(cx) {
+                    open(workspace, None, window, cx);
+                }
             })
             .register_action(|workspace, action: &OpenUrl, window, cx| {
-                open(workspace, Some(action.url.clone()), window, cx);
+                if is_enabled(cx) {
+                    open(workspace, Some(action.url.clone()), window, cx);
+                } else {
+                    cx.open_url(&url_from_input(&action.url));
+                }
             });
     })
     .detach();
+}
+
+fn update_command_palette(cx: &mut App) {
+    let enabled = is_enabled(cx);
+    CommandPaletteFilter::update_global(cx, |filter, _| {
+        if enabled {
+            filter.show_namespace("browser");
+        } else {
+            filter.hide_namespace("browser");
+        }
+    });
 }
 
 fn open(
@@ -359,7 +388,7 @@ fn open_link(url: &str, window: &mut Window, cx: &mut App) -> bool {
         BrowserLinks::Local => is_local_page(url),
         BrowserLinks::Always => is_web_page(url),
     };
-    if !opens_here || engine_name(cx).is_none() {
+    if !opens_here || !is_enabled(cx) {
         return false;
     }
     let Some(workspace) = Workspace::for_window(window, cx) else {
@@ -1379,6 +1408,14 @@ mod tests {
         }
     }
 
+    fn enable_browser(cx: &mut App) {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.browser.get_or_insert_default().enabled = Some(true);
+            });
+        });
+    }
+
     fn take_calls(log: &Rc<RefCell<EngineLog>>) -> Vec<String> {
         std::mem::take(&mut log.borrow_mut().calls)
     }
@@ -1397,6 +1434,8 @@ mod tests {
             cx.set_global(db::AppDatabase::test_new());
             AppState::test(cx);
             editor::init(cx);
+            command_palette_hooks::init(cx);
+            enable_browser(cx);
             crate::init(cx);
         });
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
@@ -1833,6 +1872,44 @@ mod tests {
             calls.contains(&"visible false".to_string()),
             "a tab that is no longer shown hides its page: {calls:?}"
         );
+    }
+
+    #[gpui::test]
+    async fn test_disabled_browser_opens_no_tabs(cx: &mut TestAppContext) {
+        let log = Rc::new(RefCell::new(EngineLog::default()));
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            AppState::test(cx);
+            editor::init(cx);
+            command_palette_hooks::init(cx);
+            set_engine_provider(FakeProvider(log.clone()), cx);
+            crate::init(cx);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+
+        cx.update(|_, cx| {
+            assert!(!is_enabled(cx));
+            assert!(
+                CommandPaletteFilter::try_global(cx)
+                    .unwrap()
+                    .is_hidden(&Open)
+            );
+        });
+        cx.dispatch_action(Open);
+        cx.run_until_parked();
+        assert!(take_calls(&log).is_empty());
+
+        cx.update(|_, cx| enable_browser(cx));
+        cx.update(|_, cx| {
+            assert!(
+                !CommandPaletteFilter::try_global(cx)
+                    .unwrap()
+                    .is_hidden(&Open)
+            );
+        });
     }
 
     #[test]

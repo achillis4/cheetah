@@ -672,6 +672,7 @@ impl VsCodeSettings {
 
     fn browser_settings_content(&self) -> Option<BrowserSettingsContent> {
         skip_default(BrowserSettingsContent {
+            enabled: None,
             open_links: self
                 .read_bool("workbench.browser.openLocalhostLinks")
                 .map(|opens_here| {

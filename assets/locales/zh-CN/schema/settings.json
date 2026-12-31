@@ -761,6 +761,7 @@
   "Whether parameter hints should be shown.\n\nDefault: true": "是否显示参数提示。\n\n默认值：true",
   "Whether sticky scroll is enabled.\n\nDefault: true": "是否启用粘性滚动。\n\n默认值：true",
   "Whether the breakpoints should be reused across Cheetah sessions.\n\nDefault: true": "是否在多次 Cheetah 会话之间保留断点。\n\n默认值：true",
+  "Whether the built-in browser is available. While it is off, its commands are hidden and\nlinks open in the system browser.\n\nDefault: false": "是否启用内置浏览器。关闭时，其命令会被隐藏，\n链接会在系统浏览器中打开。\n\n默认值：false",
   "Whether the cursor blinks in the editor.\n\nDefault: true": "编辑器中的光标是否闪烁。\n\n默认值：true",
   "Whether the editor search results will loop\n\nDefault: true": "编辑器搜索结果是否循环\n\n默认值：true",
   "Whether the editor will scroll beyond the last line.\n\nDefault: one_page": "编辑器是否可以滚动到最后一行之后。\n\n默认值：one_page",

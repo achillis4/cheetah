@@ -160,6 +160,9 @@
   },
   // Browser settings
   "browser": {
+    // Whether the built-in browser is available. While it is off, its commands are hidden and
+    // links open in the system browser.
+    "enabled": false,
     // Which web pages open in Cheetah's browser when you follow a link in a file, a terminal or a
     // preview: "never", "local" (pages on this computer, such as http://localhost:3000) or "always".
     // Pages for signing in always open in the system's browser.

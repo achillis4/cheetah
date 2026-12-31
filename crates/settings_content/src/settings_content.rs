@@ -262,6 +262,7 @@ pub struct SettingsContent {
     /// The settings for the image viewer.
     pub image_viewer: Option<ImageViewerSettingsContent>,
 
+
     /// The settings for the markdown preview.
     pub markdown_preview: Option<MarkdownPreviewSettingsContent>,
 
@@ -1486,6 +1487,11 @@ pub enum AgentChatModelPickerLayout {
 #[with_fallible_options]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
 pub struct BrowserSettingsContent {
+    /// Whether the built-in browser is available. While it is off, its commands are hidden and
+    /// links open in the system browser.
+    ///
+    /// Default: false
+    pub enabled: Option<bool>,
     /// Which web pages open in Cheetah's browser when you follow a link in a file, a terminal or
     /// a preview.
     ///
