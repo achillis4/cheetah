@@ -37,7 +37,15 @@ pub struct WebviewOptions {
     /// Origins, such as `https://cdn.example.com`, that pages may also load from. Every other
     /// network load is refused.
     pub allowed_origins: Vec<String>,
+    /// Whether a hidden web view keeps its page, as browser tabs do. Otherwise its page is
+    /// closed after `WEBVIEW_RELEASE_DELAY` and opened again, with its saved state, when it is
+    /// shown, which saves memory for pages that restore themselves from their state.
+    pub retain_when_hidden: bool,
 }
+
+/// How long a hidden web view that doesn't keep its page waits before closing it, so that
+/// switching tabs quickly doesn't reload it.
+pub const WEBVIEW_RELEASE_DELAY: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl WebviewOptions {
     pub fn validate(&self) -> Result<()> {
@@ -328,6 +336,7 @@ mod tests {
             entry: "index.html".into(),
             enable_scripts: false,
             allowed_origins: Vec::new(),
+            retain_when_hidden: true,
         }
     }
 

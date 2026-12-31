@@ -578,6 +578,10 @@ impl Settings for BrowserSettings {
 }
 
 struct WebviewMode {
+    options: WebviewOptions,
+    /// Whether the page was closed while hidden, to be opened again when shown.
+    released: bool,
+    release_task: Task<()>,
     title: SharedString,
     icon: IconName,
     state: Option<serde_json::Value>,
@@ -1028,6 +1032,9 @@ impl BrowserView {
         }
         this.url = url.into();
         this.webview = Some(WebviewMode {
+            options,
+            released: false,
+            release_task: Task::ready(()),
             title,
             icon,
             state,
@@ -1060,6 +1067,77 @@ impl BrowserView {
 
     pub fn is_webview(&self) -> bool {
         self.webview.is_some()
+    }
+
+    /// Closes a hidden web view's page after a while, if its owner doesn't keep it.
+    fn schedule_webview_release(&mut self, cx: &mut Context<Self>) {
+        let Some(webview) = self.webview.as_mut() else {
+            return;
+        };
+        if webview.options.retain_when_hidden {
+            return;
+        }
+        webview.release_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WEBVIEW_RELEASE_DELAY).await;
+            this.update(cx, |this, cx| {
+                if this.shown {
+                    return;
+                }
+                if let Some(webview) = this.webview.as_mut() {
+                    webview.released = true;
+                    this.engine = None;
+                    this.content_bounds = None;
+                    this.loading = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+    }
+
+    /// Opens a released web view's page again, at the page it was on, with its saved state.
+    fn restore_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(webview) = self.webview.as_mut() else {
+            return;
+        };
+        webview.release_task = Task::ready(());
+        if !webview.released {
+            return;
+        }
+        webview.released = false;
+        let bootstrap = WebviewBootstrap {
+            state: webview.state.clone(),
+            theme: webview::theme(cx),
+        };
+        webview.theme = bootstrap.theme.clone();
+        let Some(provider) = cx
+            .try_global::<GlobalEngineProvider>()
+            .map(|provider| provider.0.clone())
+        else {
+            return;
+        };
+        let options = webview.options.clone();
+        let (channels, streams) = engine_channels();
+        match provider.create_webview(channels, &options, &bootstrap, window, cx) {
+            Ok(mut engine) => {
+                if self.zoom != 1. {
+                    engine.set_zoom(self.zoom);
+                }
+                engine.set_dark_mode(self.dark_mode);
+                engine.navigate(&self.url);
+                self.engine = Some(engine);
+                let (event_task, request_task) = Self::listen(streams, window, cx);
+                self._event_task = event_task;
+                self._request_task = request_task;
+            }
+            Err(error) => {
+                log::error!(
+                    "could not reopen a web view for {}: {error:#}",
+                    options.owner
+                );
+                self.engine_error = Some(format!("{error:#}").into());
+            }
+        }
     }
 
     fn update_webview_theme(&mut self, cx: &mut Context<Self>) {
@@ -2056,6 +2134,9 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.shown {
+            self.restore_webview(window, cx);
+        }
         let Some(engine) = self.engine.as_mut() else {
             return;
         };
@@ -2885,6 +2966,7 @@ impl Item for BrowserView {
     fn deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.answer_script_dialog(false, window, cx);
         self.hide();
+        self.schedule_webview_release(cx);
     }
 
     fn as_searchable(
@@ -4048,6 +4130,7 @@ mod tests {
                         entry: "index.html".into(),
                         enable_scripts: true,
                         allowed_origins: Vec::new(),
+                        retain_when_hidden: false,
                     },
                     "Preview".into(),
                     IconName::Eye,
@@ -4106,6 +4189,25 @@ mod tests {
             take_calls(&log),
             [r#"evaluate Page window.__cheetahWebview?.receive({"html":"<p>hi</p>"});"#]
         );
+
+        open_page("example.com", &workspace, cx);
+        cx.executor()
+            .advance_clock(WEBVIEW_RELEASE_DELAY + Duration::from_secs(1));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.engine.is_none(), "a hidden web view closes its page")
+        });
+        take_calls(&log);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&view, true, true, window, cx);
+        });
+        cx.run_until_parked();
+        let calls = take_calls(&log);
+        assert!(
+            calls.contains(&r#"webview builtin-test state {"scroll":9}"#.to_string()),
+            "it opens again with the state its page saved: {calls:?}"
+        );
+        assert!(calls.contains(&"navigate cheetah-webview://builtin-test/index.html".to_string()));
     }
 
     #[gpui::test]
