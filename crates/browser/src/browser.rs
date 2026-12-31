@@ -4129,6 +4129,7 @@ mod tests {
                         root: PathBuf::from("/site"),
                         entry: "index.html".into(),
                         enable_scripts: true,
+                        embedded_files: &[],
                         allowed_origins: Vec::new(),
                         retain_when_hidden: false,
                     },

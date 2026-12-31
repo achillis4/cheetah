@@ -20,6 +20,9 @@ use settings::Settings as _;
 /// The scheme web view pages are served from.
 pub const WEBVIEW_SCHEME: &str = "cheetah-webview";
 
+/// Where a web view's embedded files are served, ahead of its folder.
+pub const EMBEDDED_PREFIX: &str = "__cheetah/";
+
 const BRIDGE_SCRIPT: &str = include_str!("webview_bridge.js");
 
 /// What a web view shows and what it may do.
@@ -32,8 +35,12 @@ pub struct WebviewOptions {
     pub root: PathBuf,
     /// The page first shown, relative to `root`.
     pub entry: String,
-    /// Whether the pages may run scripts from `root`.
+    /// Whether files from `root` may run as scripts. Leave it off when `root` holds content
+    /// rather than the owner's code, such as the folder of a document being previewed.
     pub enable_scripts: bool,
+    /// The owner's own files, built into Cheetah and served under `/__cheetah/` ahead of
+    /// `root`, by their path there. They may always run as scripts.
+    pub embedded_files: &'static [(&'static str, &'static str)],
     /// Origins, such as `https://cdn.example.com`, that pages may also load from. Every other
     /// network load is refused.
     pub allowed_origins: Vec<String>,
@@ -79,17 +86,25 @@ impl WebviewOptions {
     }
 
     /// The policy sent with every file: the web view's own files, data URLs for images and
-    /// fonts, inline styles, and the allowed origins. Scripts only when enabled.
+    /// fonts, inline styles, and the allowed origins. Scripts from the embedded files, and from
+    /// the folder and the allowed origins only when enabled.
     pub fn content_security_policy(&self) -> String {
         let origins = self
             .allowed_origins
             .iter()
             .map(|origin| format!(" {}", origin.trim_end_matches('/')))
             .collect::<String>();
-        let scripts = if self.enable_scripts {
-            format!("'self'{origins}")
-        } else {
+        let mut scripts = Vec::new();
+        if !self.embedded_files.is_empty() {
+            scripts.push(self.url(EMBEDDED_PREFIX));
+        }
+        if self.enable_scripts {
+            scripts.push(format!("'self'{origins}"));
+        }
+        let scripts = if scripts.is_empty() {
             "'none'".to_string()
+        } else {
+            scripts.join(" ")
         };
         format!(
             "default-src 'none'; img-src 'self' data:{origins}; media-src 'self'{origins}; \
@@ -121,6 +136,15 @@ impl WebviewOptions {
             }
         }
         anyhow::ensure!(relative.file_name().is_some(), "the address names no file");
+        if let Ok(embedded) = relative.strip_prefix(EMBEDDED_PREFIX.trim_end_matches('/')) {
+            let path = embedded.to_string_lossy();
+            let (_, contents) = self
+                .embedded_files
+                .iter()
+                .find(|(name, _)| *name == path)
+                .with_context(|| format!("no built-in file {path:?}"))?;
+            return Ok((contents.as_bytes().to_vec(), mime_type(embedded)));
+        }
         let root = fs::canonicalize(&self.root)
             .with_context(|| format!("the web view's folder {:?} is missing", self.root))?;
         let file = fs::canonicalize(root.join(&relative))
@@ -335,6 +359,7 @@ mod tests {
             root: root.to_path_buf(),
             entry: "index.html".into(),
             enable_scripts: false,
+            embedded_files: &[("preview.js", "1"), ("style.css", "body {}")],
             allowed_origins: Vec::new(),
             retain_when_hidden: true,
         }
@@ -365,6 +390,18 @@ mod tests {
                 .read_file("cheetah-webview://builtin-test/assets/app%20file.js?v=2")
                 .is_ok()
         );
+        let (contents, mime) = options
+            .read_file("cheetah-webview://builtin-test/__cheetah/style.css")
+            .unwrap();
+        assert_eq!(
+            (contents.as_slice(), mime),
+            (b"body {}".as_slice(), "text/css; charset=utf-8")
+        );
+        assert!(
+            options
+                .read_file("cheetah-webview://builtin-test/__cheetah/missing.js")
+                .is_err()
+        );
         for refused in [
             "cheetah-webview://builtin-test/../secret.txt",
             "cheetah-webview://builtin-test/assets/%2e%2e/%2e%2e/secret.txt",
@@ -381,6 +418,12 @@ mod tests {
     #[test]
     fn test_content_security_policy() {
         let mut options = options(Path::new("/site"));
+        assert!(
+            options
+                .content_security_policy()
+                .contains("script-src cheetah-webview://builtin-test/__cheetah/;")
+        );
+        options.embedded_files = &[];
         assert!(
             options
                 .content_security_policy()
