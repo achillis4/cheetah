@@ -7,12 +7,12 @@
   // - "light": Use the theme indicated by the "light" field
   // - "dark": Use the theme indicated by the "dark" field
   "theme": {
-    "mode": "system",
+    "mode": "dark",
     "light": "Cheetah Light",
     "dark": "Cheetah Dark",
   },
   "icon_theme": {
-    "mode": "system",
+    "mode": "dark",
     "light": "Symbols Light",
     "dark": "Symbols Dark",
   },
