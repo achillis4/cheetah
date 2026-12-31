@@ -1316,6 +1316,7 @@ dependencies = [
  "anyhow",
  "block2 0.6.2",
  "browser",
+ "collections",
  "core-foundation",
  "futures",
  "gpui",

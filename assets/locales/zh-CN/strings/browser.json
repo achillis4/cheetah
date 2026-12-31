@@ -1,3 +1,6 @@
 {
-  "Reload When Files Change": "文件更改时重新加载"
+  "An agent is using this page, in storage apart from your logins.": "智能体正在使用此页面，其存储与你的登录信息分开。",
+  "Reload When Files Change": "文件更改时重新加载",
+  "Stop the agent from using this page.": "让智能体停止使用此页面。",
+  "Take Over": "接管"
 }

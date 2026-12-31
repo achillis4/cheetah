@@ -547,6 +547,18 @@ pub trait BrowserEngineProvider {
     ) -> Result<Box<dyn BrowserEngine>> {
         anyhow::bail!("The {} engine can't show web views.", self.name())
     }
+    /// An engine whose cookies and storage are kept in memory, apart from other tabs, and
+    /// shared only with engines of the same `partition`. Agents' tabs use these, so that agents
+    /// never act with the user's logins.
+    fn create_private(
+        &self,
+        _channels: EngineChannels,
+        _partition: &str,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Result<Box<dyn BrowserEngine>> {
+        anyhow::bail!("The {} engine can't open private pages.", self.name())
+    }
 }
 
 #[derive(Clone, Debug, RegisterSetting)]
@@ -803,13 +815,22 @@ fn open_requested_page(
     cx: &mut Context<Workspace>,
 ) {
     let weak_workspace = cx.weak_entity();
+    // An agent's tab opens its pages as the agent's too, in the same storage.
+    let agent = opener.read(cx).agent.clone();
     let (view, background) = match request {
         BrowserRequest::NewPage { page, background } => (
-            cx.new(|cx| BrowserView::for_page(page, weak_workspace, window, cx)),
+            cx.new(|cx| {
+                let mut view = BrowserView::for_page(page, weak_workspace, window, cx);
+                view.agent = agent;
+                view
+            }),
             background,
         ),
         BrowserRequest::OpenInNewTab { url, background } => (
-            cx.new(|cx| BrowserView::new(Some(url), weak_workspace, window, cx)),
+            cx.new(|cx| match agent {
+                Some(chat) => BrowserView::for_agent(Some(url), chat, weak_workspace, window, cx),
+                None => BrowserView::new(Some(url), weak_workspace, window, cx),
+            }),
             background,
         ),
         BrowserRequest::Alert { .. }
@@ -972,6 +993,8 @@ pub struct BrowserView {
     pending_reload: Task<()>,
     /// Set for a web view: a page from its owner's files instead of a browsing tab.
     webview: Option<WebviewMode>,
+    /// The chat whose agent drives this tab, in storage apart from the user's.
+    agent: Option<SharedString>,
     /// A restored tab's address, loaded when the tab is first shown so that restoring many
     /// tabs doesn't start a page process for each.
     deferred_url: Option<String>,
@@ -987,12 +1010,69 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (engine, streams) = Self::start_engine(window, cx);
+        let (engine, streams) = Self::start_engine(None, window, cx);
         let mut this = Self::with_engine(engine, streams, workspace, window, cx);
         if let Some(url) = url {
             this.navigate(&url, window, cx);
         }
         this
+    }
+
+    /// A tab for the agent of `chat`, whose cookies and storage are kept in memory, shared with
+    /// the chat's other tabs and apart from the user's logins.
+    pub fn for_agent(
+        url: Option<String>,
+        chat: SharedString,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (engine, streams) = Self::start_engine(Some(&chat), window, cx);
+        let mut this = Self::with_engine(engine, streams, workspace, window, cx);
+        this.agent = Some(chat);
+        if let Some(url) = url {
+            this.navigate(&url, window, cx);
+        }
+        this
+    }
+
+    /// The chat whose agent drives this tab.
+    pub fn agent_chat(&self) -> Option<&SharedString> {
+        self.agent.as_ref()
+    }
+
+    /// Takes the tab from its agent, which no longer sees it. It keeps its private storage.
+    pub fn take_over(&mut self, cx: &mut Context<Self>) {
+        if self.agent.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn history_back(&mut self) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.go_back();
+        }
+    }
+
+    pub fn history_forward(&mut self) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.go_forward();
+        }
+    }
+
+    pub fn reload_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload(&Reload, window, cx);
+    }
+
+    /// Runs `script` in the page's main frame, in a world of its own apart from the page's
+    /// scripts, as the body of an async function, and answers with what it returns.
+    pub fn evaluate_isolated(&mut self, script: &str) -> Option<ScriptResult> {
+        let engine = self.engine.as_mut()?;
+        Some(engine.evaluate(script, ScriptWorld::Isolated))
     }
 
     /// A web view showing `options.entry` from its owner's folder. `state` is what its page
@@ -1269,6 +1349,7 @@ impl BrowserView {
             auto_reload: None,
             pending_reload: Task::ready(()),
             webview: None,
+            agent: None,
             deferred_url: None,
             _event_task: event_task,
             _request_task: request_task,
@@ -1276,7 +1357,9 @@ impl BrowserView {
         }
     }
 
+    /// Starts an engine, in the storage of `agent`'s chat if it is given.
     fn start_engine(
+        agent: Option<&SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Result<Box<dyn BrowserEngine>, SharedString>, EngineStreams) {
@@ -1284,7 +1367,13 @@ impl BrowserView {
         let engine = match cx.try_global::<GlobalEngineProvider>() {
             Some(provider) => {
                 let provider = provider.0.clone();
-                provider.create(channels, window, cx).map_err(|error| {
+                let engine = match agent {
+                    Some(chat) => {
+                        provider.create_private(channels, &format!("agent:{chat}"), window, cx)
+                    }
+                    None => provider.create(channels, window, cx),
+                };
+                engine.map_err(|error| {
                     log::error!("could not start the {} engine: {error:#}", provider.name());
                     SharedString::from(format!("{error:#}"))
                 })
@@ -1357,7 +1446,7 @@ impl BrowserView {
         {
             return false;
         }
-        let (engine, streams) = Self::start_engine(window, cx);
+        let (engine, streams) = Self::start_engine(self.agent.as_ref(), window, cx);
         (self.engine, self.engine_error) = match engine {
             Ok(engine) => (Some(engine), None),
             Err(error) => (None, Some(error)),
@@ -2202,6 +2291,36 @@ impl BrowserView {
             .map_or(position, |bounds| position - bounds.origin)
     }
 
+    fn render_agent_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .w_full()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .bg(cx.theme().colors().element_background)
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                Icon::new(IconName::Sparkle)
+                    .size(IconSize::Small)
+                    .color(Color::Accent),
+            )
+            .child(
+                Label::new(t!(
+                    "An agent is using this page, in storage apart from your logins."
+                ))
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new("browser-take-over", t!("Take Over"))
+                    .label_size(LabelSize::Small)
+                    .tooltip(Tooltip::text(t!("Stop the agent from using this page.")))
+                    .on_click(cx.listener(|this, _, _, cx| this.take_over(cx))),
+            )
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let reload = if self.loading {
             IconButton::new("browser-stop", IconName::Close).tooltip(Tooltip::text(t!("Stop")))
@@ -2470,6 +2589,9 @@ impl Render for BrowserView {
             .children(self.render_find_bar(cx))
             .when(self.webview.is_none(), |this| {
                 this.child(div().h(px(2.)).w_full().children(progress))
+            })
+            .when(self.agent.is_some(), |this| {
+                this.child(self.render_agent_banner(cx))
             })
             .child(
                 div()
@@ -2829,9 +2951,9 @@ impl SerializableItem for BrowserView {
         _closing: bool,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
-        // Developer tools belong to their page and close with it, and a web view's owner
-        // recreates it.
-        if self.is_dev_tools || self.webview.is_some() {
+        // Developer tools belong to their page and close with it, a web view's owner recreates
+        // it, and an agent's tab belongs to a run that is over.
+        if self.is_dev_tools || self.webview.is_some() || self.agent.is_some() {
             return None;
         }
         let workspace_id = workspace.database_id()?;
@@ -2932,8 +3054,17 @@ impl Item for BrowserView {
         let label = Label::new(self.tab_content_text(0, cx))
             .single_line()
             .color(params.text_color());
+        let agent_marker = self.agent.is_some().then(|| {
+            Icon::new(IconName::Sparkle)
+                .size(IconSize::XSmall)
+                .color(Color::Accent)
+        });
         let Some(favicon) = self.favicon.clone() else {
-            return label.into_any_element();
+            return h_flex()
+                .gap_1()
+                .child(label)
+                .children(agent_marker)
+                .into_any_element();
         };
         // Drawn here rather than as the tab's icon, which only takes Cheetah's own icons. The
         // slot matches the one panes give tab icons.
@@ -2953,6 +3084,7 @@ impl Item for BrowserView {
                     })),
             )
             .child(label)
+            .children(agent_marker)
             .into_any_element()
     }
 
@@ -3146,6 +3278,20 @@ mod tests {
             log.requests = Some(channels.requests);
             log.stopped = false;
             drop(log);
+            Ok(Box::new(FakeEngine(self.0.clone())))
+        }
+
+        fn create_private(
+            &self,
+            channels: EngineChannels,
+            partition: &str,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Result<Box<dyn BrowserEngine>> {
+            let mut log = self.0.borrow_mut();
+            log.calls.push(format!("private {partition}"));
+            log.events = Some(channels.events);
+            log.requests = Some(channels.requests);
             Ok(Box::new(FakeEngine(self.0.clone())))
         }
 
@@ -3725,6 +3871,57 @@ mod tests {
         view.update_in(cx, |view, window, cx| view.reload(&Reload, window, cx));
         assert_eq!(take_calls(&log), ["reload"]);
         view.read_with(cx, |view, _| assert!(view.crash.is_none()));
+    }
+
+    #[gpui::test]
+    async fn test_agents_tabs_keep_their_storage_apart(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = workspace.update_in(cx, |workspace, window, cx| {
+            let weak_workspace = cx.weak_entity();
+            let view = cx.new(|cx| {
+                BrowserView::for_agent(
+                    Some("http://localhost:3000".into()),
+                    "chat-1".into(),
+                    weak_workspace,
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        });
+        cx.run_until_parked();
+        let calls = take_calls(&log);
+        assert_eq!(calls[0], "private agent:chat-1");
+        assert!(
+            calls.contains(&"navigate http://localhost:3000".to_string()),
+            "{calls:?}"
+        );
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.agent_chat().map(|chat| chat.as_ref()), Some("chat-1"))
+        });
+
+        // Its links open as the agent's tabs too.
+        let requests = log.borrow().requests.clone().unwrap();
+        requests
+            .unbounded_send(BrowserRequest::OpenInNewTab {
+                url: "http://localhost:3000/next".into(),
+                background: true,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(take_calls(&log)[0], "private agent:chat-1");
+        let agent_tabs = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .items_of_type::<BrowserView>(cx)
+                .filter(|view| view.read(cx).agent_chat().is_some())
+                .count()
+        });
+        assert_eq!(agent_tabs, 2);
+
+        view.update(cx, |view, cx| view.take_over(cx));
+        view.read_with(cx, |view, _| assert_eq!(view.agent_chat(), None));
     }
 
     #[gpui::test]

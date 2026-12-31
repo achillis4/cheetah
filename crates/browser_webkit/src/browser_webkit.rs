@@ -15,10 +15,18 @@ use browser::{WebviewBootstrap, WebviewOptions};
 use gpui::{App, Window};
 
 pub fn init(cx: &mut App) {
-    browser::set_engine_provider(WebKitProvider, cx);
+    browser::set_engine_provider(WebKitProvider::default(), cx);
 }
 
-struct WebKitProvider;
+#[derive(Default)]
+struct WebKitProvider {
+    /// The in-memory data stores of private pages, by partition, kept while Cheetah runs so
+    /// that a partition's pages share them.
+    #[cfg(target_os = "macos")]
+    private_stores: std::cell::RefCell<
+        collections::HashMap<String, objc2::rc::Retained<objc2_web_kit::WKWebsiteDataStore>>,
+    >,
+}
 
 impl BrowserEngineProvider for WebKitProvider {
     fn name(&self) -> &'static str {
@@ -55,6 +63,35 @@ impl BrowserEngineProvider for WebKitProvider {
             channels, options, bootstrap, window, cx,
         )?))
     }
+
+    #[cfg(target_os = "macos")]
+    fn create_private(
+        &self,
+        channels: EngineChannels,
+        partition: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Box<dyn BrowserEngine>> {
+        let store = self
+            .private_stores
+            .borrow_mut()
+            .entry(partition.to_string())
+            .or_insert_with(|| {
+                // SAFETY: a class method, on the main thread that every engine is made on.
+                unsafe {
+                    objc2_web_kit::WKWebsiteDataStore::nonPersistentDataStore(
+                        objc2::MainThreadMarker::new_unchecked(),
+                    )
+                }
+            })
+            .clone();
+        Ok(Box::new(macos::WebKitEngine::new_with_store(
+            channels,
+            Some(&store),
+            window,
+            cx,
+        )?))
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -87,7 +124,7 @@ mod macos {
         NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSRect, NSString, NSURL,
         NSURLRequest,
     };
-    use objc2_web_kit::{WKContentWorld, WKWebView, WKWebViewConfiguration};
+    use objc2_web_kit::{WKContentWorld, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 
     use crate::delegate::PageDelegate;
 
@@ -262,6 +299,16 @@ mod macos {
 
     impl WebKitEngine {
         pub fn new(channels: EngineChannels, window: &mut Window, cx: &mut App) -> Result<Self> {
+            Self::new_with_store(channels, None, window, cx)
+        }
+
+        /// A page in `store`, or in the default store, which keeps the user's logins.
+        pub fn new_with_store(
+            channels: EngineChannels,
+            store: Option<&WKWebsiteDataStore>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Result<Self> {
             anyhow::ensure!(
                 supported(),
                 "The browser needs macOS {} or later.",
@@ -283,6 +330,9 @@ mod macos {
                 configuration
                     .preferences()
                     .setElementFullscreenEnabled(true);
+                if let Some(store) = store {
+                    configuration.setWebsiteDataStore(store);
+                }
                 configuration
             };
             Ok(Self::build(
