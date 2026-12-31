@@ -35,7 +35,8 @@ use theme::{SystemAppearance, Theme, ThemeRegistry};
 use theme_settings::ThemeSettings;
 use ui::utils::WithRemSize;
 use ui::{
-    ContextMenu, LinkPreview, ScrollAxes, Scrollbars, WithScrollbar, prelude::*, right_click_menu,
+    ContextMenu, LinkPreview, ScrollAxes, Scrollbars, Tooltip, WithScrollbar, prelude::*,
+    right_click_menu,
 };
 use util::{
     ResultExt,
@@ -1869,7 +1870,7 @@ impl Item for MarkdownPreviewView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Vec<(SharedString, Box<dyn Action>)> {
-        vec![(t!("Show Source"), Box::new(CloseAndReturnToEditor))]
+        vec![(t!("Edit Source"), Box::new(CloseAndReturnToEditor))]
     }
 
     fn added_to_workspace(
@@ -2465,6 +2466,66 @@ mod persistence {
                 FROM markdown_previews
                 WHERE item_id = ? AND workspace_id = ?
             }
+        }
+    }
+}
+
+/// The pencil button in a Markdown preview's toolbar, in the place where the editor shows its
+/// button for opening the preview, so either view switches to the other from the same spot.
+#[derive(Default)]
+pub struct MarkdownPreviewToolbar {
+    preview: Option<Entity<MarkdownPreviewView>>,
+}
+
+impl MarkdownPreviewToolbar {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Render for MarkdownPreviewToolbar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(preview) = self.preview.clone() else {
+            return div().into_any_element();
+        };
+        IconButton::new("markdown-preview-edit-source", IconName::Pencil)
+            .icon_size(IconSize::Small)
+            .style(ButtonStyle::Subtle)
+            .tooltip({
+                let focus_handle = preview.read(cx).focus_handle.clone();
+                move |_, cx| {
+                    Tooltip::for_action_in(
+                        t!("Edit Source"),
+                        &CloseAndReturnToEditor,
+                        &focus_handle,
+                        cx,
+                    )
+                }
+            })
+            .on_click(move |_, window, cx| {
+                preview.update(cx, |preview, cx| {
+                    preview.close_and_return_to_editor(&CloseAndReturnToEditor, window, cx)
+                });
+            })
+            .into_any_element()
+    }
+}
+
+impl EventEmitter<workspace::ToolbarItemEvent> for MarkdownPreviewToolbar {}
+
+impl workspace::ToolbarItemView for MarkdownPreviewToolbar {
+    fn set_active_pane_item(
+        &mut self,
+        active_pane_item: Option<&dyn ItemHandle>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> workspace::ToolbarItemLocation {
+        self.preview = active_pane_item.and_then(|item| item.downcast::<MarkdownPreviewView>());
+        cx.notify();
+        if self.preview.is_some() {
+            workspace::ToolbarItemLocation::PrimaryRight
+        } else {
+            workspace::ToolbarItemLocation::Hidden
         }
     }
 }
@@ -3615,7 +3676,7 @@ mod tests {
             });
         });
         click_tab_menu_target(cx, "TAB-1", MouseButton::Right, 1);
-        click_tab_menu_target(cx, "MENU_ITEM-Show Source", MouseButton::Left, 1);
+        click_tab_menu_target(cx, "MENU_ITEM-Edit Source", MouseButton::Left, 1);
         cx.run_until_parked();
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
         assert_no_markdown_preview_items(cx, &multi_workspace);
@@ -3787,6 +3848,53 @@ mod tests {
 
         assert_editor_is_active_and_focused(cx, &multi_workspace, &editor);
         assert_no_markdown_preview_items(cx, &multi_workspace);
+    }
+
+    #[gpui::test]
+    async fn preview_toolbar_shows_only_for_previews(cx: &mut TestAppContext) {
+        let (project, workspace, multi_workspace) =
+            markdown_workspace(cx, json!({ "note.md": "# Note\n" }), false).await;
+
+        let editor = open_project_file(cx, &project, &multi_workspace, "note.md", None, true).await;
+        let toolbar = cx.new(|_| super::MarkdownPreviewToolbar::new());
+        let location_for = |item: &dyn ItemHandle, cx: &mut TestAppContext| {
+            multi_workspace
+                .update(cx, |_, window, cx| {
+                    toolbar.update(cx, |toolbar, cx| {
+                        workspace::ToolbarItemView::set_active_pane_item(
+                            toolbar,
+                            Some(item),
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .unwrap()
+        };
+        assert_eq!(
+            location_for(editor.as_ref(), cx),
+            workspace::ToolbarItemLocation::Hidden
+        );
+
+        multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let project_path = test_project_path(&project, "note.md", cx);
+                    MarkdownPreviewView::open_for_project_path(project_path, workspace, window, cx);
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let preview = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .active_item_as::<MarkdownPreviewView>(cx)
+                .unwrap()
+        });
+        assert_eq!(
+            location_for(&preview, cx),
+            workspace::ToolbarItemLocation::PrimaryRight
+        );
     }
 
     #[gpui::test]
