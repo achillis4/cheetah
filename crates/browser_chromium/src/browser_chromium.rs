@@ -25,8 +25,8 @@ use futures::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, StreamExt as _, channel::mpsc,
 };
 use gpui::{
-    App, AppContext as _, Bounds, MouseButton, NavigationDirection, Pixels, SurfaceFrame,
-    SurfaceId, Task, Window,
+    App, AppContext as _, Bounds, CursorStyle, MouseButton, NavigationDirection, Pixels,
+    SurfaceFrame, SurfaceId, Task, Window,
 };
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +116,12 @@ enum HostEvent {
         surface: i32,
         width: u32,
         height: u32,
+    },
+    Cursor {
+        cursor: String,
+    },
+    Tooltip {
+        text: String,
     },
     Crashed {
         reason: String,
@@ -253,6 +259,32 @@ fn read_frame(
     SurfaceFrame::new(surface_id, width, height, bytes)
 }
 
+fn cursor_style(name: &str) -> CursorStyle {
+    match name {
+        "pointer" => CursorStyle::PointingHand,
+        "text" => CursorStyle::IBeam,
+        "vertical-text" => CursorStyle::IBeamCursorForVerticalLayout,
+        "crosshair" => CursorStyle::Crosshair,
+        "grab" => CursorStyle::OpenHand,
+        "grabbing" => CursorStyle::ClosedHand,
+        "e-resize" => CursorStyle::ResizeRight,
+        "w-resize" => CursorStyle::ResizeLeft,
+        "n-resize" => CursorStyle::ResizeUp,
+        "s-resize" => CursorStyle::ResizeDown,
+        "ew-resize" => CursorStyle::ResizeLeftRight,
+        "ns-resize" => CursorStyle::ResizeUpDown,
+        "nwse-resize" => CursorStyle::ResizeUpLeftDownRight,
+        "nesw-resize" => CursorStyle::ResizeUpRightDownLeft,
+        "col-resize" => CursorStyle::ResizeColumn,
+        "row-resize" => CursorStyle::ResizeRow,
+        "not-allowed" => CursorStyle::OperationNotAllowed,
+        "copy" => CursorStyle::DragCopy,
+        "alias" => CursorStyle::DragLink,
+        "context-menu" => CursorStyle::ContextualMenu,
+        _ => CursorStyle::Arrow,
+    }
+}
+
 async fn read_events(
     host_process: u32,
     stdout: impl AsyncBufRead + Unpin,
@@ -280,6 +312,8 @@ async fn read_events(
             HostEvent::Crashed { reason } => BrowserEvent::Crashed(reason),
             HostEvent::Title { title } => BrowserEvent::TitleChanged(title),
             HostEvent::Url { url } => BrowserEvent::UrlChanged(url),
+            HostEvent::Cursor { cursor } => BrowserEvent::CursorChanged(cursor_style(&cursor)),
+            HostEvent::Tooltip { text } => BrowserEvent::TooltipChanged(text),
             HostEvent::Loading { loading } => BrowserEvent::LoadingChanged(loading),
             HostEvent::History {
                 can_go_back,
@@ -534,6 +568,41 @@ mod tests {
                 height: 20
             }
         ));
+    }
+
+    #[test]
+    fn test_pages_choose_the_pointer_and_tooltip() {
+        let (events, mut received) = mpsc::unbounded();
+        let tabs = Tabs::default();
+        tabs.lock().unwrap().insert(
+            1,
+            TabChannel {
+                events,
+                surface_id: SurfaceId::new(),
+                latest_frame: LatestFrame::default(),
+            },
+        );
+        let output = concat!(
+            r#"{"tab":1,"type":"cursor","cursor":"pointer"}"#,
+            "\n",
+            r#"{"tab":1,"type":"cursor","cursor":"zoom-in"}"#,
+            "\n",
+            r#"{"tab":1,"type":"tooltip","text":"More"}"#,
+            "\n",
+        );
+        smol::block_on(read_events(
+            0,
+            output.as_bytes(),
+            tabs,
+            Arc::new(AtomicBool::new(true)),
+        ));
+        let mut next = || received.try_recv().unwrap();
+        assert_eq!(
+            next(),
+            BrowserEvent::CursorChanged(CursorStyle::PointingHand)
+        );
+        assert_eq!(next(), BrowserEvent::CursorChanged(CursorStyle::Arrow));
+        assert_eq!(next(), BrowserEvent::TooltipChanged("More".into()));
     }
 
     #[test]

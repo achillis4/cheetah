@@ -16,8 +16,8 @@ use anyhow::Result;
 use editor::Editor;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
-    Action, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
-    HitboxBehavior, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
+    Action, App, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable,
+    Global, HitboxBehavior, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollWheelEvent, Subscription, Task,
     Window, actions, canvas,
 };
@@ -73,6 +73,10 @@ pub enum BrowserEvent {
     Crashed(String),
     /// The page took keyboard focus, as a native view does when clicked.
     PageFocused,
+    /// The mouse pointer the page of a frames-mode engine asks for.
+    CursorChanged(CursorStyle),
+    /// The tooltip of what is under the mouse in a frames-mode engine, or nothing.
+    TooltipChanged(String),
 }
 
 /// Input for frames-mode engines. Positions are in logical pixels from the top left of the
@@ -233,6 +237,10 @@ pub struct BrowserView {
     can_go_back: bool,
     can_go_forward: bool,
     crash: Option<SharedString>,
+    cursor: CursorStyle,
+    tooltip: SharedString,
+    /// A new tooltip gets its own element, because one on screen keeps its text.
+    tooltip_generation: usize,
     content_bounds: Option<Bounds<Pixels>>,
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
@@ -279,6 +287,9 @@ impl BrowserView {
             can_go_back: false,
             can_go_forward: false,
             crash: None,
+            cursor: CursorStyle::default(),
+            tooltip: SharedString::default(),
+            tooltip_generation: 0,
             content_bounds: None,
             shown: false,
             _event_task: event_task,
@@ -339,6 +350,8 @@ impl BrowserView {
         self.loading = false;
         self.can_go_back = false;
         self.can_go_forward = false;
+        self.cursor = CursorStyle::default();
+        self.tooltip = SharedString::default();
         self.content_bounds = None;
         self.shown = false;
         true
@@ -395,6 +408,11 @@ impl BrowserView {
                 self.can_go_forward = can_go_forward;
             }
             BrowserEvent::FrameReady => {}
+            BrowserEvent::CursorChanged(cursor) => self.cursor = cursor,
+            BrowserEvent::TooltipChanged(tooltip) => {
+                self.tooltip = tooltip.into();
+                self.tooltip_generation += 1;
+            }
             BrowserEvent::PageFocused => window.focus(&self.focus_handle, cx),
             BrowserEvent::Crashed(reason) => {
                 self.loading = false;
@@ -618,6 +636,7 @@ impl Render for BrowserView {
                     .w_full()
                     .relative()
                     .bg(gpui::white())
+                    .cursor(self.cursor)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -653,6 +672,15 @@ impl Render for BrowserView {
                         });
                     }))
                     .child(content)
+                    .when(!self.tooltip.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .id(("browser-tooltip", self.tooltip_generation))
+                                .absolute()
+                                .inset_0()
+                                .tooltip(Tooltip::text(self.tooltip.clone())),
+                        )
+                    })
                     .when_some(
                         self.crash.clone().or(self.engine_error.clone()),
                         |this, message| {

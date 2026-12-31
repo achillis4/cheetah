@@ -125,6 +125,14 @@ enum Event {
         width: u32,
         height: u32,
     },
+    /// The CSS name of the mouse pointer the page asks for.
+    Cursor {
+        cursor: &'static str,
+    },
+    /// Empty when the mouse left the element that had one.
+    Tooltip {
+        text: String,
+    },
     Crashed {
         reason: String,
     },
@@ -1031,6 +1039,36 @@ fn repaint_page(browser: Option<&mut Browser>) {
     }
 }
 
+fn cursor_name(cursor: CursorType) -> &'static str {
+    match cursor {
+        CursorType::HAND => "pointer",
+        CursorType::IBEAM => "text",
+        CursorType::VERTICALTEXT => "vertical-text",
+        CursorType::CROSS | CursorType::CELL => "crosshair",
+        CursorType::GRAB | CursorType::MOVE => "grab",
+        CursorType::GRABBING => "grabbing",
+        CursorType::EASTRESIZE => "e-resize",
+        CursorType::WESTRESIZE => "w-resize",
+        CursorType::NORTHRESIZE => "n-resize",
+        CursorType::SOUTHRESIZE => "s-resize",
+        CursorType::EASTWESTRESIZE => "ew-resize",
+        CursorType::NORTHSOUTHRESIZE => "ns-resize",
+        CursorType::NORTHWESTRESIZE
+        | CursorType::SOUTHEASTRESIZE
+        | CursorType::NORTHWESTSOUTHEASTRESIZE => "nwse-resize",
+        CursorType::NORTHEASTRESIZE
+        | CursorType::SOUTHWESTRESIZE
+        | CursorType::NORTHEASTSOUTHWESTRESIZE => "nesw-resize",
+        CursorType::COLUMNRESIZE => "col-resize",
+        CursorType::ROWRESIZE => "row-resize",
+        CursorType::NOTALLOWED | CursorType::NODROP | CursorType::DND_NONE => "not-allowed",
+        CursorType::COPY | CursorType::DND_COPY => "copy",
+        CursorType::ALIAS | CursorType::DND_LINK => "alias",
+        CursorType::CONTEXTMENU => "context-menu",
+        _ => "default",
+    }
+}
+
 wrap_display_handler! {
     struct HostDisplayHandler {
         tab: u64,
@@ -1060,6 +1098,36 @@ wrap_display_handler! {
                     },
                 );
             }
+        }
+
+        fn on_cursor_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            _cursor: ::std::os::raw::c_ulong,
+            cursor: CursorType,
+            _custom_cursor: Option<&CursorInfo>,
+        ) -> ::std::os::raw::c_int {
+            send(
+                self.tab,
+                &Event::Cursor {
+                    cursor: cursor_name(cursor),
+                },
+            );
+            1
+        }
+
+        fn on_tooltip(
+            &self,
+            _browser: Option<&mut Browser>,
+            text: Option<&mut CefString>,
+        ) -> ::std::os::raw::c_int {
+            send(
+                self.tab,
+                &Event::Tooltip {
+                    text: text.map(|text| text.to_string()).unwrap_or_default(),
+                },
+            );
+            1
         }
     }
 }
