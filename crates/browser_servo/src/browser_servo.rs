@@ -153,6 +153,12 @@ struct ServoEngine {
     latest_frame: Arc<Mutex<Option<FrameInfo>>>,
     #[cfg(target_os = "macos")]
     drawn_frame: Option<(FrameInfo, core_video::pixel_buffer::CVPixelBuffer)>,
+    /// Frames are copied into these in turn. Allocating an IOSurface for every frame grew
+    /// Cheetah's memory by gigabytes before they were released.
+    #[cfg(target_os = "macos")]
+    pixel_buffers: Vec<core_video::pixel_buffer::CVPixelBuffer>,
+    #[cfg(target_os = "macos")]
+    next_pixel_buffer: usize,
 }
 
 impl ServoEngine {
@@ -212,6 +218,10 @@ impl ServoEngine {
             latest_frame,
             #[cfg(target_os = "macos")]
             drawn_frame: None,
+            #[cfg(target_os = "macos")]
+            pixel_buffers: Vec::new(),
+            #[cfg(target_os = "macos")]
+            next_pixel_buffer: 0,
         })
     }
 
@@ -222,7 +232,7 @@ impl ServoEngine {
     }
 
     #[cfg(target_os = "macos")]
-    fn read_frame(&self, frame: FrameInfo) -> Result<core_video::pixel_buffer::CVPixelBuffer> {
+    fn read_frame(&mut self, frame: FrameInfo) -> Result<core_video::pixel_buffer::CVPixelBuffer> {
         use core_foundation::{
             base::{CFType, TCFType as _},
             boolean::CFBoolean,
@@ -246,8 +256,27 @@ impl ServoEngine {
                 CFBoolean::true_value().as_CFType(),
             ),
         ]);
-        let buffer = CVPixelBuffer::new(kCVPixelFormatType_32BGRA, width, height, Some(&options))
-            .map_err(|status| anyhow!("CVPixelBufferCreate failed: {status}"))?;
+        const PIXEL_BUFFER_COUNT: usize = 3;
+        let index = self.next_pixel_buffer;
+        self.next_pixel_buffer = (index + 1) % PIXEL_BUFFER_COUNT;
+        let reusable = self
+            .pixel_buffers
+            .get(index)
+            .filter(|buffer| buffer.get_width() == width && buffer.get_height() == height);
+        let buffer = match reusable {
+            Some(buffer) => buffer.clone(),
+            None => {
+                let buffer =
+                    CVPixelBuffer::new(kCVPixelFormatType_32BGRA, width, height, Some(&options))
+                        .map_err(|status| anyhow!("CVPixelBufferCreate failed: {status}"))?;
+                if index < self.pixel_buffers.len() {
+                    self.pixel_buffers[index] = buffer.clone();
+                } else {
+                    self.pixel_buffers.push(buffer.clone());
+                }
+                buffer
+            }
+        };
 
         let file = std::fs::File::open(&self.frames_path)?;
         let row_bytes = width * 4;
