@@ -1,3 +1,4 @@
+mod cheetah_v1_0_0;
 mod since_v0_0_1;
 mod since_v0_0_4;
 mod since_v0_0_6;
@@ -28,6 +29,7 @@ use wasmtime::{
     component::{Component, Linker, Resource},
 };
 
+pub use cheetah_v1_0_0::Cheetah;
 #[cfg(test)]
 pub use latest::CodeLabelSpanLiteral;
 pub use latest::{
@@ -108,10 +110,30 @@ impl Extension {
         store: &mut Store<WasmState>,
         release_channel: ReleaseChannel,
         version: Version,
+        cheetah_api_version: Option<Version>,
         component: &Component,
     ) -> Result<Self> {
         // Note: The release channel can be used to stage a new version of the extension API.
         let _ = release_channel;
+
+        if let Some(cheetah_api_version) = cheetah_api_version {
+            anyhow::ensure!(
+                (cheetah_v1_0_0::MIN_VERSION..=cheetah_v1_0_0::MAX_VERSION)
+                    .contains(&cheetah_api_version),
+                "Cheetah's extension API {cheetah_api_version} isn't supported"
+            );
+            anyhow::ensure!(
+                version >= latest::MIN_VERSION,
+                "Cheetah's extension API needs Zed's extension API {} or later",
+                latest::MIN_VERSION
+            );
+            // Zed's newest API is unreleased upstream, but it's the one Cheetah's SDK builds
+            // against, so Cheetah's extensions may use it in every release channel.
+            let (extension, cheetah) =
+                cheetah_v1_0_0::instantiate(executor, store, component).await?;
+            store.data_mut().cheetah = Some(std::sync::Arc::new(cheetah));
+            return Ok(Self::V0_8_0(extension));
+        }
 
         if version >= latest::MIN_VERSION {
             authorize_access_to_unreleased_wasm_api_version(release_channel)?;

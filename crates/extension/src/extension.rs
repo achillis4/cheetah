@@ -161,6 +161,26 @@ pub trait Extension: Send + Sync + 'static {
         locator_name: String,
         config: SpawnInTerminal,
     ) -> Result<DebugRequest>;
+
+    /// The folder the extension is installed in, which holds its `webview` folder.
+    fn installed_dir(&self) -> Option<Arc<Path>> {
+        None
+    }
+
+    /// Runs one of the manifest's `commands`, with arguments as JSON. Cheetah's API only.
+    async fn run_command(&self, _id: Arc<str>, _args: String) -> Result<()> {
+        bail!("this extension doesn't use Cheetah's API")
+    }
+
+    /// Passes on a message, as JSON, that one of the extension's web views posted.
+    async fn webview_message(&self, _webview: u32, _id: Arc<str>, _message: String) -> Result<()> {
+        Ok(())
+    }
+
+    /// Tells the extension that one of its web views closed.
+    async fn webview_closed(&self, _webview: u32, _id: Arc<str>) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub fn parse_wasm_extension_version(extension_id: &str, wasm_bytes: &[u8]) -> Result<Version> {
@@ -188,6 +208,27 @@ pub fn parse_wasm_extension_version(extension_id: &str, wasm_bytes: &[u8]) -> Re
     // By parsing the entirety of the Wasm bytes before we return, we're able to detect this problem
     // earlier as an `Err` rather than as a panic.
     version.with_context(|| format!("extension {extension_id} has no zed:api-version section"))
+}
+
+/// The version of Cheetah's own API an extension was built with, if it uses it.
+pub fn parse_cheetah_api_version(extension_id: &str, wasm_bytes: &[u8]) -> Result<Option<Version>> {
+    let mut version = None;
+    for part in wasmparser::Parser::new(0).parse_all(wasm_bytes) {
+        if let wasmparser::Payload::CustomSection(section) =
+            part.context("error parsing wasm extension")?
+            && section.name() == "cheetah:api-version"
+        {
+            version = Some(
+                parse_wasm_extension_version_custom_section(section.data()).with_context(|| {
+                    format!(
+                        "extension {extension_id} has invalid cheetah:api-version section: {:?}",
+                        section.data()
+                    )
+                })?,
+            );
+        }
+    }
+    Ok(version)
 }
 
 fn parse_wasm_extension_version_custom_section(data: &[u8]) -> Option<Version> {

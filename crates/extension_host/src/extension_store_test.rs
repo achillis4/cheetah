@@ -397,6 +397,8 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         debug_adapters: Default::default(),
                         debug_locators: Default::default(),
                         language_model_providers: BTreeMap::default(),
+                        commands: BTreeMap::default(),
+                        webview_panels: BTreeMap::default(),
                     }),
                     dev: false,
                 },
@@ -426,6 +428,8 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         debug_adapters: Default::default(),
                         debug_locators: Default::default(),
                         language_model_providers: BTreeMap::default(),
+                        commands: BTreeMap::default(),
+                        webview_panels: BTreeMap::default(),
                     }),
                     dev: false,
                 },
@@ -609,6 +613,8 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 debug_adapters: Default::default(),
                 debug_locators: Default::default(),
                 language_model_providers: BTreeMap::default(),
+                commands: BTreeMap::default(),
+                webview_panels: BTreeMap::default(),
             }),
             dev: false,
         },
@@ -1352,6 +1358,181 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
         .await
         .unwrap()
         .is_none()
+    );
+}
+
+#[derive(Default)]
+struct RecordingUiProxy {
+    calls: Arc<Mutex<Vec<String>>>,
+    extension: Arc<Mutex<Option<Arc<dyn Extension>>>>,
+}
+
+impl extension::ExtensionUiProxy for RecordingUiProxy {
+    fn register_extension_ui(&self, extension: Arc<dyn Extension>, _: &mut gpui::App) {
+        self.calls
+            .lock()
+            .push(format!("register {}", extension.manifest().id));
+        self.extension.lock().replace(extension);
+    }
+
+    fn unregister_extension_ui(&self, extension_id: Arc<str>, _: &mut gpui::App) {
+        self.calls.lock().push(format!("unregister {extension_id}"));
+    }
+
+    fn open_webview(
+        &self,
+        _: Arc<str>,
+        request: extension::WebviewRequest,
+        _: &mut gpui::App,
+    ) -> anyhow::Result<u32> {
+        self.calls.lock().push(format!(
+            "open {} {:?} panel={} scripts={}",
+            request.id, request.title, request.panel, request.enable_scripts
+        ));
+        Ok(7)
+    }
+
+    fn post_webview_message(
+        &self,
+        _: Arc<str>,
+        webview: u32,
+        message: String,
+        _: &mut gpui::App,
+    ) -> anyhow::Result<()> {
+        self.calls.lock().push(format!("post {webview} {message}"));
+        Ok(())
+    }
+
+    fn set_webview_title(
+        &self,
+        _: Arc<str>,
+        webview: u32,
+        title: String,
+        _: &mut gpui::App,
+    ) -> anyhow::Result<()> {
+        self.calls.lock().push(format!("title {webview} {title}"));
+        Ok(())
+    }
+
+    fn close_webview(&self, _: Arc<str>, webview: u32, _: &mut gpui::App) {
+        self.calls.lock().push(format!("close {webview}"));
+    }
+}
+
+#[gpui::test]
+async fn test_cheetah_extension(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let root_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let extension_dir = root_dir.join("extensions").join("test-cheetah-extension");
+    let extensions_tree = TempTree::new(json!({ "installed": {}, "work": {} }));
+    let extensions_dir = extensions_tree.path().canonicalize().unwrap();
+
+    let proxy = Arc::new(ExtensionHostProxy::new());
+    let ui = RecordingUiProxy::default();
+    let calls = ui.calls.clone();
+    let registered = ui.extension.clone();
+    proxy.register_ui_proxy(ui);
+
+    let fs = Arc::new(RealFs::new(None, cx.executor()));
+    let http_client = FakeHttpClient::with_404_response();
+    let builder_client =
+        Arc::new(ReqwestClient::user_agent("Cheetah tests").expect("Could not create HTTP client"));
+    let extension_store = cx.new(|cx| {
+        ExtensionStore::new(
+            extensions_dir,
+            Some(root_dir.join("target")),
+            proxy,
+            fs,
+            http_client,
+            builder_client,
+            NodeRuntime::unavailable(),
+            cx,
+        )
+    });
+    let mut events = cx.events(&extension_store);
+    let executor = cx.executor();
+    let _task = cx.executor().spawn(async move {
+        while let Some(event) = events.next().await {
+            if let Event::StartedReloading = event {
+                executor.advance_clock(RELOAD_DEBOUNCE_DURATION);
+            }
+        }
+    });
+
+    extension_store.update(cx, |_, cx| {
+        cx.subscribe(&extension_store, |_, _, event, _| {
+            if let Event::ExtensionFailedToLoad(id) = event {
+                panic!("extension {id} failed to load");
+            }
+        })
+        .detach();
+    });
+    extension_store
+        .update(cx, |store, cx| {
+            store.install_dev_extension(extension_dir.clone(), cx)
+        })
+        .await
+        .unwrap();
+    for _ in 0..600 {
+        if registered.lock().is_some() {
+            break;
+        }
+        cx.background_executor
+            .timer(std::time::Duration::from_millis(100))
+            .await;
+    }
+    let extension = registered
+        .lock()
+        .clone()
+        .expect("the extension's UI should be registered");
+    assert_eq!(
+        calls.lock().drain(..).collect::<Vec<_>>(),
+        ["register test-cheetah-extension"]
+    );
+
+    extension
+        .run_command("open-greeting".into(), r#""Ada""#.into())
+        .await
+        .unwrap();
+    assert_eq!(
+        calls.lock().drain(..).collect::<Vec<_>>(),
+        [
+            r#"open greeting "Greeting" panel=false scripts=true"#,
+            r#"post 7 {"hello":"Ada"}"#,
+        ]
+    );
+
+    extension
+        .webview_message(7, "greeting".into(), r#""hi""#.into())
+        .await
+        .unwrap();
+    assert_eq!(
+        calls.lock().drain(..).collect::<Vec<_>>(),
+        [
+            r#"post 7 {"echo":"hi","from":"greeting"}"#,
+            r#"title 7 Greeting: "hi""#,
+        ]
+    );
+
+    extension
+        .webview_message(7, "greeting".into(), r#""close""#.into())
+        .await
+        .unwrap();
+    assert_eq!(calls.lock().drain(..).collect::<Vec<_>>(), ["close 7"]);
+
+    let error = extension
+        .run_command("fail".into(), "null".into())
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("this command always fails"),
+        "{error:#}"
     );
 }
 
@@ -4225,6 +4406,8 @@ impl Extension for FakeExtension {
             debug_adapters: BTreeMap::default(),
             debug_locators: BTreeMap::default(),
             language_model_providers: BTreeMap::default(),
+            commands: BTreeMap::default(),
+            webview_panels: BTreeMap::default(),
         })
     }
 

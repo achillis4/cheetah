@@ -118,6 +118,12 @@ pub struct ExtensionManifest {
     pub debug_locators: BTreeMap<Arc<str>, DebugLocatorManifestEntry>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub language_model_providers: BTreeMap<Arc<str>, LanguageModelProviderManifestEntry>,
+    /// Commands for the command palette and key bindings. Cheetah's API only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commands: BTreeMap<Arc<str>, CommandManifestEntry>,
+    /// Panels that show a page from the extension's `webview` folder. Cheetah's API only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub webview_panels: BTreeMap<Arc<str>, WebviewPanelManifestEntry>,
 }
 
 impl ExtensionManifest {
@@ -301,6 +307,45 @@ pub struct LanguageModelProviderManifestEntry {
     pub icon: Option<String>,
 }
 
+/// Manifest entry for a command, which the extension runs with `run-command`.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
+pub struct CommandManifestEntry {
+    /// The name shown in the command palette.
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Manifest entry for a panel that shows a page from the extension's `webview` folder.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
+pub struct WebviewPanelManifestEntry {
+    pub title: String,
+    /// The name of one of Cheetah's icons, such as `file_text`.
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub dock: WebviewPanelDock,
+    /// The page to open, relative to the `webview` folder. Defaults to `index.html`.
+    #[serde(default)]
+    pub entry: Option<String>,
+    /// Whether the page's own scripts may run.
+    #[serde(default = "default_true")]
+    pub enable_scripts: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebviewPanelDock {
+    Left,
+    #[default]
+    Right,
+    Bottom,
+}
+
 impl ExtensionManifest {
     pub async fn load(fs: Arc<dyn Fs>, extension_dir: &Path) -> Result<Self> {
         let extension_name = extension_dir
@@ -369,6 +414,8 @@ fn manifest_from_old_manifest(
         debug_adapters: Default::default(),
         debug_locators: Default::default(),
         language_model_providers: Default::default(),
+        commands: BTreeMap::default(),
+        webview_panels: BTreeMap::default(),
     }
 }
 
@@ -401,6 +448,8 @@ mod tests {
             debug_adapters: Default::default(),
             debug_locators: Default::default(),
             language_model_providers: BTreeMap::default(),
+            commands: BTreeMap::default(),
+            webview_panels: BTreeMap::default(),
         }
     }
 
@@ -498,6 +547,39 @@ mod tests {
                 .is_ok()
         );
         assert!(manifest.allow_exec("docker", &["ps"]).is_err()); // wrong first arg
+    }
+
+    #[test]
+    fn test_deserialize_commands_and_webview_panels() {
+        let manifest: ExtensionManifest = toml::from_str(indoc::indoc! {r#"
+            id = "test-manifest"
+            name = "Test Manifest"
+            version = "0.0.1"
+            schema_version = 1
+
+            [commands.say-hello]
+            title = "Say Hello"
+
+            [webview_panels.notes]
+            title = "Notes"
+            dock = "left"
+            entry = "notes.html"
+
+            [webview_panels.plain]
+            title = "Plain"
+        "#})
+        .expect("manifest should parse");
+
+        assert_eq!(manifest.commands["say-hello"].title, "Say Hello");
+        assert_eq!(manifest.commands["say-hello"].description, None);
+        let notes = &manifest.webview_panels["notes"];
+        assert_eq!(notes.dock, WebviewPanelDock::Left);
+        assert_eq!(notes.entry.as_deref(), Some("notes.html"));
+        assert!(notes.enable_scripts);
+        assert_eq!(
+            manifest.webview_panels["plain"].dock,
+            WebviewPanelDock::Right
+        );
     }
 
     #[test]

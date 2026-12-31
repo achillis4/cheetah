@@ -62,6 +62,8 @@ pub struct WasmExtension {
     tx: UnboundedSender<ExtensionCall>,
     pub manifest: Arc<ExtensionManifest>,
     pub work_dir: Arc<Path>,
+    /// The folder the extension is installed in, once loaded from one.
+    pub installed_dir: Option<Arc<Path>>,
     #[allow(unused)]
     pub zed_api_version: Version,
     _task: Arc<Task<Result<(), gpui_tokio::JoinError>>>,
@@ -81,6 +83,50 @@ impl extension::Extension for WasmExtension {
 
     fn work_dir(&self) -> Arc<Path> {
         self.work_dir.clone()
+    }
+
+    fn installed_dir(&self) -> Option<Arc<Path>> {
+        self.installed_dir.clone()
+    }
+
+    async fn run_command(&self, id: Arc<str>, args: String) -> Result<()> {
+        self.call_cheetah(move |cheetah, store| {
+            async move {
+                cheetah
+                    .call_run_command(store, &id, &args)
+                    .await
+                    .map_err(anyhow::Error::from)?
+                    .map_err(|error| anyhow!("{error}"))
+            }
+            .boxed()
+        })
+        .await
+    }
+
+    async fn webview_message(&self, webview: u32, id: Arc<str>, message: String) -> Result<()> {
+        self.call_cheetah(move |cheetah, store| {
+            async move {
+                cheetah
+                    .call_webview_message(store, webview, &id, &message)
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+            .boxed()
+        })
+        .await
+    }
+
+    async fn webview_closed(&self, webview: u32, id: Arc<str>) -> Result<()> {
+        self.call_cheetah(move |cheetah, store| {
+            async move {
+                cheetah
+                    .call_webview_closed(store, webview, &id)
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+            .boxed()
+        })
+        .await
     }
 
     async fn language_server_command(
@@ -453,6 +499,8 @@ pub struct WasmState {
     pub host: Arc<WasmHost>,
     pub(crate) capability_granter: CapabilityGranter,
     pub(crate) language_server_status_source: Option<gpui::EntityId>,
+    /// The exports of Cheetah's API, for extensions that use it.
+    pub(crate) cheetah: Option<Arc<wit::Cheetah>>,
 }
 
 type MainThreadCall = Box<dyn Send + for<'a> FnOnce(&'a mut AsyncApp) -> LocalBoxFuture<'a, ()>>;
@@ -565,15 +613,19 @@ impl WasmHost {
 
             executor.spawn(async move {
                 let zed_api_version = parse_wasm_extension_version(&manifest_id, &wasm_bytes)?;
+                let cheetah_api_version =
+                    extension::parse_cheetah_api_version(&manifest_id, &wasm_bytes)?;
                 let component = Component::from_binary(&engine, &wasm_bytes)
                     .map_err(anyhow::Error::from)
                     .context("failed to compile wasm component")?;
 
-                anyhow::Ok((zed_api_version, component))
+                anyhow::Ok((zed_api_version, cheetah_api_version, component))
             })
         };
 
-        let load_extension = |zed_api_version: Version, component| async move {
+        let load_extension = |zed_api_version: Version,
+                              cheetah_api_version: Option<Version>,
+                              component| async move {
             let wasi_ctx = this.build_wasi_ctx(&manifest).await?;
             let mut store = wasmtime::Store::new(
                 &this.engine,
@@ -587,6 +639,7 @@ impl WasmHost {
                         manifest.clone(),
                     ),
                     language_server_status_source: None,
+                    cheetah: None,
                 },
             );
             // Store will yield after 1 tick, and get a new deadline of 1 tick after each yield.
@@ -598,6 +651,7 @@ impl WasmHost {
                 &mut store,
                 this.release_channel,
                 zed_api_version.clone(),
+                cheetah_api_version,
                 &component,
             )
             .await?;
@@ -625,12 +679,16 @@ impl WasmHost {
         };
 
         cx.spawn(async move |cx| {
-            let (zed_api_version, component) = compile_task.await?;
+            let (zed_api_version, cheetah_api_version, component) = compile_task.await?;
 
             // Run wasi-dependent operations on tokio.
             // wasmtime_wasi internally uses tokio for I/O operations.
             let (extension_task, manifest, work_dir, tx, zed_api_version) =
-                gpui_tokio::Tokio::spawn(cx, load_extension(zed_api_version, component)).await??;
+                gpui_tokio::Tokio::spawn(
+                    cx,
+                    load_extension(zed_api_version, cheetah_api_version, component),
+                )
+                .await??;
 
             // Run the extension message loop on tokio since extension
             // calls may invoke wasi functions that require a tokio runtime.
@@ -639,6 +697,7 @@ impl WasmHost {
             Ok(WasmExtension {
                 manifest,
                 work_dir,
+                installed_dir: None,
                 tx,
                 zed_api_version,
                 _task: task,
@@ -782,10 +841,12 @@ impl WasmExtension {
             .read_to_end(&mut wasm_bytes)
             .context(format!("reading wasm file, path: {path:?}"))?;
 
-        wasm_host
+        let mut extension = wasm_host
             .load_extension(wasm_bytes, manifest, cx)
             .await
-            .with_context(|| format!("loading wasm extension: {}", manifest.id))
+            .with_context(|| format!("loading wasm extension: {}", manifest.id))?;
+        extension.installed_dir = Some(extension_dir.into());
+        Ok(extension)
     }
 
     async fn call_with_language_server_status_source<T, Fn>(
@@ -814,6 +875,28 @@ impl WasmExtension {
             .boxed()
         })
         .await
+    }
+
+    /// Calls one of the exports of Cheetah's API.
+    async fn call_cheetah<T, Fn>(&self, f: Fn) -> Result<T>
+    where
+        T: 'static + Send,
+        Fn: 'static
+            + Send
+            + for<'a> FnOnce(&'a wit::Cheetah, &'a mut Store<WasmState>) -> BoxFuture<'a, Result<T>>,
+    {
+        self.call(move |_, store| {
+            async move {
+                let cheetah = store
+                    .data()
+                    .cheetah
+                    .clone()
+                    .context("this extension doesn't use Cheetah's API")?;
+                f(&cheetah, store).await
+            }
+            .boxed()
+        })
+        .await?
     }
 
     pub async fn call<T, Fn>(&self, f: Fn) -> Result<T>

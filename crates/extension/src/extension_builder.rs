@@ -567,11 +567,12 @@ impl ExtensionBuilder {
             // * the `name` section
             // * any `component-type` sections
             // * the `dylink.0` section
-            // * our custom version section
+            // * our custom version sections
             name != "name"
                 && !name.starts_with("component-type:")
                 && name != "dylink.0"
                 && name != "zed:api-version"
+                && name != "cheetah:api-version"
         };
 
         let mut output = Vec::new();

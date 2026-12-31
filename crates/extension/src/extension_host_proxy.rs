@@ -31,6 +31,7 @@ pub struct ExtensionHostProxy {
     snippet_proxy: RwLock<Option<Arc<dyn ExtensionSnippetProxy>>>,
     debug_adapter_provider_proxy: RwLock<Option<Arc<dyn ExtensionDebugAdapterProviderProxy>>>,
     language_model_provider_proxy: RwLock<Option<Arc<dyn ExtensionLanguageModelProviderProxy>>>,
+    ui_proxy: RwLock<Option<Arc<dyn ExtensionUiProxy>>>,
 }
 
 impl ExtensionHostProxy {
@@ -55,6 +56,7 @@ impl ExtensionHostProxy {
             snippet_proxy: RwLock::default(),
             debug_adapter_provider_proxy: RwLock::default(),
             language_model_provider_proxy: RwLock::default(),
+            ui_proxy: RwLock::default(),
         }
     }
 
@@ -82,6 +84,10 @@ impl ExtensionHostProxy {
         self.debug_adapter_provider_proxy
             .write()
             .replace(Arc::new(proxy));
+    }
+
+    pub fn register_ui_proxy(&self, proxy: impl ExtensionUiProxy) {
+        self.ui_proxy.write().replace(Arc::new(proxy));
     }
 
     pub fn register_language_model_provider_proxy(
@@ -436,5 +442,116 @@ impl ExtensionLanguageModelProviderProxy for ExtensionHostProxy {
         };
 
         proxy.unregister_language_model_provider(provider_id, cx)
+    }
+}
+
+/// A web view an extension asks to open, through Cheetah's API.
+#[derive(Clone, Debug)]
+pub struct WebviewRequest {
+    /// For a tab, a name of the extension's choosing; for a panel, its id in the manifest.
+    pub id: String,
+    pub title: String,
+    /// Whether it is one of the manifest's `webview_panels`, rather than a tab.
+    pub panel: bool,
+    /// The page, relative to the extension's `webview` folder.
+    pub entry: Option<String>,
+    pub enable_scripts: bool,
+    pub retain_when_hidden: bool,
+}
+
+/// What extensions ask of Cheetah's UI through Cheetah's API: commands, web view panels and
+/// web views.
+pub trait ExtensionUiProxy: Send + Sync + 'static {
+    /// Adds the commands and web view panels an extension's manifest declares.
+    fn register_extension_ui(&self, extension: Arc<dyn Extension>, cx: &mut App);
+
+    /// Removes an extension's commands, panels and web views.
+    fn unregister_extension_ui(&self, extension_id: Arc<str>, cx: &mut App);
+
+    /// Opens a web view, or shows the open one with the same id, and returns its handle.
+    fn open_webview(
+        &self,
+        extension_id: Arc<str>,
+        request: WebviewRequest,
+        cx: &mut App,
+    ) -> Result<u32>;
+
+    fn post_webview_message(
+        &self,
+        extension_id: Arc<str>,
+        webview: u32,
+        message: String,
+        cx: &mut App,
+    ) -> Result<()>;
+
+    fn set_webview_title(
+        &self,
+        extension_id: Arc<str>,
+        webview: u32,
+        title: String,
+        cx: &mut App,
+    ) -> Result<()>;
+
+    fn close_webview(&self, extension_id: Arc<str>, webview: u32, cx: &mut App);
+}
+
+impl ExtensionUiProxy for ExtensionHostProxy {
+    fn register_extension_ui(&self, extension: Arc<dyn Extension>, cx: &mut App) {
+        let Some(proxy) = self.ui_proxy.read().clone() else {
+            return;
+        };
+        proxy.register_extension_ui(extension, cx)
+    }
+
+    fn unregister_extension_ui(&self, extension_id: Arc<str>, cx: &mut App) {
+        let Some(proxy) = self.ui_proxy.read().clone() else {
+            return;
+        };
+        proxy.unregister_extension_ui(extension_id, cx)
+    }
+
+    fn open_webview(
+        &self,
+        extension_id: Arc<str>,
+        request: WebviewRequest,
+        cx: &mut App,
+    ) -> Result<u32> {
+        let Some(proxy) = self.ui_proxy.read().clone() else {
+            anyhow::bail!("web views aren't available");
+        };
+        proxy.open_webview(extension_id, request, cx)
+    }
+
+    fn post_webview_message(
+        &self,
+        extension_id: Arc<str>,
+        webview: u32,
+        message: String,
+        cx: &mut App,
+    ) -> Result<()> {
+        let Some(proxy) = self.ui_proxy.read().clone() else {
+            anyhow::bail!("web views aren't available");
+        };
+        proxy.post_webview_message(extension_id, webview, message, cx)
+    }
+
+    fn set_webview_title(
+        &self,
+        extension_id: Arc<str>,
+        webview: u32,
+        title: String,
+        cx: &mut App,
+    ) -> Result<()> {
+        let Some(proxy) = self.ui_proxy.read().clone() else {
+            anyhow::bail!("web views aren't available");
+        };
+        proxy.set_webview_title(extension_id, webview, title, cx)
+    }
+
+    fn close_webview(&self, extension_id: Arc<str>, webview: u32, cx: &mut App) {
+        let Some(proxy) = self.ui_proxy.read().clone() else {
+            return;
+        };
+        proxy.close_webview(extension_id, webview, cx)
     }
 }
