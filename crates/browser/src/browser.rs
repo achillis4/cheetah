@@ -15,21 +15,29 @@ pub mod native_view;
 mod page_dialog;
 mod page_menu;
 
-use std::{collections::HashSet, ops::Range, path::PathBuf, rc::Rc};
+use std::{
+    collections::{HashSet, VecDeque},
+    ops::Range,
+    path::PathBuf,
+    rc::Rc,
+};
 
 pub use downloads::{Download, DownloadState};
-pub use page_dialog::{PageDialog, PageDialogKind};
+pub use page_dialog::{ScriptDialog, ScriptDialogKind};
 pub use page_menu::{PageEdit, PageMenu};
 
 use anyhow::Result;
 use command_palette_hooks::CommandPaletteFilter;
 use editor::Editor;
 use find_bar::FindBar;
-use futures::{StreamExt as _, channel::mpsc};
+use futures::{
+    StreamExt as _,
+    channel::{mpsc, oneshot},
+};
 use gpui::{
     Action, Anchor, AnyElement, App, Bounds, Context, CursorStyle, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, Global, HitboxBehavior, KeyDownEvent,
-    KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, Global, HitboxBehavior,
+    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathPromptOptions, Pixels, Point, Render, ScrollWheelEvent, Subscription, Task, UTF16Selection,
     WeakEntity, Window, actions, anchored, canvas, deferred, size,
 };
@@ -113,7 +121,7 @@ pub enum BrowserEvent {
     /// The tooltip of what is under the mouse in a frames-mode engine, or nothing.
     TooltipChanged(String),
     /// The page asks something, and waits for [`BrowserEngine::answer_dialog`].
-    DialogRequested(PageDialog),
+    DialogRequested(ScriptDialog),
     /// The page no longer waits for an answer.
     DialogClosed,
     /// The user opened the menu of a page in a frames-mode engine.
@@ -164,6 +172,25 @@ pub enum BrowserRequest {
     NewPage { page: EnginePage, background: bool },
     /// The user opened a link in a new tab, with Cmd+click or a middle click.
     OpenInNewTab { url: String, background: bool },
+    /// `alert()`. The page waits until it is answered, and a dropped sender answers it.
+    Alert {
+        origin: String,
+        message: String,
+        done: oneshot::Sender<()>,
+    },
+    /// `confirm()`. A dropped sender answers "Cancel".
+    Confirm {
+        origin: String,
+        message: String,
+        done: oneshot::Sender<bool>,
+    },
+    /// `prompt()`. A dropped sender answers "Cancel".
+    Prompt {
+        origin: String,
+        message: String,
+        default_text: String,
+        done: oneshot::Sender<Option<String>>,
+    },
 }
 
 /// A page an engine created, with the streams of what it reports.
@@ -252,7 +279,7 @@ pub trait BrowserEngine {
     /// keyboard back to GPUI's view, or keys meant for GPUI would still reach the page.
     fn blur(&mut self) {}
     /// Answers the page's last [`BrowserEvent::DialogRequested`]. `text` is what was typed when
-    /// a [`PageDialogKind::Prompt`] is accepted.
+    /// a [`ScriptDialogKind::Prompt`] is accepted.
     fn answer_dialog(&mut self, _accept: bool, _text: Option<String>) {}
     /// Answers the page's last [`BrowserEvent::FilesRequested`]. No paths means that the user
     /// chose nothing.
@@ -486,6 +513,9 @@ fn open_requested_page(
             cx.new(|cx| BrowserView::new(Some(url), weak_workspace, window, cx)),
             background,
         ),
+        BrowserRequest::Alert { .. }
+        | BrowserRequest::Confirm { .. }
+        | BrowserRequest::Prompt { .. } => return,
     };
     let pane = workspace
         .pane_for(opener)
@@ -531,6 +561,22 @@ pub enum BrowserViewEvent {
     Closed,
 }
 
+/// A JavaScript dialog the page is waiting on, drawn over the page while its tab is shown.
+struct PageDialog {
+    origin: SharedString,
+    message: SharedString,
+    kind: PageDialogKind,
+}
+
+enum PageDialogKind {
+    Alert(oneshot::Sender<()>),
+    Confirm(oneshot::Sender<bool>),
+    Prompt {
+        input: Entity<Editor>,
+        done: oneshot::Sender<Option<String>>,
+    },
+}
+
 struct LoadError {
     url: String,
     description: SharedString,
@@ -553,7 +599,7 @@ pub struct BrowserView {
     tooltip: SharedString,
     /// A new tooltip gets its own element, because one on screen keeps its text.
     tooltip_generation: usize,
-    dialog: Option<OpenDialog>,
+    script_dialog: Option<OpenDialog>,
     /// The text an input method is composing, in UTF-16 units.
     composition_length: Option<usize>,
     /// Where input methods show their candidates.
@@ -568,6 +614,8 @@ pub struct BrowserView {
     downloads: Vec<Download>,
     dismissed_downloads: HashSet<u32>,
     load_error: Option<LoadError>,
+    dialogs: VecDeque<PageDialog>,
+    dialog_focus_handle: FocusHandle,
     content_bounds: Option<Bounds<Pixels>>,
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
@@ -652,7 +700,7 @@ impl BrowserView {
             cursor: CursorStyle::default(),
             tooltip: SharedString::default(),
             tooltip_generation: 0,
-            dialog: None,
+            script_dialog: None,
             composition_length: None,
             composition_bounds: Bounds::default(),
             is_dev_tools: false,
@@ -663,6 +711,8 @@ impl BrowserView {
             downloads: Vec::new(),
             dismissed_downloads: HashSet::default(),
             load_error: None,
+            dialogs: VecDeque::new(),
+            dialog_focus_handle: cx.focus_handle(),
             content_bounds: None,
             shown: false,
             _event_task: event_task,
@@ -712,6 +762,21 @@ impl BrowserView {
         // deactivates this one, which updates it.
         let request_task = cx.spawn_in(window, async move |this, cx| {
             while let Some(request) = request_stream.next().await {
+                let opens_page = matches!(
+                    request,
+                    BrowserRequest::NewPage { .. } | BrowserRequest::OpenInNewTab { .. }
+                );
+                if !opens_page {
+                    if this
+                        .update_in(cx, |this, window, cx| {
+                            this.handle_request(request, window, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 let Ok(workspace) = this.read_with(cx, |this, _| this.workspace.clone()) else {
                     break;
                 };
@@ -748,7 +813,7 @@ impl BrowserView {
         self.can_go_forward = false;
         self.cursor = CursorStyle::default();
         self.tooltip = SharedString::default();
-        self.close_dialog(window, cx);
+        self.close_script_dialog(window, cx);
         self.fail_downloads();
         self.dismissed_downloads.clear();
         self.content_bounds = None;
@@ -811,9 +876,9 @@ impl BrowserView {
                 self.tooltip = tooltip.into();
                 self.tooltip_generation += 1;
             }
-            BrowserEvent::DialogRequested(dialog) => self.show_dialog(dialog, window, cx),
+            BrowserEvent::DialogRequested(dialog) => self.show_script_dialog(dialog, window, cx),
             BrowserEvent::DialogClosed => {
-                self.close_dialog(window, cx);
+                self.close_script_dialog(window, cx);
             }
             BrowserEvent::MenuRequested(menu) => self.show_page_menu(menu, window, cx),
             BrowserEvent::TabRequested { url, in_background } => {
@@ -832,7 +897,7 @@ impl BrowserView {
             BrowserEvent::FilesRequested(request) => self.ask_for_files(request, window, cx),
             BrowserEvent::PageFocused => window.focus(&self.focus_handle, cx),
             BrowserEvent::Crashed(reason) => {
-                self.close_dialog(window, cx);
+                self.close_script_dialog(window, cx);
                 if self
                     .engine
                     .as_ref()
@@ -937,6 +1002,160 @@ impl BrowserView {
         cx.emit(BrowserViewEvent::TitleChanged);
     }
 
+    fn handle_request(
+        &mut self,
+        request: BrowserRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (origin, message, kind) = match request {
+            BrowserRequest::NewPage { .. } | BrowserRequest::OpenInNewTab { .. } => return,
+            BrowserRequest::Alert {
+                origin,
+                message,
+                done,
+            } => (origin, message, PageDialogKind::Alert(done)),
+            BrowserRequest::Confirm {
+                origin,
+                message,
+                done,
+            } => (origin, message, PageDialogKind::Confirm(done)),
+            BrowserRequest::Prompt {
+                origin,
+                message,
+                default_text,
+                done,
+            } => {
+                let input = cx.new(|cx| {
+                    let mut editor = Editor::single_line(window, cx);
+                    editor.set_text(default_text, window, cx);
+                    editor.select_all(&editor::actions::SelectAll, window, cx);
+                    editor
+                });
+                (origin, message, PageDialogKind::Prompt { input, done })
+            }
+        };
+        self.dialogs.push_back(PageDialog {
+            origin: origin.into(),
+            message: message.into(),
+            kind,
+        });
+        if self.dialogs.len() == 1 && self.shown {
+            self.focus_dialog(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn focus_dialog(&self, window: &mut Window, cx: &mut App) {
+        let Some(dialog) = self.dialogs.front() else {
+            return;
+        };
+        match &dialog.kind {
+            PageDialogKind::Prompt { input, .. } => window.focus(&input.focus_handle(cx), cx),
+            _ => window.focus(&self.dialog_focus_handle, cx),
+        }
+    }
+
+    fn answer_dialog(&mut self, accept: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = self.dialogs.pop_front() else {
+            return;
+        };
+        match dialog.kind {
+            PageDialogKind::Alert(done) => done.send(()).ok(),
+            PageDialogKind::Confirm(done) => done.send(accept).ok(),
+            PageDialogKind::Prompt { input, done } => {
+                let text = accept.then(|| input.read(cx).text(cx));
+                done.send(text).ok()
+            }
+        };
+        if self.dialogs.is_empty() {
+            window.focus(&self.focus_handle, cx);
+            if let Some(engine) = self.engine.as_mut() {
+                engine.focus(window);
+            }
+        } else {
+            self.focus_dialog(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn render_dialog(&self, dialog: &PageDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let input = match &dialog.kind {
+            PageDialogKind::Prompt { input, .. } => Some(input.clone()),
+            _ => None,
+        };
+        let can_cancel = !matches!(dialog.kind, PageDialogKind::Alert(_));
+        // A transparent layer over the whole page keeps it from being clicked while it waits.
+        div()
+            .id("browser-dialog-layer")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .justify_center()
+            .child(
+                v_flex()
+                    .id("browser-dialog")
+                    .track_focus(&self.dialog_focus_handle)
+                    .key_context("BrowserDialog")
+                    .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                        this.answer_dialog(true, window, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
+                        this.answer_dialog(false, window, cx)
+                    }))
+                    .mt_4()
+                    .w(px(420.))
+                    .max_h(relative(0.8))
+                    .gap_2()
+                    .p_3()
+                    .elevation_3(cx)
+                    .child(
+                        Label::new(t!("{origin} says", origin = dialog.origin))
+                            .weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        div()
+                            .id("browser-dialog-message")
+                            .overflow_y_scroll()
+                            .child(Label::new(dialog.message.clone())),
+                    )
+                    .when_some(input, |this, input| {
+                        this.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(cx.theme().colors().border)
+                                .bg(cx.theme().colors().editor_background)
+                                .child(input),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .justify_end()
+                            .gap_1()
+                            .when(can_cancel, |this| {
+                                this.child(
+                                    Button::new("browser-dialog-cancel", t!("Cancel")).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.answer_dialog(false, window, cx)
+                                        }),
+                                    ),
+                                )
+                            })
+                            .child(
+                                Button::new("browser-dialog-ok", t!("OK"))
+                                    .style(ButtonStyle::Filled)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.answer_dialog(true, window, cx)
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     fn go_back(&mut self, _: &GoBack, _: &mut Window, _: &mut Context<Self>) {
         if let Some(engine) = self.engine.as_mut() {
             engine.go_back();
@@ -997,7 +1216,12 @@ impl BrowserView {
         self.navigate(&input, window, cx);
     }
 
-    fn content_painted(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+    fn content_painted(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(engine) = self.engine.as_mut() else {
             return;
         };
@@ -1008,6 +1232,10 @@ impl BrowserView {
         if !self.shown {
             self.shown = true;
             engine.set_visible(true);
+            // A dialog that arrived while the tab was hidden takes the keyboard once it shows.
+            if !self.dialogs.is_empty() {
+                cx.defer_in(window, |this, window, cx| this.focus_dialog(window, cx));
+            }
         }
     }
 
@@ -1214,7 +1442,7 @@ impl Render for BrowserView {
                 if !shows_native_view {
                     window.handle_input(&focus_handle, ElementInputHandler::new(bounds, view), cx);
                 }
-                this.update(cx, |this, _| this.content_painted(bounds, window))
+                this.update(cx, |this, cx| this.content_painted(bounds, window, cx))
                     .log_err();
             },
         )
@@ -1319,7 +1547,10 @@ impl Render for BrowserView {
                                 .tooltip(Tooltip::text(self.tooltip.clone())),
                         )
                     })
-                    .children(self.render_dialog(cx))
+                    .children(self.render_script_dialog(cx))
+                    .when_some(self.dialogs.front(), |this, dialog| {
+                        this.child(self.render_dialog(dialog, cx))
+                    })
                     .when_some(self.overlay(cx), |this, overlay| {
                         this.child(
                             div()
@@ -1487,7 +1718,7 @@ impl Item for BrowserView {
     }
 
     fn deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.answer_dialog(false, window, cx);
+        self.answer_script_dialog(false, window, cx);
         self.hide();
     }
 }
@@ -1858,14 +2089,14 @@ mod tests {
 
         let ask = |kind| {
             events
-                .unbounded_send(BrowserEvent::DialogRequested(PageDialog {
+                .unbounded_send(BrowserEvent::DialogRequested(ScriptDialog {
                     kind,
                     url: "https://example.com/".into(),
                     message: "Sure?".into(),
                 }))
                 .unwrap();
         };
-        ask(PageDialogKind::Confirm);
+        ask(ScriptDialogKind::Confirm);
         cx.run_until_parked();
         cx.simulate_keystrokes("a");
         cx.dispatch_action(menu::Cancel);
@@ -1874,7 +2105,7 @@ mod tests {
             ["answer false None"],
             "keys stay out of a page that waits for an answer"
         );
-        ask(PageDialogKind::Prompt {
+        ask(ScriptDialogKind::Prompt {
             default_text: "old".into(),
         });
         cx.run_until_parked();
@@ -1884,7 +2115,7 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             view.navigate("b.example", window, cx)
         });
-        ask(PageDialogKind::LeavePage { reloading: false });
+        ask(ScriptDialogKind::LeavePage { reloading: false });
         cx.run_until_parked();
         cx.dispatch_action(menu::Cancel);
         view.read_with(cx, |view, cx| {
@@ -1895,11 +2126,11 @@ mod tests {
             take_calls(&log),
             ["navigate https://b.example", "answer false None"]
         );
-        ask(PageDialogKind::Alert);
+        ask(ScriptDialogKind::Alert);
         events.unbounded_send(BrowserEvent::DialogClosed).unwrap();
         cx.run_until_parked();
         view.update_in(cx, |view, window, _| {
-            assert!(view.dialog.is_none());
+            assert!(view.script_dialog.is_none());
             assert!(view.focus_handle.is_focused(window));
         });
         assert_eq!(take_calls(&log), Vec::<String>::new());
@@ -2241,6 +2472,75 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         assert!(!tab_titles(cx).0.contains(&"Sign in".to_string()));
+    }
+
+    #[gpui::test]
+    async fn test_page_dialogs_are_answered_in_order(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        let requests = log.borrow().requests.clone().unwrap();
+
+        let (done, mut confirmed) = oneshot::channel();
+        requests
+            .unbounded_send(BrowserRequest::Confirm {
+                origin: "example.com".into(),
+                message: "Leave?".into(),
+                done,
+            })
+            .unwrap();
+        let (done, mut prompted) = oneshot::channel();
+        requests
+            .unbounded_send(BrowserRequest::Prompt {
+                origin: "example.com".into(),
+                message: "Name?".into(),
+                default_text: "Ada".into(),
+                done,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.dialogs.len(), 2);
+            assert_eq!(view.dialogs[0].message, "Leave?");
+        });
+
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_eq!(confirmed.try_recv().unwrap(), Some(true));
+        view.update_in(cx, |view, window, cx| {
+            let PageDialogKind::Prompt { input, .. } = &view.dialogs[0].kind else {
+                panic!("expected the prompt");
+            };
+            assert!(input.focus_handle(cx).is_focused(window));
+            assert_eq!(input.read(cx).text(cx), "Ada");
+            input.update(cx, |input, cx| input.set_text("Grace", window, cx));
+        });
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_eq!(
+            prompted.try_recv().unwrap(),
+            Some(Some("Grace".to_string()))
+        );
+
+        // An unanswered dialog is answered "Cancel" when its tab closes.
+        let (done, mut dropped) = oneshot::channel();
+        requests
+            .unbounded_send(BrowserRequest::Confirm {
+                origin: "example.com".into(),
+                message: "Stay?".into(),
+                done,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        drop(view);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.close_active_item(&Default::default(), window, cx)
+                    .detach();
+            });
+        });
+        cx.run_until_parked();
+        assert!(dropped.try_recv().is_err());
     }
 
     #[gpui::test]

@@ -23,7 +23,7 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use browser::{
     BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, Download, DownloadState,
-    EngineChannels, FileRequest, PageDialog, PageDialogKind, PageEdit, PageMenu, ZoomChange,
+    EngineChannels, FileRequest, PageEdit, PageMenu, ScriptDialog, ScriptDialogKind, ZoomChange,
 };
 use futures::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, StreamExt as _, channel::mpsc,
@@ -476,14 +476,16 @@ async fn read_events(
                 url,
                 message,
                 default_text,
-            } => BrowserEvent::DialogRequested(PageDialog {
+            } => BrowserEvent::DialogRequested(ScriptDialog {
                 kind: match kind {
-                    DialogKind::Alert => PageDialogKind::Alert,
-                    DialogKind::Confirm => PageDialogKind::Confirm,
-                    DialogKind::Prompt => PageDialogKind::Prompt { default_text },
-                    DialogKind::Leave => PageDialogKind::LeavePage { reloading: false },
-                    DialogKind::Reload => PageDialogKind::LeavePage { reloading: true },
-                    DialogKind::FolderUploadUnsupported => PageDialogKind::FolderUploadUnsupported,
+                    DialogKind::Alert => ScriptDialogKind::Alert,
+                    DialogKind::Confirm => ScriptDialogKind::Confirm,
+                    DialogKind::Prompt => ScriptDialogKind::Prompt { default_text },
+                    DialogKind::Leave => ScriptDialogKind::LeavePage { reloading: false },
+                    DialogKind::Reload => ScriptDialogKind::LeavePage { reloading: true },
+                    DialogKind::FolderUploadUnsupported => {
+                        ScriptDialogKind::FolderUploadUnsupported
+                    }
                 },
                 url,
                 message,

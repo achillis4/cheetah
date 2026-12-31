@@ -4,13 +4,16 @@
 
 use block2::DynBlock;
 use browser::{BrowserEvent, BrowserRequest, EngineChannels, EnginePage};
+use futures::channel::oneshot;
+use gpui::ForegroundExecutor;
 use objc2::{
     DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+    runtime::Bool,
 };
 use objc2_app_kit::NSEventModifierFlags;
 use objc2_foundation::{NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_web_kit::{
-    WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
+    WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
     WKNavigationType, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
 };
 
@@ -133,8 +136,107 @@ define_class!(
         fn web_view_did_close(&self, _web_view: &WKWebView) {
             self.send(BrowserEvent::CloseRequested);
         }
+
+        #[unsafe(method(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_alert_panel(
+            &self,
+            _web_view: &WKWebView,
+            message: &NSString,
+            frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn()>,
+        ) {
+            let (done, answer) = oneshot::channel();
+            self.request(BrowserRequest::Alert {
+                origin: frame_origin(frame),
+                message: message.to_string(),
+                done,
+            });
+            let completion_handler = completion_handler.copy();
+            answer_later(self.executor(), answer, (), move |()| {
+                completion_handler.call(())
+            });
+        }
+
+        #[unsafe(method(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:))]
+        fn run_confirm_panel(
+            &self,
+            _web_view: &WKWebView,
+            message: &NSString,
+            frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn(Bool)>,
+        ) {
+            let (done, answer) = oneshot::channel();
+            self.request(BrowserRequest::Confirm {
+                origin: frame_origin(frame),
+                message: message.to_string(),
+                done,
+            });
+            let completion_handler = completion_handler.copy();
+            answer_later(self.executor(), answer, false, move |accepted| {
+                completion_handler.call((Bool::new(accepted),))
+            });
+        }
+
+        #[unsafe(method(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:))]
+        fn run_text_input_panel(
+            &self,
+            _web_view: &WKWebView,
+            prompt: &NSString,
+            default_text: Option<&NSString>,
+            frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn(*mut NSString)>,
+        ) {
+            let (done, answer) = oneshot::channel();
+            self.request(BrowserRequest::Prompt {
+                origin: frame_origin(frame),
+                message: prompt.to_string(),
+                default_text: default_text
+                    .map(|text| text.to_string())
+                    .unwrap_or_default(),
+                done,
+            });
+            let completion_handler = completion_handler.copy();
+            answer_later(
+                self.executor(),
+                answer,
+                None,
+                move |text: Option<String>| {
+                    let text = text.map(|text| NSString::from_str(&text));
+                    let pointer = text.as_deref().map_or(std::ptr::null_mut(), |text| {
+                        std::ptr::from_ref(text).cast_mut()
+                    });
+                    completion_handler.call((pointer,));
+                },
+            );
+        }
     }
 );
+
+/// Calls a completion handler with the item's answer once it comes, or with `default` if the
+/// request is dropped unanswered, as when its tab closes. WebKit raises an exception for a
+/// completion handler that is released without being called.
+fn answer_later<T: 'static>(
+    executor: &ForegroundExecutor,
+    answer: oneshot::Receiver<T>,
+    default: T,
+    call: impl FnOnce(T) + 'static,
+) {
+    executor
+        .spawn(async move { call(answer.await.unwrap_or(default)) })
+        .detach();
+}
+
+/// Who is asking, for the dialog's title: the frame's host, or its scheme for local pages.
+fn frame_origin(frame: &WKFrameInfo) -> String {
+    // SAFETY: getters on the frame WebKit passed, on the main thread.
+    let origin = unsafe { frame.securityOrigin() };
+    let host = unsafe { origin.host() }.to_string();
+    if host.is_empty() {
+        unsafe { origin.protocol() }.to_string()
+    } else {
+        host
+    }
+}
 
 /// Whether the user asked for a link in a background tab, with Cmd+click or a middle click.
 fn opens_in_background(action: &WKNavigationAction) -> bool {
@@ -156,6 +258,10 @@ impl PageDelegate {
         let this = Self::alloc(main_thread).set_ivars(DelegateIvars { channels, context });
         // SAFETY: `NSObject`'s designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn executor(&self) -> &ForegroundExecutor {
+        &self.ivars().context.foreground_executor
     }
 
     fn send(&self, event: BrowserEvent) {

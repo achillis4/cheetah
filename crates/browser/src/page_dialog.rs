@@ -10,15 +10,15 @@ const MAX_MESSAGE_LENGTH: usize = 2000;
 
 /// A question from a page, which waits for the answer.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PageDialog {
-    pub kind: PageDialogKind,
+pub struct ScriptDialog {
+    pub kind: ScriptDialogKind,
     /// The page or frame that asks.
     pub url: String,
     pub message: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum PageDialogKind {
+pub enum ScriptDialogKind {
     Alert,
     Confirm,
     Prompt {
@@ -33,7 +33,7 @@ pub enum PageDialogKind {
 }
 
 pub(crate) struct OpenDialog {
-    dialog: PageDialog,
+    dialog: ScriptDialog,
     input: Option<Entity<Editor>>,
     focus_handle: FocusHandle,
 }
@@ -41,9 +41,9 @@ pub(crate) struct OpenDialog {
 impl OpenDialog {
     fn title(&self) -> SharedString {
         match self.dialog.kind {
-            PageDialogKind::LeavePage { reloading: true } => t!("Reload this page?"),
-            PageDialogKind::LeavePage { reloading: false } => t!("Leave this page?"),
-            PageDialogKind::FolderUploadUnsupported => t!("Folders can't be uploaded here"),
+            ScriptDialogKind::LeavePage { reloading: true } => t!("Reload this page?"),
+            ScriptDialogKind::LeavePage { reloading: false } => t!("Leave this page?"),
+            ScriptDialogKind::FolderUploadUnsupported => t!("Folders can't be uploaded here"),
             _ => match site_name(&self.dialog.url) {
                 Some(site) => t!("{site} says", site = site),
                 None => t!("This page says"),
@@ -53,8 +53,8 @@ impl OpenDialog {
 
     fn message(&self) -> SharedString {
         match self.dialog.kind {
-            PageDialogKind::LeavePage { .. } => t!("Changes you made may not be saved."),
-            PageDialogKind::FolderUploadUnsupported => {
+            ScriptDialogKind::LeavePage { .. } => t!("Changes you made may not be saved."),
+            ScriptDialogKind::FolderUploadUnsupported => {
                 t!("Cheetah's browser can upload files, but not a whole folder.")
             }
             _ => truncate_and_trailoff(&self.dialog.message, MAX_MESSAGE_LENGTH).into(),
@@ -63,16 +63,16 @@ impl OpenDialog {
 
     fn accept_label(&self) -> SharedString {
         match self.dialog.kind {
-            PageDialogKind::LeavePage { reloading: true } => t!("Reload"),
-            PageDialogKind::LeavePage { reloading: false } => t!("Leave"),
+            ScriptDialogKind::LeavePage { reloading: true } => t!("Reload"),
+            ScriptDialogKind::LeavePage { reloading: false } => t!("Leave"),
             _ => t!("OK"),
         }
     }
 
     fn refuse_label(&self) -> Option<SharedString> {
         match self.dialog.kind {
-            PageDialogKind::Alert | PageDialogKind::FolderUploadUnsupported => None,
-            PageDialogKind::LeavePage { .. } => Some(t!("Stay")),
+            ScriptDialogKind::Alert | ScriptDialogKind::FolderUploadUnsupported => None,
+            ScriptDialogKind::LeavePage { .. } => Some(t!("Stay")),
             _ => Some(t!("Cancel")),
         }
     }
@@ -89,9 +89,9 @@ pub(crate) fn site_name(url: &str) -> Option<String> {
 }
 
 impl BrowserView {
-    pub(crate) fn show_dialog(
+    pub(crate) fn show_script_dialog(
         &mut self,
-        dialog: PageDialog,
+        dialog: ScriptDialog,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -102,7 +102,7 @@ impl BrowserView {
             }
             return;
         }
-        let input = if let PageDialogKind::Prompt { default_text } = &dialog.kind {
+        let input = if let ScriptDialogKind::Prompt { default_text } = &dialog.kind {
             Some(cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
                 editor.set_text(default_text.as_str(), window, cx);
@@ -124,17 +124,17 @@ impl BrowserView {
             );
             window.focus(&focus_handle, cx);
         }
-        self.dialog = Some(open_dialog);
+        self.script_dialog = Some(open_dialog);
         cx.notify();
     }
 
-    pub(crate) fn answer_dialog(
+    pub(crate) fn answer_script_dialog(
         &mut self,
         accept: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(open_dialog) = self.close_dialog(window, cx) else {
+        let Some(open_dialog) = self.close_script_dialog(window, cx) else {
             return;
         };
         let text = open_dialog
@@ -145,18 +145,18 @@ impl BrowserView {
             engine.answer_dialog(accept, text);
         }
         // The address bar already shows where the user wanted to go.
-        if !accept && matches!(open_dialog.dialog.kind, PageDialogKind::LeavePage { .. }) {
+        if !accept && matches!(open_dialog.dialog.kind, ScriptDialogKind::LeavePage { .. }) {
             self.show_url(open_dialog.dialog.url, window, cx);
         }
     }
 
     /// Takes the dialog off the screen without an answer, for when the page no longer waits.
-    pub(crate) fn close_dialog(
+    pub(crate) fn close_script_dialog(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<OpenDialog> {
-        let open_dialog = self.dialog.take()?;
+        let open_dialog = self.script_dialog.take()?;
         if open_dialog.focus_handle.contains_focused(window, cx) {
             window.focus(&self.focus_handle, cx);
         }
@@ -164,8 +164,8 @@ impl BrowserView {
         Some(open_dialog)
     }
 
-    pub(crate) fn render_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let open_dialog = self.dialog.as_ref()?;
+    pub(crate) fn render_script_dialog(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let open_dialog = self.script_dialog.as_ref()?;
         Some(
             div()
                 .absolute()
@@ -182,10 +182,10 @@ impl BrowserView {
                         .track_focus(&open_dialog.focus_handle)
                         .key_context("BrowserDialog")
                         .on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
-                            this.answer_dialog(true, window, cx)
+                            this.answer_script_dialog(true, window, cx)
                         }))
                         .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
-                            this.answer_dialog(false, window, cx)
+                            this.answer_script_dialog(false, window, cx)
                         }))
                         .w(rems(28.))
                         .max_w_full()
@@ -222,7 +222,7 @@ impl BrowserView {
                                     this.child(
                                         Button::new("browser-dialog-refuse", label).on_click(
                                             cx.listener(|this, _, window, cx| {
-                                                this.answer_dialog(false, window, cx)
+                                                this.answer_script_dialog(false, window, cx)
                                             }),
                                         ),
                                     )
@@ -234,7 +234,9 @@ impl BrowserView {
                                     )
                                     .style(ButtonStyle::Tinted(TintColor::Accent))
                                     .on_click(cx.listener(
-                                        |this, _, window, cx| this.answer_dialog(true, window, cx),
+                                        |this, _, window, cx| {
+                                            this.answer_script_dialog(true, window, cx)
+                                        },
                                     )),
                                 ),
                         ),

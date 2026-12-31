@@ -44,6 +44,7 @@
   "This page stopped working": "此页面已停止运行",
   "Try Again": "重试",
   "Undo": "撤销",
+  "{origin} says": "{origin} 显示",
   "{received} of {total}": "{received} / {total}",
   "{selected} of {count}": "第 {selected} 个，共 {count} 个",
   "{site} says": "{site} 显示"
