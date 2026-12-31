@@ -83,7 +83,7 @@ fn mermaid_sources<'a>(source: &'a str, events: &[(Range<usize>, MarkdownEvent)]
         .collect()
 }
 
-fn diagram_theme(theme: &Theme) -> DiagramTheme {
+pub(crate) fn diagram_theme(theme: &Theme) -> DiagramTheme {
     let colors = theme.colors();
     let is_light = theme.appearance.is_light();
     let canvas = colors.editor_background;
@@ -1115,7 +1115,8 @@ impl MarkdownPreviewView {
     ) {
         let offset = self.scroll_handle.offset();
         let max_offset = self.scroll_handle.max_offset();
-        self.scroll_handle.set_offset(point(offset.x, -max_offset.y));
+        self.scroll_handle
+            .set_offset(point(offset.x, -max_offset.y));
         cx.notify();
     }
 

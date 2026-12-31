@@ -1,11 +1,40 @@
+use crate::{
+    OpenWebPreview, markdown_preview_view::MarkdownPreviewView,
+    markdown_preview_view::diagram_theme,
+};
 use base64::Engine as _;
+use browser::{BrowserView, BrowserViewEvent, WEBVIEW_SCHEME, WebviewOptions};
 use collections::HashMap;
-use gpui::{FontStyle, HighlightStyle, Hsla, Rgba};
-use language::Language;
+use editor::{
+    DisplayPoint, Editor, EditorEvent, SelectionEffects,
+    display_map::DisplayRow,
+    scroll::{Autoscroll, ScrollAnchor},
+};
+use gpui::{
+    App, AppContext as _, Context, Entity, EntityId, Focusable as _, FontStyle, Global,
+    HighlightStyle, Hsla, Rgba, SharedString, Subscription, Task, WeakEntity, Window,
+};
+use i18n::t;
+use language::{Buffer, Language, LanguageRegistry, Point};
 use mermaid_render::DiagramTheme;
+use project::ProjectPath;
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
-use std::{fmt::Write as _, sync::Arc};
-use theme::SyntaxTheme;
+use serde_json::json;
+use settings::SettingsStore;
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use theme::{ActiveTheme as _, SyntaxTheme};
+use ui::IconName;
+use util::ResultExt as _;
+use workspace::{
+    OpenOptions, Toast, Workspace,
+    item::Item as _,
+    notifications::{DetachAndPromptErr as _, NotificationId},
+};
 
 const OPTIONS: Options = markdown::parser::PARSE_OPTIONS
     .union(Options::ENABLE_MATH)
@@ -259,6 +288,413 @@ impl LineStarts {
         self.0
             .partition_point(|start| *start <= offset)
             .saturating_sub(1)
+    }
+}
+
+const OWNER: &str = "markdown-preview";
+const RENDER_DELAY: Duration = Duration::from_millis(150);
+const DIAGRAM_FONT_PATH: &str = "fonts/inter/Inter-Regular.ttf";
+const PAGE_FILES: &[(&str, &str)] = &[
+    ("index.html", include_str!("web_preview/index.html")),
+    ("preview.css", include_str!("web_preview/preview.css")),
+    ("preview.js", include_str!("web_preview/preview.js")),
+];
+
+/// The open web page previews, by the buffer they show, so that asking again shows the same
+/// one.
+#[derive(Default)]
+struct WebPreviews(HashMap<EntityId, WeakEntity<BrowserView>>);
+
+impl Global for WebPreviews {}
+
+pub(crate) fn register(workspace: &mut Workspace) {
+    workspace.register_action(|workspace, _: &OpenWebPreview, window, cx| {
+        let Some(editor) =
+            MarkdownPreviewView::resolve_active_item_as_markdown_editor(workspace, cx)
+        else {
+            return;
+        };
+        open_web_preview(workspace, editor, window, cx);
+    });
+}
+
+fn open_web_preview(
+    workspace: &mut Workspace,
+    editor: Entity<Editor>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if !browser::is_enabled(cx) {
+        struct WebPreviewUnavailable;
+        workspace.show_toast(
+            Toast::new(
+                NotificationId::unique::<WebPreviewUnavailable>(),
+                t!("Previewing Markdown as a web page needs the built-in browser. Turn on the browser.enabled setting.").to_string(),
+            )
+            .autohide(),
+            cx,
+        );
+        return;
+    }
+    let Some(buffer) = editor.read(cx).buffer().read(cx).as_singleton() else {
+        return;
+    };
+    let previews = cx.default_global::<WebPreviews>();
+    previews.0.retain(|_, view| view.upgrade().is_some());
+    if let Some(view) = previews
+        .0
+        .get(&buffer.entity_id())
+        .and_then(WeakEntity::upgrade)
+        && workspace.activate_item(&view, true, false, window, cx)
+    {
+        return;
+    }
+
+    let (root, folder) = document_folder(workspace, &buffer, cx);
+    let options = WebviewOptions {
+        owner: OWNER.into(),
+        root: root.clone(),
+        entry: "__cheetah/index.html".into(),
+        enable_scripts: false,
+        embedded_files: PAGE_FILES,
+        allowed_origins: Vec::new(),
+        retain_when_hidden: false,
+    };
+    let base = options.url(&folder);
+    let title = t!(
+        "Preview {title}",
+        title = editor.read(cx).tab_content_text(0, cx)
+    );
+    let workspace_handle = cx.weak_entity();
+    let view = cx.new(|cx| {
+        BrowserView::webview(
+            options,
+            title,
+            IconName::FileDoc,
+            None,
+            workspace_handle.clone(),
+            window,
+            cx,
+        )
+    });
+    let languages = workspace.project().read(cx).languages().clone();
+    let preview = cx.new(|cx| {
+        WebPreview::new(
+            editor.clone(),
+            view.clone(),
+            workspace_handle,
+            root,
+            base,
+            languages,
+            window,
+            cx,
+        )
+    });
+    view.update(cx, |view, _| view.set_webview_owner(preview.into_any()));
+    cx.global_mut::<WebPreviews>()
+        .0
+        .insert(buffer.entity_id(), view.downgrade());
+
+    let origin = workspace.active_pane().clone();
+    let pane = workspace.adjacent_pane_of(&origin, window, cx);
+    pane.update(cx, |pane, cx| {
+        pane.add_item(Box::new(view), true, false, None, window, cx)
+    });
+    editor.focus_handle(cx).focus(window, cx);
+}
+
+/// The folder the page may load files from, which is the document's worktree so that images
+/// in sibling folders show, and the document's folder within it, URL-encoded, as the base for
+/// its relative links.
+fn document_folder(workspace: &Workspace, buffer: &Entity<Buffer>, cx: &App) -> (PathBuf, String) {
+    let project = workspace.project().read(cx);
+    let path = buffer.read(cx).file().and_then(|file| {
+        let project_path = ProjectPath::from_file(file.as_ref(), cx);
+        let path = project
+            .absolute_path(&project_path, cx)
+            .or_else(|| file.as_local().map(|file| file.abs_path(cx)))?;
+        let worktree = project
+            .worktree_for_id(project_path.worktree_id, cx)
+            .map(|worktree| worktree.read(cx).abs_path().to_path_buf());
+        Some((path, worktree))
+    });
+    let Some((path, worktree)) = path else {
+        return (std::env::temp_dir(), String::new());
+    };
+    let Some(folder) = path.parent() else {
+        return (std::env::temp_dir(), String::new());
+    };
+    let root = worktree
+        .filter(|root| root.is_dir() && folder.starts_with(root))
+        .unwrap_or_else(|| folder.to_path_buf());
+    let mut base = String::new();
+    for component in folder
+        .strip_prefix(&root)
+        .unwrap_or(Path::new(""))
+        .components()
+    {
+        base.push_str(&urlencoding::encode(
+            &component.as_os_str().to_string_lossy(),
+        ));
+        base.push('/');
+    }
+    (root, base)
+}
+
+/// Renders a Markdown buffer into a web view and keeps the two scrolled together.
+struct WebPreview {
+    editor: Entity<Editor>,
+    view: WeakEntity<BrowserView>,
+    workspace: WeakEntity<Workspace>,
+    root: PathBuf,
+    /// The address of the document's folder, which relative links start from.
+    base: String,
+    language_registry: Arc<LanguageRegistry>,
+    languages: HashMap<String, Arc<Language>>,
+    diagram_font: Option<Arc<[u8]>>,
+    theme_name: SharedString,
+    html: Option<Arc<str>>,
+    render_task: Task<anyhow::Result<()>>,
+    /// The editor row the page last scrolled the editor to, whose scroll event isn't sent back.
+    row_from_page: Option<u32>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl WebPreview {
+    fn new(
+        editor: Entity<Editor>,
+        view: Entity<BrowserView>,
+        workspace: WeakEntity<Workspace>,
+        root: PathBuf,
+        base: String,
+        language_registry: Arc<LanguageRegistry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscriptions = vec![
+            cx.subscribe_in(
+                &editor,
+                window,
+                |this, _, event: &EditorEvent, window, cx| match event {
+                    EditorEvent::Edited { .. }
+                    | EditorEvent::BufferEdited
+                    | EditorEvent::BuffersEdited { .. } => this.render(true, cx),
+                    EditorEvent::ScrollPositionChanged { local: true, .. } => {
+                        this.scroll_page(window, cx)
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &BrowserViewEvent, window, cx| {
+                    if let BrowserViewEvent::WebviewMessage(message) = event {
+                        this.handle_message(message, window, cx);
+                    }
+                },
+            ),
+            cx.observe_global::<SettingsStore>(Self::theme_changed),
+            cx.observe_global::<theme::GlobalTheme>(Self::theme_changed),
+        ];
+        let diagram_font = cx
+            .asset_source()
+            .load(DIAGRAM_FONT_PATH)
+            .log_err()
+            .flatten()
+            .map(|font| Arc::from(font.as_ref()));
+        let mut this = Self {
+            editor,
+            view: view.downgrade(),
+            workspace,
+            root,
+            base,
+            language_registry,
+            languages: HashMap::default(),
+            diagram_font,
+            theme_name: cx.theme().name.clone(),
+            html: None,
+            render_task: Task::ready(Ok(())),
+            row_from_page: None,
+            _subscriptions: subscriptions,
+        };
+        this.render(false, cx);
+        this
+    }
+
+    fn theme_changed(&mut self, cx: &mut Context<Self>) {
+        let name = &cx.theme().name;
+        if *name != self.theme_name {
+            self.theme_name = name.clone();
+            self.render(false, cx);
+        }
+    }
+
+    fn render(&mut self, debounce: bool, cx: &mut Context<Self>) {
+        self.render_task = cx.spawn(async move |this, cx| {
+            if debounce {
+                cx.background_executor().timer(RENDER_DELAY).await;
+            }
+            let (source, registry) = this.read_with(cx, |this, cx| {
+                (
+                    this.editor.read(cx).text(cx),
+                    this.language_registry.clone(),
+                )
+            })?;
+            let names = cx
+                .background_spawn({
+                    let source = source.clone();
+                    async move { code_block_languages(&source) }
+                })
+                .await;
+            for name in names {
+                if this.read_with(cx, |this, _| this.languages.contains_key(&name))? {
+                    continue;
+                }
+                if let Ok(language) = registry.language_for_name_or_extension(&name).await {
+                    this.update(cx, |this, _| this.languages.insert(name, language))?;
+                }
+            }
+            let renderer = this.read_with(cx, |this, cx| HtmlRenderer {
+                languages: this.languages.clone(),
+                syntax: cx.theme().syntax().clone(),
+                diagram_theme: diagram_theme(cx.theme()),
+                diagram_font: this.diagram_font.clone(),
+            })?;
+            let html = cx
+                .background_spawn(async move { renderer.render(&source) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.html = Some(html.into());
+                this.post_html(cx);
+            })
+        });
+    }
+
+    fn post_html(&self, cx: &mut App) {
+        let Some(html) = self.html.clone() else {
+            return;
+        };
+        let message = json!({ "type": "render", "html": html, "base": self.base });
+        self.post(&message, cx);
+    }
+
+    fn post(&self, message: &serde_json::Value, cx: &mut App) {
+        if let Some(view) = self.view.upgrade() {
+            view.update(cx, |view, _| view.post_message(message));
+        }
+    }
+
+    fn handle_message(
+        &mut self,
+        message: &serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let line = message.get("line").and_then(serde_json::Value::as_f64);
+        match (
+            message.get("type").and_then(serde_json::Value::as_str),
+            line,
+        ) {
+            (Some("ready"), _) => {
+                self.post_html(cx);
+                self.row_from_page = None;
+                self.scroll_page(window, cx);
+            }
+            (Some("scrolled"), Some(line)) => self.scroll_editor(line, window, cx),
+            (Some("reveal"), Some(line)) => self.reveal_line(line, window, cx),
+            (Some("openLink"), _) => {
+                if let Some(href) = message.get("href").and_then(serde_json::Value::as_str) {
+                    self.open_link(href, window, cx);
+                }
+            }
+            _ => log::debug!("unexpected message from the Markdown preview: {message}"),
+        }
+    }
+
+    /// Scrolls the page to the line at the top of the editor, with the fraction of it that is
+    /// scrolled past.
+    fn scroll_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let line = self.editor.update(cx, |editor, cx| {
+            let position = editor.scroll_position(cx);
+            let snapshot = editor.snapshot(window, cx);
+            let row = DisplayRow(position.y.max(0.).floor() as u32);
+            let point = DisplayPoint::new(row, 0).to_point(&snapshot.display_snapshot);
+            point.row as f64 + position.y.fract()
+        });
+        let row = line as u32;
+        if self.row_from_page.take() == Some(row) {
+            self.row_from_page = Some(row);
+            return;
+        }
+        self.post(&json!({ "type": "scrollToLine", "line": line }), cx);
+    }
+
+    fn scroll_editor(&mut self, line: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let row = line.max(0.).floor() as u32;
+        self.row_from_page = Some(row);
+        self.editor.update(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let row = row.min(snapshot.max_point().row);
+            let anchor = snapshot.anchor_before(Point::new(row, 0));
+            editor.set_scroll_anchor(
+                ScrollAnchor {
+                    anchor,
+                    offset: gpui::Point::new(0., line.fract()),
+                },
+                window,
+                cx,
+            );
+        });
+    }
+
+    fn reveal_line(&mut self, line: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.editor.clone();
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.activate_item(&editor, true, true, window, cx)
+            });
+        }
+        editor.update(cx, |editor, cx| {
+            let max_row = editor.buffer().read(cx).snapshot(cx).max_point().row;
+            let point = Point::new((line.max(0.) as u32).min(max_row), 0);
+            editor.change_selections(
+                SelectionEffects::scroll(Autoscroll::center()),
+                window,
+                cx,
+                |selections| selections.select_ranges([point..point]),
+            );
+        });
+    }
+
+    /// Opens a file of the worktree in the workspace, and other addresses as links elsewhere
+    /// are opened.
+    fn open_link(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let local = url::Url::parse(href).ok().and_then(|url| {
+            if url.scheme() != WEBVIEW_SCHEME || url.host_str() != Some(OWNER) {
+                return None;
+            }
+            let path = urlencoding::decode(url.path().trim_start_matches('/')).ok()?;
+            Some(self.root.join(path.as_ref()))
+        });
+        match local {
+            Some(path) => {
+                if let Some(workspace) = self.workspace.upgrade() {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace
+                            .open_abs_path(path, OpenOptions::default(), window, cx)
+                            .detach_and_prompt_err(
+                                &t!("Could not open file"),
+                                window,
+                                cx,
+                                |_, _, _| None,
+                            );
+                    });
+                }
+            }
+            None if href.starts_with(WEBVIEW_SCHEME) => {}
+            None => workspace::open_link(href, window, cx),
+        }
     }
 }
 

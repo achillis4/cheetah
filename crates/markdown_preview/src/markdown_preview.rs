@@ -33,7 +33,10 @@ actions!(
         /// Opens a following markdown preview that syncs with the editor.
         OpenFollowingPreview,
         /// Closes the markdown preview and returns focus to the source editor.
-        CloseAndReturnToEditor
+        CloseAndReturnToEditor,
+        /// Opens a preview of the Markdown file as a web page, to the side, which scrolls with
+        /// the editor. It needs the built-in browser.
+        OpenWebPreview
     ]
 );
 
@@ -45,6 +48,7 @@ pub fn init(cx: &mut App) {
             return;
         };
         markdown_preview_view::MarkdownPreviewView::register(workspace, window, cx);
+        markdown_html::register(workspace);
     })
     .detach();
 }

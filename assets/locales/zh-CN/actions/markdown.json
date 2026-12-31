@@ -23,6 +23,10 @@
     "name": "打开侧边预览",
     "description": "在拆分窗格中打开 Markdown 预览。"
   },
+  "markdown::OpenWebPreview": {
+    "name": "以网页打开预览",
+    "description": "在侧边以网页打开 Markdown 文件的预览，并随编辑器滚动。需要内置浏览器。"
+  },
   "markdown::ScrollDown": {
     "name": "向下滚动",
     "description": "向下滚动大约一个可见行。"

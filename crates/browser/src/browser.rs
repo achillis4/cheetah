@@ -39,11 +39,12 @@ use futures::{
     channel::{mpsc, oneshot},
 };
 use gpui::{
-    Action, Anchor, AnyElement, App, Bounds, Context, CursorStyle, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, Global, HitboxBehavior,
-    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathPromptOptions, Pixels, Point, Render, ScrollWheelEvent, SharedUri, Subscription, Task,
-    UTF16Selection, WeakEntity, Window, actions, anchored, canvas, deferred, img, size,
+    Action, Anchor, AnyElement, AnyEntity, App, Bounds, Context, CursorStyle, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, Global,
+    HitboxBehavior, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, ScrollWheelEvent,
+    SharedUri, Subscription, Task, UTF16Selection, WeakEntity, Window, actions, anchored, canvas,
+    deferred, img, size,
 };
 use i18n::t;
 use notifications::status_toast::StatusToast;
@@ -579,6 +580,8 @@ impl Settings for BrowserSettings {
 
 struct WebviewMode {
     options: WebviewOptions,
+    /// What renders the page, kept for as long as the view.
+    owner: Option<AnyEntity>,
     /// Whether the page was closed while hidden, to be opened again when shown.
     released: bool,
     release_task: Task<()>,
@@ -1033,6 +1036,7 @@ impl BrowserView {
         this.url = url.into();
         this.webview = Some(WebviewMode {
             options,
+            owner: None,
             released: false,
             release_task: Task::ready(()),
             title,
@@ -1050,6 +1054,14 @@ impl BrowserView {
         {
             let result = engine.evaluate(&webview::receive_script(message), ScriptWorld::Page);
             drop(result);
+        }
+    }
+
+    /// Keeps what renders a web view's page, and holds the view only weakly, for as long as
+    /// the view.
+    pub fn set_webview_owner(&mut self, owner: AnyEntity) {
+        if let Some(webview) = self.webview.as_mut() {
+            webview.owner = Some(owner);
         }
     }
 
