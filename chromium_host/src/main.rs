@@ -1132,7 +1132,57 @@ fn remove_stale_caches(directory: &Path) {
     }
 }
 
+/// Checks for what Chromium's sandbox is made of. Without it Chromium stops at once, and only says
+/// why in its log. This forks, so it has to run before there are other threads.
+fn check_sandbox() -> Result<()> {
+    // Set to use Chromium's older sandbox, a setuid program, instead.
+    if std::env::var_os("CHROME_DEVEL_SANDBOX").is_some() {
+        return Ok(());
+    }
+    // SAFETY: there is one thread, and the child only makes system calls before it exits.
+    let allowed = unsafe {
+        match libc::fork() {
+            -1 => return Err(std::io::Error::last_os_error()).context("fork failed"),
+            0 => {
+                // Ubuntu's AppArmor rules allow the first call, but no capabilities inside the
+                // new namespace, which the second one needs.
+                let allowed = libc::unshare(libc::CLONE_NEWUSER) == 0
+                    && libc::unshare(libc::CLONE_NEWPID | libc::CLONE_NEWNET) == 0;
+                libc::_exit(i32::from(!allowed));
+            }
+            child => {
+                let mut status = 0;
+                libc::waitpid(child, &mut status, 0) == child
+                    && libc::WIFEXITED(status)
+                    && libc::WEXITSTATUS(status) == 0
+            }
+        }
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "Chromium's sandbox needs unprivileged user namespaces, which this system doesn't allow. \
+        Ubuntu 23.10 and later need an AppArmor profile for {}.",
+        std::env::current_exe()?.display()
+    ))
+}
+
 fn main() -> Result<()> {
+    let result = run();
+    if let Err(error) = &result {
+        // Tab 0 stands for all of them.
+        send(
+            0,
+            &Event::Crashed {
+                reason: format!("{error:#}"),
+            },
+        );
+    }
+    result
+}
+
+fn run() -> Result<()> {
     api_hash(sys::CEF_API_VERSION_LAST, 0);
 
     let args = Args::new();
@@ -1146,6 +1196,8 @@ fn main() -> Result<()> {
     if code >= 0 {
         std::process::exit(code);
     }
+
+    check_sandbox()?;
 
     // Each host has its own profile, because Chromium allows one process per profile.
     let caches = cache_directory()?;

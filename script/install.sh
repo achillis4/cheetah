@@ -85,6 +85,17 @@ main() {
     fi
 }
 
+check_libraries() {
+    if [ -f "$1" ] && command -v ldd >/dev/null 2>&1; then
+        missing="$(ldd "$1" 2>/dev/null | sed -n 's/^[[:space:]]*\(.*\) => not found$/\1/p' | sort -u)"
+        if [ -n "$missing" ]; then
+            echo "Warning: your system is missing libraries that $2 needs:"
+            echo "$missing" | sed 's/^/    /'
+            echo "Install them with your package manager, or $2 will fail to start."
+        fi
+    fi
+}
+
 linux() {
     if [ -n "$bundle_path" ]; then
         cp "$bundle_path" "$temp/cheetah-linux-$arch.tar.gz"
@@ -117,15 +128,9 @@ linux() {
     mkdir -p "$HOME/.local/cheetah$suffix.app"
     tar -xzf "$temp/cheetah-linux-$arch.tar.gz" -C "$HOME/.local/"
 
-    wu_editor="$HOME/.local/cheetah$suffix.app/libexec/cheetah-editor"
-    if [ -f "$wu_editor" ] && command -v ldd >/dev/null 2>&1; then
-        missing="$(ldd "$wu_editor" 2>/dev/null | sed -n 's/^[[:space:]]*\(.*\) => not found$/\1/p')"
-        if [ -n "$missing" ]; then
-            echo "Warning: your system is missing libraries that Cheetah needs:"
-            echo "$missing" | sed 's/^/    /'
-            echo "Install them with your package manager, or Cheetah will fail to start."
-        fi
-    fi
+    libexec="$HOME/.local/cheetah$suffix.app/libexec"
+    check_libraries "$libexec/cheetah-editor" "Cheetah"
+    check_libraries "$libexec/cheetah-chromium-host/cheetah-chromium-host" "Cheetah's browser"
 
     # Setup ~/.local directories
     mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications"

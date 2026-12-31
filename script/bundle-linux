@@ -135,6 +135,12 @@ mkdir -p "${wu_dir}/bin" "${wu_dir}/libexec"
 cp "${target_dir}/${target_triple}/release/wu" "${wu_dir}/libexec/cheetah-editor"
 cp "${target_dir}/${target_triple}/release/cli" "${wu_dir}/bin/cheetah"
 
+# Chromium for the browser, a program of its own with its own libraries
+env -u RUSTFLAGS script/build-chromium-host
+cp -r chromium_host/target/bundle "${wu_dir}/libexec/cheetah-chromium-host"
+cargo about generate --fail -c script/licenses/zed-licenses.toml -m chromium_host/Cargo.toml \
+    script/licenses/template.md.hbs > "${wu_dir}/libexec/cheetah-chromium-host/licenses.md"
+
 # Libs
 # Bundle libstdc++ so older supported systems can run binaries built with our
 # toolchain even when their system libstdc++.so.6 lacks required GLIBCXX symbols.

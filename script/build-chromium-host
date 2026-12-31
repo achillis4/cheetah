@@ -24,4 +24,9 @@ done
 for locale in en-US en-GB zh-CN; do
   cp "$built/locales/$locale.pak" "$bundle/locales/"
 done
+# Chromium's licenses, and CEF's own, which its archive only has in the headers.
+cp "$built/CREDITS.html" "$bundle/"
+sed -n '/^\/\/ Copyright/,/DAMAGE\.$/s,^// \{0\,1\},,p' "$CEF_PATH"/*/cef_linux_*/include/cef_app.h \
+  >"$bundle/LICENSE.txt"
+[ -s "$bundle/LICENSE.txt" ]
 du -sh "$bundle"

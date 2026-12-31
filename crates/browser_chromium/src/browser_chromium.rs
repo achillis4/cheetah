@@ -257,6 +257,7 @@ async fn read_events(
     tabs: Tabs,
     running: Arc<AtomicBool>,
 ) {
+    let mut stop_reason = String::from("The Chromium process stopped.");
     let mut lines = stdout.lines();
     while let Some(line) = lines.next().await {
         let Ok(line) = line else { break };
@@ -271,12 +272,7 @@ async fn read_events(
         let event = match event {
             HostEvent::Ready => continue,
             HostEvent::Crashed { reason } if tab == 0 => {
-                for channel in tabs.values() {
-                    channel
-                        .events
-                        .unbounded_send(BrowserEvent::Crashed(reason.clone()))
-                        .ok();
-                }
+                stop_reason = reason;
                 continue;
             }
             HostEvent::Crashed { reason } => BrowserEvent::Crashed(reason),
@@ -323,9 +319,7 @@ async fn read_events(
         for channel in tabs.values() {
             channel
                 .events
-                .unbounded_send(BrowserEvent::Crashed(
-                    "The Chromium process stopped.".into(),
-                ))
+                .unbounded_send(BrowserEvent::Crashed(stop_reason.clone()))
                 .ok();
         }
     }
@@ -534,6 +528,34 @@ mod tests {
                 height: 20
             }
         ));
+    }
+
+    #[test]
+    fn test_tabs_hear_why_the_host_stopped() {
+        let stopped = |output: &'static str| {
+            let (events, mut received) = mpsc::unbounded();
+            let tabs = Tabs::default();
+            tabs.lock().unwrap().insert(
+                1,
+                TabChannel {
+                    events,
+                    surface_id: SurfaceId::new(),
+                    latest_frame: LatestFrame::default(),
+                },
+            );
+            let running = Arc::new(AtomicBool::new(true));
+            smol::block_on(read_events(0, output.as_bytes(), tabs, running.clone()));
+            assert!(!running.load(Ordering::Acquire));
+            received.try_recv().unwrap()
+        };
+        assert_eq!(
+            stopped("{\"tab\":0,\"type\":\"crashed\",\"reason\":\"No sandbox\"}\n"),
+            BrowserEvent::Crashed("No sandbox".into())
+        );
+        assert_eq!(
+            stopped(""),
+            BrowserEvent::Crashed("The Chromium process stopped.".into())
+        );
     }
 
     #[test]

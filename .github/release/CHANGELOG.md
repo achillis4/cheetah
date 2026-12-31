@@ -16,6 +16,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Compare two branches with "Compare Branches…" in the Git panel, or any commit with a branch or another commit from its menu in the Graph.
 - Show the check results of a pull request, check it out, and comment on several lines at once, in a pull request review.
 - Show changed images before and after the change, from the Git panel and in commits, comparisons and pull requests.
+- Open web pages in a tab with `browser: open` on Linux. Pages are shown by Chromium, which comes with Cheetah and adds about 330 MB.
 
 ## 1.9.1 - 2026-12-30
 
