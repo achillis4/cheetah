@@ -20,7 +20,9 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow};
-use browser::{BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput};
+use browser::{
+    BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, PageDialog, PageDialogKind,
+};
 use futures::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, StreamExt as _, channel::mpsc,
 };
@@ -86,6 +88,10 @@ enum HostCommand {
     },
     Focus,
     Blur,
+    AnswerDialog {
+        accept: bool,
+        text: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -93,6 +99,16 @@ struct Outgoing {
     tab: u64,
     #[serde(flatten)]
     command: HostCommand,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DialogKind {
+    Alert,
+    Confirm,
+    Prompt,
+    Leave,
+    Reload,
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +139,13 @@ enum HostEvent {
     Tooltip {
         text: String,
     },
+    Dialog {
+        kind: DialogKind,
+        url: String,
+        message: String,
+        default_text: String,
+    },
+    DialogClosed,
     Crashed {
         reason: String,
     },
@@ -314,6 +337,23 @@ async fn read_events(
             HostEvent::Url { url } => BrowserEvent::UrlChanged(url),
             HostEvent::Cursor { cursor } => BrowserEvent::CursorChanged(cursor_style(&cursor)),
             HostEvent::Tooltip { text } => BrowserEvent::TooltipChanged(text),
+            HostEvent::Dialog {
+                kind,
+                url,
+                message,
+                default_text,
+            } => BrowserEvent::DialogRequested(PageDialog {
+                kind: match kind {
+                    DialogKind::Alert => PageDialogKind::Alert,
+                    DialogKind::Confirm => PageDialogKind::Confirm,
+                    DialogKind::Prompt => PageDialogKind::Prompt { default_text },
+                    DialogKind::Leave => PageDialogKind::LeavePage { reloading: false },
+                    DialogKind::Reload => PageDialogKind::LeavePage { reloading: true },
+                },
+                url,
+                message,
+            }),
+            HostEvent::DialogClosed => BrowserEvent::DialogClosed,
             HostEvent::Loading { loading } => BrowserEvent::LoadingChanged(loading),
             HostEvent::History {
                 can_go_back,
@@ -479,6 +519,10 @@ impl BrowserEngine for ChromiumEngine {
 
     fn blur(&mut self) {
         self.send(HostCommand::Blur);
+    }
+
+    fn answer_dialog(&mut self, accept: bool, text: Option<String>) {
+        self.send(HostCommand::AnswerDialog { accept, text });
     }
 
     fn frame(&mut self) -> Option<SurfaceFrame> {

@@ -9,8 +9,11 @@
 
 #[cfg(target_os = "macos")]
 pub mod native_view;
+mod page_dialog;
 
 use std::rc::Rc;
+
+pub use page_dialog::{PageDialog, PageDialogKind};
 
 use anyhow::Result;
 use editor::Editor;
@@ -22,6 +25,7 @@ use gpui::{
     Window, actions, canvas,
 };
 use i18n::t;
+use page_dialog::OpenDialog;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use ui::{IconButton, IconName, Tooltip, prelude::*};
@@ -77,6 +81,10 @@ pub enum BrowserEvent {
     CursorChanged(CursorStyle),
     /// The tooltip of what is under the mouse in a frames-mode engine, or nothing.
     TooltipChanged(String),
+    /// The page asks something, and waits for [`BrowserEngine::answer_dialog`].
+    DialogRequested(PageDialog),
+    /// The page no longer waits for an answer.
+    DialogClosed,
 }
 
 /// Input for frames-mode engines. Positions are in logical pixels from the top left of the
@@ -133,6 +141,9 @@ pub trait BrowserEngine {
     /// GPUI focus left the page, for a modal, a menu or the address bar. A native view hands the
     /// keyboard back to GPUI's view, or keys meant for GPUI would still reach the page.
     fn blur(&mut self) {}
+    /// Answers the page's last [`BrowserEvent::DialogRequested`]. `text` is what was typed when
+    /// a [`PageDialogKind::Prompt`] is accepted.
+    fn answer_dialog(&mut self, _accept: bool, _text: Option<String>) {}
     /// The latest frame of a frames-mode engine.
     #[cfg(target_os = "macos")]
     fn frame(&mut self) -> Option<core_video::pixel_buffer::CVPixelBuffer> {
@@ -241,6 +252,7 @@ pub struct BrowserView {
     tooltip: SharedString,
     /// A new tooltip gets its own element, because one on screen keeps its text.
     tooltip_generation: usize,
+    dialog: Option<OpenDialog>,
     content_bounds: Option<Bounds<Pixels>>,
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
@@ -290,6 +302,7 @@ impl BrowserView {
             cursor: CursorStyle::default(),
             tooltip: SharedString::default(),
             tooltip_generation: 0,
+            dialog: None,
             content_bounds: None,
             shown: false,
             _event_task: event_task,
@@ -352,6 +365,7 @@ impl BrowserView {
         self.can_go_forward = false;
         self.cursor = CursorStyle::default();
         self.tooltip = SharedString::default();
+        self.close_dialog(window, cx);
         self.content_bounds = None;
         self.shown = false;
         true
@@ -385,14 +399,7 @@ impl BrowserView {
                 self.title = title.into();
                 cx.emit(BrowserViewEvent::TitleChanged);
             }
-            BrowserEvent::UrlChanged(url) => {
-                if !self.address_bar.focus_handle(cx).is_focused(window) {
-                    self.address_bar
-                        .update(cx, |editor, cx| editor.set_text(url.as_str(), window, cx));
-                }
-                self.url = url.into();
-                cx.emit(BrowserViewEvent::TitleChanged);
-            }
+            BrowserEvent::UrlChanged(url) => self.show_url(url, window, cx),
             BrowserEvent::LoadProgress(progress) => self.progress = progress.clamp(0., 1.),
             BrowserEvent::LoadingChanged(loading) => {
                 self.loading = loading;
@@ -409,17 +416,33 @@ impl BrowserView {
             }
             BrowserEvent::FrameReady => {}
             BrowserEvent::CursorChanged(cursor) => self.cursor = cursor,
+            // Chromium repeats it with every mouse move.
+            BrowserEvent::TooltipChanged(tooltip) if self.tooltip == tooltip => return,
             BrowserEvent::TooltipChanged(tooltip) => {
                 self.tooltip = tooltip.into();
                 self.tooltip_generation += 1;
             }
+            BrowserEvent::DialogRequested(dialog) => self.show_dialog(dialog, window, cx),
+            BrowserEvent::DialogClosed => {
+                self.close_dialog(window, cx);
+            }
             BrowserEvent::PageFocused => window.focus(&self.focus_handle, cx),
             BrowserEvent::Crashed(reason) => {
+                self.close_dialog(window, cx);
                 self.loading = false;
                 self.crash = Some(reason.into());
             }
         }
         cx.notify();
+    }
+
+    fn show_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.address_bar.focus_handle(cx).is_focused(window) {
+            self.address_bar
+                .update(cx, |editor, cx| editor.set_text(url.as_str(), window, cx));
+        }
+        self.url = url.into();
+        cx.emit(BrowserViewEvent::TitleChanged);
     }
 
     fn go_back(&mut self, _: &GoBack, _: &mut Window, _: &mut Context<Self>) {
@@ -681,6 +704,7 @@ impl Render for BrowserView {
                                 .tooltip(Tooltip::text(self.tooltip.clone())),
                         )
                     })
+                    .children(self.render_dialog(cx))
                     .when_some(
                         self.crash.clone().or(self.engine_error.clone()),
                         |this, message| {
@@ -732,7 +756,8 @@ impl Item for BrowserView {
         Some(Icon::new(IconName::Public))
     }
 
-    fn deactivated(&mut self, _: &mut Window, _: &mut Context<Self>) {
+    fn deactivated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.answer_dialog(false, window, cx);
         self.hide();
     }
 }
@@ -780,6 +805,12 @@ mod tests {
             self.0.borrow_mut().calls.push(format!("visible {visible}"));
         }
         fn focus(&mut self, _: &mut Window) {}
+        fn answer_dialog(&mut self, accept: bool, text: Option<String>) {
+            self.0
+                .borrow_mut()
+                .calls
+                .push(format!("answer {accept} {text:?}"));
+        }
         fn handle_input(&mut self, input: BrowserInput) {
             if let BrowserInput::KeyDown { keystroke } = input {
                 self.0
@@ -865,6 +896,17 @@ mod tests {
             assert!(view.can_go_back);
         });
 
+        for tooltip in ["Docs", "Docs", "More"] {
+            events
+                .unbounded_send(BrowserEvent::TooltipChanged(tooltip.into()))
+                .unwrap();
+        }
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.tooltip, "More");
+            assert_eq!(view.tooltip_generation, 2, "a repeated tooltip stays");
+        });
+
         view.update_in(cx, |view, window, cx| {
             view.go_back(&GoBack, window, cx);
             view.reload(&Reload, window, cx);
@@ -876,6 +918,55 @@ mod tests {
         });
         cx.simulate_keystrokes("a");
         assert_eq!(take_calls(&log), ["key a"]);
+
+        let ask = |kind| {
+            events
+                .unbounded_send(BrowserEvent::DialogRequested(PageDialog {
+                    kind,
+                    url: "https://example.com/".into(),
+                    message: "Sure?".into(),
+                }))
+                .unwrap();
+        };
+        ask(PageDialogKind::Confirm);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("a");
+        cx.dispatch_action(menu::Cancel);
+        assert_eq!(
+            take_calls(&log),
+            ["answer false None"],
+            "keys stay out of a page that waits for an answer"
+        );
+        ask(PageDialogKind::Prompt {
+            default_text: "old".into(),
+        });
+        cx.run_until_parked();
+        cx.simulate_input("new");
+        cx.dispatch_action(menu::Confirm);
+        assert_eq!(take_calls(&log), [r#"answer true Some("new")"#]);
+        view.update_in(cx, |view, window, cx| {
+            view.navigate("b.example", window, cx)
+        });
+        ask(PageDialogKind::LeavePage { reloading: false });
+        cx.run_until_parked();
+        cx.dispatch_action(menu::Cancel);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.url, "https://example.com/");
+            assert_eq!(view.address_bar.read(cx).text(cx), "https://example.com/");
+        });
+        assert_eq!(
+            take_calls(&log),
+            ["navigate https://b.example", "answer false None"]
+        );
+        ask(PageDialogKind::Alert);
+        events.unbounded_send(BrowserEvent::DialogClosed).unwrap();
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, _| {
+            assert!(view.dialog.is_none());
+            assert!(view.focus_handle.is_focused(window));
+        });
+        assert_eq!(take_calls(&log), Vec::<String>::new());
+
         view.update_in(cx, |view, window, cx| {
             view.focus_address_bar(&FocusAddressBar, window, cx);
         });
@@ -910,7 +1001,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             take_calls(&log),
-            ["navigate https://example.com", "bounds", "visible true"],
+            ["navigate https://example.com/", "bounds", "visible true"],
             "a new engine shows the page again"
         );
         view.read_with(cx, |view, _| {

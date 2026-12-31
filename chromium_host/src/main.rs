@@ -91,6 +91,10 @@ enum Command {
     },
     Focus,
     Blur,
+    AnswerDialog {
+        accept: bool,
+        text: Option<String>,
+    },
     Quit,
 }
 
@@ -133,6 +137,14 @@ enum Event {
     Tooltip {
         text: String,
     },
+    /// The page waits for `AnswerDialog`.
+    Dialog {
+        kind: &'static str,
+        url: String,
+        message: String,
+        default_text: String,
+    },
+    DialogClosed,
     Crashed {
         reason: String,
     },
@@ -412,6 +424,7 @@ struct Tab {
     visible: Cell<bool>,
     pressed_buttons: Cell<u32>,
     last_click: Cell<Option<Click>>,
+    dialog: RefCell<Option<JsdialogCallback>>,
 }
 
 impl Default for Tab {
@@ -424,6 +437,7 @@ impl Default for Tab {
             visible: Cell::new(false),
             pressed_buttons: Cell::default(),
             last_click: Cell::default(),
+            dialog: RefCell::default(),
         }
     }
 }
@@ -579,6 +593,9 @@ fn handle(id: u64, command: Command) {
         }
         Command::Close => {
             let closed = TABS.with(|tabs| tabs.borrow_mut().remove(&id));
+            if let Some(dialog) = closed.as_ref().and_then(|state| state.dialog.take()) {
+                dialog.cont(0, None);
+            }
             let browser = closed.and_then(|state| state.browser.borrow_mut().take());
             if let Some(host) = browser.and_then(|browser| browser.host()) {
                 host.close_browser(1);
@@ -705,6 +722,12 @@ fn handle(id: u64, command: Command) {
             }
             if let Some(host) = host {
                 send_key(&host, &key, text.as_deref(), down, modifiers);
+            }
+        }
+        Command::AnswerDialog { accept, text } => {
+            if let Some(dialog) = state.dialog.take() {
+                let text = text.map(|text| CefString::from(text.as_str()));
+                dialog.cont(accept.into(), text.as_ref());
             }
         }
         Command::Blur => {
@@ -896,6 +919,10 @@ wrap_client! {
 
         fn display_handler(&self) -> Option<DisplayHandler> {
             Some(HostDisplayHandler::new(self.tab))
+        }
+
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(HostDialogHandler::new(self.tab))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
@@ -1128,6 +1155,78 @@ wrap_display_handler! {
                 },
             );
             1
+        }
+    }
+}
+
+fn ask(tab_id: u64, event: Event, callback: Option<&mut JsdialogCallback>) -> bool {
+    let (Some(state), Some(callback)) = (tab(tab_id), callback) else {
+        return false;
+    };
+    if let Some(previous) = state.dialog.replace(Some(callback.clone())) {
+        previous.cont(0, None);
+    }
+    send(tab_id, &event);
+    true
+}
+
+wrap_jsdialog_handler! {
+    struct HostDialogHandler {
+        tab: u64,
+    }
+
+    impl JsdialogHandler {
+        fn on_jsdialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
+            dialog_type: JsdialogType,
+            message: Option<&CefString>,
+            default_text: Option<&CefString>,
+            callback: Option<&mut JsdialogCallback>,
+            suppress_message: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let event = Event::Dialog {
+                kind: match dialog_type {
+                    JsdialogType::CONFIRM => "confirm",
+                    JsdialogType::PROMPT => "prompt",
+                    _ => "alert",
+                },
+                url: origin_url.map(CefString::to_string).unwrap_or_default(),
+                message: message.map(CefString::to_string).unwrap_or_default(),
+                default_text: default_text.map(CefString::to_string).unwrap_or_default(),
+            };
+            let asked = ask(self.tab, event, callback);
+            if !asked && let Some(suppress_message) = suppress_message {
+                *suppress_message = 1;
+            }
+            asked.into()
+        }
+
+        fn on_before_unload_dialog(
+            &self,
+            browser: Option<&mut Browser>,
+            message: Option<&CefString>,
+            is_reload: ::std::os::raw::c_int,
+            callback: Option<&mut JsdialogCallback>,
+        ) -> ::std::os::raw::c_int {
+            let url = browser
+                .and_then(|browser| browser.main_frame())
+                .map(|frame| CefString::from(&frame.url()).to_string())
+                .unwrap_or_default();
+            let event = Event::Dialog {
+                kind: if is_reload != 0 { "reload" } else { "leave" },
+                url,
+                message: message.map(CefString::to_string).unwrap_or_default(),
+                default_text: String::new(),
+            };
+            ask(self.tab, event, callback).into()
+        }
+
+        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            if tab(self.tab).is_some_and(|state| state.dialog.take().is_some()) {
+                send(self.tab, &Event::DialogClosed);
+            }
         }
     }
 }

@@ -1,9 +1,18 @@
 {
   "Back": "返回",
+  "Cancel": "取消",
+  "Changes you made may not be saved.": "你所做的更改可能不会保存。",
   "Enter a URL or search": "输入网址或搜索",
   "Forward": "前进",
+  "Leave": "离开",
+  "Leave this page?": "离开此页面？",
   "New Tab": "新标签页",
+  "OK": "确定",
   "Reload": "重新加载",
+  "Reload this page?": "重新加载此页面？",
+  "Stay": "留下",
   "Stop": "停止",
-  "This build has no browser engine.": "此版本没有浏览器引擎。"
+  "This build has no browser engine.": "此版本没有浏览器引擎。",
+  "This page says": "此页面显示",
+  "{site} says": "{site} 显示"
 }
