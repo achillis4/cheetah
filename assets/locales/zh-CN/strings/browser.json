@@ -1,6 +1,7 @@
 {
   "Add to Dictionary": "添加到词典",
   "Back": "返回",
+  "Can't open this page": "无法打开此页面",
   "Cancel": "取消",
   "Cancelled": "已取消",
   "Changes you made may not be saved.": "你所做的更改可能不会保存。",
@@ -40,6 +41,8 @@
   "Stop": "停止",
   "This build has no browser engine.": "此版本没有浏览器引擎。",
   "This page says": "此页面显示",
+  "This page stopped working": "此页面已停止运行",
+  "Try Again": "重试",
   "Undo": "撤销",
   "{received} of {total}": "{received} / {total}",
   "{selected} of {count}": "第 {selected} 个，共 {count} 个",

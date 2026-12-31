@@ -3,6 +3,9 @@
 //! nothing to Cheetah's size. Linux (WebKitGTK) and Windows (WebView2) would go through the
 //! same trait; the `wry` crate wraps all three.
 
+#[cfg(target_os = "macos")]
+mod delegate;
+
 use anyhow::Result;
 use browser::{BrowserEngine, BrowserEngineProvider, BrowserEvent};
 use futures::channel::mpsc;
@@ -46,8 +49,9 @@ mod macos {
     use futures::{StreamExt as _, channel::mpsc};
     use gpui::{App, BackgroundExecutor, Bounds, ForegroundExecutor, Pixels, Task, Window};
     use objc2::{
-        DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
-        runtime::AnyObject,
+        DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+        rc::Retained,
+        runtime::{AnyObject, ProtocolObject},
     };
     use objc2_app_kit::{NSView, NSWindow};
     use objc2_foundation::{
@@ -56,6 +60,8 @@ mod macos {
         NSURLRequest,
     };
     use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
+
+    use crate::delegate::PageDelegate;
 
     /// The web view's properties that make up [`PageState`], all documented as KVO compliant.
     const WEBVIEW_KEY_PATHS: [&str; 6] = [
@@ -208,6 +214,8 @@ mod macos {
         webview: Retained<WKWebView>,
         parent: Retained<NSView>,
         observer: Retained<PageObserver>,
+        /// The web view holds its delegate weakly.
+        _delegate: Retained<PageDelegate>,
         observed_window: Option<Retained<NSWindow>>,
         bounds: Option<Bounds<Pixels>>,
         foreground_executor: ForegroundExecutor,
@@ -245,6 +253,9 @@ mod macos {
                 )
             };
             webview.setHidden(true);
+            let delegate = PageDelegate::new(events.clone(), main_thread);
+            // SAFETY: the engine keeps the delegate alive for as long as the web view.
+            unsafe { webview.setNavigationDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
 
             // KVO reports changes while WebKit makes them, so nothing runs while the page is
             // quiet; the task reads the whole state once for each batch of changes.
@@ -288,6 +299,7 @@ mod macos {
                 webview,
                 parent,
                 observer,
+                _delegate: delegate,
                 observed_window,
                 bounds: None,
                 foreground_executor: cx.foreground_executor().clone(),

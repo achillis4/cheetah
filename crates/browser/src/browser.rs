@@ -27,7 +27,7 @@ use editor::Editor;
 use find_bar::FindBar;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
-    Action, Anchor, App, Bounds, Context, CursorStyle, ElementInputHandler, Entity,
+    Action, Anchor, AnyElement, App, Bounds, Context, CursorStyle, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Global, HitboxBehavior, KeyDownEvent,
     KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathPromptOptions, Pixels, Point, Render, ScrollWheelEvent, Subscription, Task, UTF16Selection,
@@ -39,7 +39,7 @@ use project::DirectoryLister;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{BrowserLinks, RegisterSetting, Settings, SettingsStore};
-use ui::{ContextMenu, IconButton, IconName, Tooltip, prelude::*};
+use ui::{ContextMenu, Headline, HeadlineSize, IconButton, IconName, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
     Workspace,
@@ -100,6 +100,12 @@ pub enum BrowserEvent {
     FrameReady,
     /// The engine or its content process stopped.
     Crashed(String),
+    /// A page could not be loaded: the server was unreachable, the address did not resolve, the
+    /// connection dropped. Not sent for loads the user or the page stopped.
+    LoadFailed {
+        url: String,
+        description: String,
+    },
     /// The page took keyboard focus, as a native view does when clicked.
     PageFocused,
     /// The mouse pointer the page of a frames-mode engine asks for.
@@ -444,6 +450,11 @@ pub enum BrowserViewEvent {
     Closed,
 }
 
+struct LoadError {
+    url: String,
+    description: SharedString,
+}
+
 pub struct BrowserView {
     focus_handle: FocusHandle,
     workspace: Option<WeakEntity<Workspace>>,
@@ -475,6 +486,7 @@ pub struct BrowserView {
     /// The latest first.
     downloads: Vec<Download>,
     dismissed_downloads: HashSet<u32>,
+    load_error: Option<LoadError>,
     content_bounds: Option<Bounds<Pixels>>,
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
@@ -548,6 +560,7 @@ impl BrowserView {
             page_menu: None,
             downloads: Vec::new(),
             dismissed_downloads: HashSet::default(),
+            load_error: None,
             content_bounds: None,
             shown: false,
             _event_task: event_task,
@@ -634,6 +647,7 @@ impl BrowserView {
         let url = url_from_input(input);
         self.url = url.clone().into();
         self.crash = None;
+        self.load_error = None;
         self.address_bar
             .update(cx, |editor, cx| editor.set_text(url.as_str(), window, cx));
         if let Some(engine) = self.engine.as_mut() {
@@ -655,6 +669,7 @@ impl BrowserView {
                 self.loading = loading;
                 if loading {
                     self.progress = 0.;
+                    self.load_error = None;
                 } else if self.find_bar.is_some() {
                     self.find(false, true, cx);
                 }
@@ -705,6 +720,18 @@ impl BrowserView {
                 }
                 self.loading = false;
                 self.crash = Some(reason.into());
+            }
+            BrowserEvent::LoadFailed { url, description } => {
+                self.loading = false;
+                let url = if url.is_empty() {
+                    self.url.to_string()
+                } else {
+                    url
+                };
+                self.load_error = Some(LoadError {
+                    url,
+                    description: description.into(),
+                });
             }
         }
         cx.notify();
@@ -807,6 +834,12 @@ impl BrowserView {
     }
 
     fn reload(&mut self, _: &Reload, window: &mut Window, cx: &mut Context<Self>) {
+        // After a failed load the engine may still be on the page before it, so retry the
+        // address that failed.
+        if let Some(error) = self.load_error.take() {
+            self.navigate(&error.url, window, cx);
+            return;
+        }
         self.crash = None;
         cx.notify();
         if self.restart_stopped_engine(window, cx) {
@@ -959,6 +992,73 @@ impl BrowserView {
             .justify_center()
             .child(Label::new(message).color(Color::Muted))
     }
+
+    /// A page in place of one that failed to load or whose process stopped, with a button that
+    /// tries again.
+    fn render_error_page(
+        &self,
+        title: SharedString,
+        details: Vec<SharedString>,
+        button_label: SharedString,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .max_w(px(480.))
+                    .gap_2()
+                    .p_4()
+                    .child(Headline::new(title).size(HeadlineSize::Small))
+                    .children(
+                        details
+                            .into_iter()
+                            .map(|detail| Label::new(detail).color(Color::Muted)),
+                    )
+                    .child(
+                        h_flex().pt_2().child(
+                            Button::new("browser-try-again", button_label)
+                                .style(ButtonStyle::Filled)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.reload(&Reload, window, cx)
+                                })),
+                        ),
+                    ),
+            )
+    }
+}
+
+impl BrowserView {
+    /// What covers the page, if it can't be shown.
+    fn overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(error) = &self.engine_error {
+            return Some(self.render_message(error.clone()).into_any_element());
+        }
+        if let Some(reason) = &self.crash {
+            return Some(
+                self.render_error_page(
+                    t!("This page stopped working"),
+                    vec![reason.clone()],
+                    t!("Reload"),
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        let error = self.load_error.as_ref()?;
+        Some(
+            self.render_error_page(
+                t!("Can't open this page"),
+                vec![error.description.clone(), error.url.clone().into()],
+                t!("Try Again"),
+                cx,
+            )
+            .into_any_element(),
+        )
+    }
 }
 
 impl Drop for BrowserView {
@@ -1104,18 +1204,15 @@ impl Render for BrowserView {
                         )
                     })
                     .children(self.render_dialog(cx))
-                    .when_some(
-                        self.crash.clone().or(self.engine_error.clone()),
-                        |this, message| {
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .bg(cx.theme().colors().editor_background)
-                                    .child(self.render_message(message)),
-                            )
-                        },
-                    ),
+                    .when_some(self.overlay(cx), |this, overlay| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(cx.theme().colors().editor_background)
+                                .child(overlay),
+                        )
+                    }),
             )
             .children(self.render_downloads(cx))
             .children(self.page_menu.as_ref().map(|(menu, position, _)| {
@@ -1418,6 +1515,46 @@ mod tests {
 
     fn take_calls(log: &Rc<RefCell<EngineLog>>) -> Vec<String> {
         std::mem::take(&mut log.borrow_mut().calls)
+    }
+
+    async fn browser_workspace(
+        cx: &mut TestAppContext,
+    ) -> (Rc<RefCell<EngineLog>>, Entity<Workspace>, VisualTestContext) {
+        let log = Rc::new(RefCell::new(EngineLog::default()));
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            AppState::test(cx);
+            editor::init(cx);
+            set_engine_provider(FakeProvider(log.clone()), cx);
+            enable_browser(cx);
+            crate::init(cx);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .update(cx, |multi_workspace, _, _| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        let cx = VisualTestContext::from_window(window.into(), cx);
+        (log, workspace, cx)
+    }
+
+    fn open_page(
+        url: &str,
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<BrowserView> {
+        workspace.update_in(cx, |workspace, window, cx| {
+            open(workspace, Some(url.into()), window, cx);
+        });
+        cx.run_until_parked();
+        workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_item_as::<BrowserView>(cx)
+            })
+            .unwrap()
     }
 
     fn states(view: &BrowserView) -> Vec<(u32, DownloadState)> {
@@ -1872,6 +2009,45 @@ mod tests {
             calls.contains(&"visible false".to_string()),
             "a tab that is no longer shown hides its page: {calls:?}"
         );
+    }
+
+
+    #[gpui::test]
+    async fn test_failed_load_shows_an_error_page_that_retries(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        take_calls(&log);
+
+        let events = log.borrow().events.clone().unwrap();
+        events
+            .unbounded_send(BrowserEvent::UrlChanged("https://example.com/a".into()))
+            .unwrap();
+        events
+            .unbounded_send(BrowserEvent::LoadFailed {
+                url: "https://unreachable.test/".into(),
+                description: "A server with the specified hostname could not be found.".into(),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.load_error.as_ref().unwrap().url,
+                "https://unreachable.test/"
+            );
+        });
+
+        view.update_in(cx, |view, window, cx| view.reload(&Reload, window, cx));
+        assert_eq!(take_calls(&log), ["navigate https://unreachable.test/"]);
+        view.read_with(cx, |view, _| assert!(view.load_error.is_none()));
+
+        events
+            .unbounded_send(BrowserEvent::Crashed("stopped".into()))
+            .unwrap();
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| view.reload(&Reload, window, cx));
+        assert_eq!(take_calls(&log), ["reload"]);
+        view.read_with(cx, |view, _| assert!(view.crash.is_none()));
     }
 
     #[gpui::test]
