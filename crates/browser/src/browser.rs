@@ -191,6 +191,12 @@ pub enum BrowserRequest {
         default_text: String,
         done: oneshot::Sender<Option<String>>,
     },
+    /// The user clicked a file input. `None`, or a dropped sender, chooses nothing.
+    ChooseFiles {
+        multiple: bool,
+        directories: bool,
+        done: oneshot::Sender<Option<Vec<PathBuf>>>,
+    },
 }
 
 /// A page an engine created, with the streams of what it reports.
@@ -515,7 +521,8 @@ fn open_requested_page(
         ),
         BrowserRequest::Alert { .. }
         | BrowserRequest::Confirm { .. }
-        | BrowserRequest::Prompt { .. } => return,
+        | BrowserRequest::Prompt { .. }
+        | BrowserRequest::ChooseFiles { .. } => return,
     };
     let pane = workspace
         .pane_for(opener)
@@ -1010,6 +1017,31 @@ impl BrowserView {
     ) {
         let (origin, message, kind) = match request {
             BrowserRequest::NewPage { .. } | BrowserRequest::OpenInNewTab { .. } => return,
+            BrowserRequest::ChooseFiles {
+                multiple,
+                directories,
+                done,
+            } => {
+                let paths = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories,
+                    multiple,
+                    prompt: None,
+                });
+                cx.background_spawn(async move {
+                    let paths = match paths.await {
+                        Ok(Ok(paths)) => paths,
+                        Ok(Err(error)) => {
+                            log::error!("could not choose files for the page: {error:#}");
+                            None
+                        }
+                        Err(_) => None,
+                    };
+                    done.send(paths).ok();
+                })
+                .detach();
+                return;
+            }
             BrowserRequest::Alert {
                 origin,
                 message,
@@ -2541,6 +2573,34 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(dropped.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    async fn test_file_inputs_ask_for_files(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        open_page("example.com", &workspace, cx);
+        let requests = log.borrow().requests.clone().unwrap();
+
+        let (done, mut chosen) = oneshot::channel();
+        requests
+            .unbounded_send(BrowserRequest::ChooseFiles {
+                multiple: true,
+                directories: false,
+                done,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|options| {
+            assert!(options.multiple && options.files && !options.directories);
+            Some(vec![PathBuf::from("/tmp/a.png")])
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            chosen.try_recv().unwrap(),
+            Some(Some(vec![PathBuf::from("/tmp/a.png")]))
+        );
     }
 
     #[gpui::test]

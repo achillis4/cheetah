@@ -23,7 +23,7 @@ log.workspace = true
 block2.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSEvent"] }
-objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSProcessInfo", "NSURLRequest"] }
+objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSPathUtilities", "NSProcessInfo", "NSURLRequest"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "objc2-app-kit",
     "objc2-core-foundation",
@@ -36,6 +36,7 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "WKWebViewConfiguration",
     "WKNavigation",
     "WKNavigationDelegate",
+    "WKOpenPanelParameters",
     "WKPreferences",
     "WKSecurityOrigin",
     "WKWindowFeatures",

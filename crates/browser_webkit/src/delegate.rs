@@ -11,10 +11,11 @@ use objc2::{
     runtime::Bool,
 };
 use objc2_app_kit::NSEventModifierFlags;
-use objc2_foundation::{NSError, NSObject, NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString, NSURL};
 use objc2_web_kit::{
     WKFrameInfo, WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
-    WKNavigationType, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWindowFeatures,
+    WKNavigationType, WKOpenPanelParameters, WKUIDelegate, WKWebView, WKWebViewConfiguration,
+    WKWindowFeatures,
 };
 
 use crate::macos::{EngineContext, WebKitEngine};
@@ -208,6 +209,45 @@ define_class!(
                     completion_handler.call((pointer,));
                 },
             );
+        }
+
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn run_open_panel(
+            &self,
+            _web_view: &WKWebView,
+            parameters: &WKOpenPanelParameters,
+            _frame: &WKFrameInfo,
+            completion_handler: &DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
+        ) {
+            let (done, answer) = oneshot::channel();
+            // SAFETY: getters on the parameters WebKit passed, on the main thread.
+            let (multiple, directories) = unsafe {
+                (
+                    parameters.allowsMultipleSelection(),
+                    parameters.allowsDirectories(),
+                )
+            };
+            self.request(BrowserRequest::ChooseFiles {
+                multiple,
+                directories,
+                done,
+            });
+            let completion_handler = completion_handler.copy();
+            answer_later(self.executor(), answer, None, move |paths| {
+                let urls = paths.map(|paths: Vec<std::path::PathBuf>| {
+                    let urls = paths
+                        .iter()
+                        .map(|path| {
+                            NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
+                        })
+                        .collect::<Vec<_>>();
+                    NSArray::from_retained_slice(&urls)
+                });
+                let pointer = urls.as_deref().map_or(std::ptr::null_mut(), |urls| {
+                    std::ptr::from_ref(urls).cast_mut()
+                });
+                completion_handler.call((pointer,));
+            });
         }
     }
 );
