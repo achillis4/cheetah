@@ -1099,8 +1099,11 @@ impl MarkdownPreviewView {
         cx.notify();
     }
 
+    // The offsets are set directly, rather than once the content is laid out, because the
+    // markdown decides from the offset which blocks it lays out.
     fn scroll_to_top(&mut self, _: &ScrollToTop, _window: &mut Window, cx: &mut Context<Self>) {
-        self.scroll_handle.scroll_to_item(0);
+        let offset = self.scroll_handle.offset();
+        self.scroll_handle.set_offset(point(offset.x, Pixels::ZERO));
         cx.notify();
     }
 
@@ -1110,7 +1113,9 @@ impl MarkdownPreviewView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.scroll_handle.scroll_to_bottom();
+        let offset = self.scroll_handle.offset();
+        let max_offset = self.scroll_handle.max_offset();
+        self.scroll_handle.set_offset(point(offset.x, -max_offset.y));
         cx.notify();
     }
 
