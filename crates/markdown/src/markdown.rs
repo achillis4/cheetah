@@ -1175,8 +1175,10 @@ impl Markdown {
             let (parsed, images_by_source_offset) = parsed.await;
 
             this.update(cx, |this, cx| {
+                this.root_block_layout = this
+                    .root_block_layout
+                    .carry_over(&this.parsed_markdown, &parsed);
                 this.parsed_markdown = parsed;
-                this.root_block_layout = RootBlockLayout::default();
                 this.images_by_source_offset = images_by_source_offset;
                 if this.active_root_block.is_some_and(|block_index| {
                     block_index >= this.parsed_markdown.root_block_starts.len()
@@ -2623,6 +2625,10 @@ impl MarkdownElement {
                 && last + 1 == layout.heights.len()
             {
                 layout.trailing = Some(bounds.size.height - bottom);
+            }
+            #[cfg(test)]
+            {
+                layout.most_measured = layout.most_measured.max(layout.measured_tops.len());
             }
             if let Some(rendered_range) = &plan.rendered_range
                 && (visible_range.start < rendered_range.start
@@ -5239,6 +5245,9 @@ struct RootBlockLayout {
     block_events: Option<Option<Arc<[Range<usize>]>>>,
     #[cfg(test)]
     measured_tops: Vec<(usize, Pixels)>,
+    /// The most blocks laid out in one frame since this layout was created.
+    #[cfg(test)]
+    most_measured: usize,
 }
 
 /// The parts of the style that change the height of text.
@@ -5254,6 +5263,85 @@ impl RootBlockLayout {
         self.heights.iter_mut().for_each(|height| *height = None);
         self.gaps.iter_mut().for_each(|gap| *gap = None);
         self.trailing = None;
+    }
+
+    /// The layout to start from after `old` was reparsed into `new`. Blocks before and after
+    /// the edited ones keep their measurements, and the edited ones get the measurements of
+    /// the old blocks in their place, so that the next frame lays out only the blocks near the
+    /// viewport instead of the whole document. Every block laid out is measured again, and
+    /// scroll anchoring absorbs a guess that turns out wrong once its block comes into view.
+    fn carry_over(&self, old: &ParsedMarkdown, new: &ParsedMarkdown) -> Self {
+        let old_count = old.root_block_starts.len();
+        let new_count = new.root_block_starts.len();
+        let measured = self
+            .gaps
+            .iter()
+            .zip(&self.heights)
+            .map(|(gap, height)| gap.zip(*height))
+            .collect::<Option<Vec<_>>>();
+        let (Some(measured), Some(_)) = (measured, self.trailing) else {
+            return Self::default();
+        };
+        if measured.len() != old_count || old_count == 0 || new_count == 0 {
+            return Self::default();
+        }
+
+        fn block_text(parsed: &ParsedMarkdown, block: usize) -> Option<&str> {
+            let start = *parsed.root_block_starts.get(block)?;
+            let end = parsed
+                .root_block_starts
+                .get(block + 1)
+                .copied()
+                .unwrap_or(parsed.source.len());
+            parsed.source.get(start..end)
+        }
+        let same_block =
+            |old_block, new_block| block_text(old, old_block) == block_text(new, new_block);
+        let shorter = old_count.min(new_count);
+        let prefix = (0..shorter)
+            .take_while(|&block| same_block(block, block))
+            .count();
+        let suffix = (0..shorter - prefix)
+            .take_while(|&back| same_block(old_count - 1 - back, new_count - 1 - back))
+            .count();
+        if prefix + suffix == 0 {
+            return Self::default();
+        }
+
+        let count = measured.len() as f32;
+        let average = (
+            measured.iter().map(|(gap, _)| *gap).sum::<Pixels>() / count,
+            measured.iter().map(|(_, height)| *height).sum::<Pixels>() / count,
+        );
+        let old_edited_end = old_count - suffix;
+        let (gaps, heights) = (0..new_count)
+            .map(|block| {
+                let old_block = if block < prefix {
+                    Some(block)
+                } else if block >= new_count - suffix {
+                    Some(block + old_count - new_count)
+                } else {
+                    Some(block).filter(|block| *block < old_edited_end)
+                };
+                let (gap, height) = old_block
+                    .and_then(|old_block| measured.get(old_block).copied())
+                    .unwrap_or(average);
+                (Some(gap), Some(height))
+            })
+            .unzip();
+        Self {
+            style: self.style.clone(),
+            width: self.width,
+            heights,
+            gaps,
+            trailing: self.trailing,
+            content_top: self.content_top,
+            block_events: None,
+            #[cfg(test)]
+            measured_tops: Vec::new(),
+            #[cfg(test)]
+            most_measured: 0,
+        }
     }
 }
 
@@ -6032,6 +6120,98 @@ mod tests {
         assert!(tops.iter().any(|(block, _)| *block == middle));
         assert_matches_full_layout(&tops);
         assert_eq!(scroll_handle.max_offset(), max_offset);
+    }
+
+    #[gpui::test]
+    fn test_edited_markdown_keeps_the_measurements_of_unchanged_blocks(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        struct ScrolledView {
+            markdown: Entity<Markdown>,
+            scroll_handle: ScrollHandle,
+        }
+        impl Render for ScrolledView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let style = MarkdownStyle::themed(MarkdownFont::Preview, window, cx);
+                div()
+                    .id("scrolled-markdown")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .child(
+                        MarkdownElement::new(self.markdown.clone(), style)
+                            .scroll_handle(self.scroll_handle.clone())
+                            .show_root_block_markers(),
+                    )
+            }
+        }
+
+        let section = |index: usize| {
+            format!(
+                "## Section {index}\n\nParagraph {index} has enough words in it to wrap onto a \
+                 second line in a narrow window.\n\n- one\n- two\n\n```\ncode {index}\n```\n\n"
+            )
+        };
+        let source = (0..120).map(section).collect::<String>();
+        let scroll_handle = ScrollHandle::new();
+        let (view, cx) = cx.add_window_view(|_, cx| ScrolledView {
+            markdown: cx.new(|cx| Markdown::new(source.clone().into(), None, None, cx)),
+            scroll_handle: scroll_handle.clone(),
+        });
+        cx.simulate_resize(size(px(500.), px(400.)));
+        cx.run_until_parked();
+        let markdown = view.read_with(cx, |view, _| view.markdown.clone());
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            markdown.read_with(cx, |markdown, _| {
+                markdown.root_block_layout.measured_tops.clone()
+            })
+        };
+        let full_layout = |cx: &mut VisualTestContext| {
+            markdown.update(cx, |markdown, _| {
+                markdown.root_block_layout = RootBlockLayout::default()
+            });
+            draw(cx).into_iter().collect::<HashMap<_, _>>()
+        };
+
+        let tops = full_layout(cx);
+        let middle = 60;
+        scroll_handle.set_offset(point(px(0.), -tops[&(middle * 4 + 1)]));
+        draw(cx);
+
+        let edited_paragraph = format!("Paragraph {middle} has enough");
+        let same_height = source.replacen(
+            &edited_paragraph,
+            &format!("Paragraph {middle} had enough"),
+            1,
+        );
+        let inserted_block = same_height.replacen(
+            &edited_paragraph.replace("has", "had"),
+            &format!("A new paragraph.\n\nParagraph {middle} had enough"),
+            1,
+        );
+        for edited in [same_height, inserted_block] {
+            markdown.update(cx, |markdown, cx| markdown.replace(edited, cx));
+            cx.run_until_parked();
+            let tops = draw(cx);
+            let (block_count, most_measured) = markdown.read_with(cx, |markdown, _| {
+                (
+                    markdown.parsed_markdown.root_block_starts.len(),
+                    markdown.root_block_layout.most_measured,
+                )
+            });
+            assert!(!tops.is_empty());
+            assert!(
+                most_measured < block_count / 2,
+                "only the blocks near the viewport should be laid out, got {most_measured} of \
+                 {block_count}"
+            );
+            let expected = full_layout(cx);
+            for (block, top) in &tops {
+                assert_eq!(Some(top), expected.get(block), "block {block} moved");
+            }
+            draw(cx);
+        }
     }
 
     #[gpui::test]
