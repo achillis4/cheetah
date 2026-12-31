@@ -1492,6 +1492,10 @@ pub struct BrowserSettingsContent {
     ///
     /// Default: false
     pub enabled: Option<bool>,
+    /// The zoom level new browser tabs start at, from 0.25 to 5.
+    ///
+    /// Default: 1.0
+    pub default_zoom: Option<f32>,
     /// Which web pages open in Cheetah's browser when you follow a link in a file, a terminal or
     /// a preview.
     ///

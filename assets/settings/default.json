@@ -167,6 +167,8 @@
     // preview: "never", "local" (pages on this computer, such as http://localhost:3000) or "always".
     // Pages for signing in always open in the system's browser.
     "open_links": "never",
+    // The zoom level new browser tabs start at, from 0.25 to 5.
+    "default_zoom": 1.0,
   },
   // Image viewer settings
   "image_viewer": {

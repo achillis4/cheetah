@@ -87,6 +87,32 @@ actions!(
     ]
 );
 
+/// The zoom levels the zoom actions step through, as Chrome's.
+const ZOOM_LEVELS: [f32; 17] = [
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1., 1.1, 1.25, 1.5, 1.75, 2., 2.5, 3., 4., 5.,
+];
+
+fn zoom_percent(zoom: f32) -> u32 {
+    (zoom * 100.).round() as u32
+}
+
+fn next_zoom_level(zoom: f32, larger: bool) -> f32 {
+    if larger {
+        ZOOM_LEVELS
+            .iter()
+            .copied()
+            .find(|level| *level > zoom + 0.001)
+            .unwrap_or(zoom)
+    } else {
+        ZOOM_LEVELS
+            .iter()
+            .rev()
+            .copied()
+            .find(|level| *level < zoom - 0.001)
+            .unwrap_or(zoom)
+    }
+}
+
 /// Opens a URL in a new browser tab.
 #[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = browser)]
@@ -420,6 +446,8 @@ pub trait BrowserEngine {
         None
     }
     fn handle_input(&mut self, _input: BrowserInput) {}
+    /// Scales the page's content, 1 being its own size.
+    fn set_zoom(&mut self, _zoom: f32) {}
 }
 
 /// Creates engines. Registered once by the crate that brings the engine.
@@ -437,6 +465,7 @@ pub trait BrowserEngineProvider {
 pub struct BrowserSettings {
     pub enabled: bool,
     pub open_links: BrowserLinks,
+    pub default_zoom: f32,
 }
 
 impl Settings for BrowserSettings {
@@ -445,6 +474,7 @@ impl Settings for BrowserSettings {
         Self {
             enabled: browser.enabled.unwrap_or_default(),
             open_links: browser.open_links.unwrap_or_default(),
+            default_zoom: browser.default_zoom.unwrap_or(1.).clamp(0.25, 5.),
         }
     }
 }
@@ -749,6 +779,7 @@ pub struct BrowserView {
     content_bounds: Option<Bounds<Pixels>>,
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
+    zoom: f32,
     /// A restored tab's address, loaded when the tab is first shown so that restoring many
     /// tabs doesn't start a page process for each.
     deferred_url: Option<String>,
@@ -795,11 +826,22 @@ impl BrowserView {
             editor.set_placeholder_text(&t!("Enter a URL or search"), window, cx);
             editor
         });
-        let (engine, engine_error) = match engine {
+        let (mut engine, engine_error) = match engine {
             Ok(engine) => (Some(engine), None),
             Err(error) => (None, Some(error)),
         };
         let (event_task, request_task) = Self::listen(streams, window, cx);
+        let zoom = BrowserSettings::get_global(cx).default_zoom;
+        let zoom_percent = if let Some(engine) = engine.as_mut()
+            && !engine.can_zoom()
+        {
+            if zoom != 1. {
+                engine.set_zoom(zoom);
+            }
+            zoom_percent(zoom)
+        } else {
+            100
+        };
 
         let subscriptions = vec![
             cx.on_blur(&focus_handle, window, |this, _, _| {
@@ -838,7 +880,7 @@ impl BrowserView {
             composition_bounds: Bounds::default(),
             is_dev_tools: false,
             dev_tools: None,
-            zoom_percent: 100,
+            zoom_percent,
             find_bar: None,
             page_menu: None,
             downloads: Vec::new(),
@@ -848,6 +890,7 @@ impl BrowserView {
             dialog_focus_handle: cx.focus_handle(),
             content_bounds: None,
             shown: false,
+            zoom,
             deferred_url: None,
             _event_task: event_task,
             _request_task: request_task,
@@ -1468,10 +1511,37 @@ impl BrowserView {
         }
     }
 
+    /// Zooms with the engine's own levels when it has them. Otherwise the tab keeps the level,
+    /// starting at `browser.default_zoom`.
     fn zoom(&mut self, change: ZoomChange, cx: &mut Context<Self>) {
         match self.engine.as_mut() {
             Some(engine) if engine.can_zoom() => engine.zoom(change),
-            _ => cx.propagate(),
+            Some(_) => {
+                let zoom = match change {
+                    ZoomChange::In => next_zoom_level(self.zoom, true),
+                    ZoomChange::Out => next_zoom_level(self.zoom, false),
+                    ZoomChange::Reset => BrowserSettings::get_global(cx).default_zoom,
+                };
+                self.set_zoom(zoom, cx);
+            }
+            None => cx.propagate(),
+        }
+    }
+
+    fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.zoom = zoom;
+        self.zoom_percent = zoom_percent(zoom);
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_zoom(zoom);
+        }
+        cx.notify();
+    }
+
+    /// The level a reset goes back to. Engines with their own levels start at 100%.
+    fn default_zoom_percent(&self, cx: &App) -> u32 {
+        match self.engine.as_ref() {
+            Some(engine) if engine.can_zoom() => 100,
+            _ => zoom_percent(BrowserSettings::get_global(cx).default_zoom),
         }
     }
 
@@ -1598,7 +1668,7 @@ impl BrowserView {
                         .on_click(cx.listener(|this, _, _, cx| cx.open_url(&this.url))),
                 )
             })
-            .when(self.zoom_percent != 100, |this| {
+            .when(self.zoom_percent != self.default_zoom_percent(cx), |this| {
                 this.child(
                     Button::new("browser-zoom", format!("{}%", self.zoom_percent))
                         .label_size(LabelSize::Small)
@@ -2138,6 +2208,8 @@ mod tests {
     struct EngineLog {
         calls: Vec<String>,
         stopped: bool,
+        /// Makes the engine leave zooming to the tab, as WebKit does.
+        cannot_zoom: bool,
         tools_events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         requests: Option<mpsc::UnboundedSender<BrowserRequest>>,
@@ -2206,7 +2278,7 @@ mod tests {
             self.0.borrow_mut().calls.push("inspect".into());
         }
         fn can_zoom(&self) -> bool {
-            true
+            !self.0.borrow().cannot_zoom
         }
         fn zoom(&mut self, change: ZoomChange) {
             self.0.borrow_mut().calls.push(format!("zoom {change:?}"));
@@ -2236,6 +2308,9 @@ mod tests {
                     .calls
                     .push(format!("key {}", keystroke.key));
             }
+        }
+        fn set_zoom(&mut self, zoom: f32) {
+            self.0.borrow_mut().calls.push(format!("zoom {zoom}"));
         }
     }
 
@@ -3105,6 +3180,27 @@ mod tests {
                     .is_hidden(&Open)
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_zoom_steps_through_levels(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        log.borrow_mut().cannot_zoom = true;
+        open_page("example.com", &workspace, cx);
+        take_calls(&log);
+        cx.dispatch_action(ZoomIn);
+        cx.dispatch_action(ZoomIn);
+        cx.dispatch_action(ZoomOut);
+        cx.dispatch_action(ResetZoom);
+        assert_eq!(
+            take_calls(&log),
+            ["zoom 1.1", "zoom 1.25", "zoom 1.1", "zoom 1"]
+        );
+
+        assert_eq!(next_zoom_level(0.25, false), 0.25);
+        assert_eq!(next_zoom_level(5., true), 5.);
+        assert_eq!(next_zoom_level(1.05, true), 1.1);
     }
 
     #[test]

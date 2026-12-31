@@ -426,6 +426,11 @@ mod macos {
         fn blur(&mut self) {
             self.give_up_keyboard_focus();
         }
+
+        fn set_zoom(&mut self, zoom: f32) {
+            // SAFETY: main-thread call on a live web view.
+            unsafe { self.webview.setPageZoom(f64::from(zoom)) };
+        }
     }
 
     impl WebKitEngine {
