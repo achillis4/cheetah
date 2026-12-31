@@ -12879,6 +12879,37 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_status_bar_stays_with_the_active_pane(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let first_item = cx.new(TestItem::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(first_item.clone()), None, true, window, cx);
+        });
+        cx.run_until_parked();
+        let first_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let second_pane = workspace.adjacent_pane(window, cx);
+            let second_item = cx.new(TestItem::new);
+            second_pane.update(cx, |pane, cx| {
+                pane.add_item(Box::new(second_item), false, false, None, window, cx);
+            });
+            window.focus(&first_item.focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.active_pane(), &first_pane);
+            assert_eq!(workspace.status_bar.read(cx).active_pane, first_pane);
+        });
+    }
+
+    #[gpui::test]
     async fn test_toggle_docks_and_panels(cx: &mut gpui::TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
