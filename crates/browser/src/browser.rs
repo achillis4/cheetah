@@ -7,12 +7,14 @@
 //! - Frames the engine renders offscreen, which the content area draws as a surface and to
 //!   which it forwards input. See [`BrowserEngine::frame`] and [`BrowserEngine::handle_input`].
 
+mod downloads;
 #[cfg(target_os = "macos")]
 pub mod native_view;
 mod page_dialog;
 
-use std::{path::PathBuf, rc::Rc};
+use std::{collections::HashSet, path::PathBuf, rc::Rc};
 
+pub use downloads::{Download, DownloadState};
 pub use page_dialog::{PageDialog, PageDialogKind};
 
 use anyhow::Result;
@@ -86,6 +88,8 @@ pub enum BrowserEvent {
     DialogRequested(PageDialog),
     /// The page no longer waits for an answer.
     DialogClosed,
+    /// A download started or got further.
+    DownloadChanged(Download),
     /// The page waits for files, through [`BrowserEngine::choose_files`].
     FilesRequested(FileRequest),
 }
@@ -157,6 +161,7 @@ pub trait BrowserEngine {
     /// Answers the page's last [`BrowserEvent::FilesRequested`]. No paths means that the user
     /// chose nothing.
     fn choose_files(&mut self, _paths: Vec<PathBuf>) {}
+    fn cancel_download(&mut self, _id: u32) {}
     /// The latest frame of a frames-mode engine.
     #[cfg(target_os = "macos")]
     fn frame(&mut self) -> Option<core_video::pixel_buffer::CVPixelBuffer> {
@@ -267,6 +272,9 @@ pub struct BrowserView {
     /// A new tooltip gets its own element, because one on screen keeps its text.
     tooltip_generation: usize,
     dialog: Option<OpenDialog>,
+    /// The latest first.
+    downloads: Vec<Download>,
+    dismissed_downloads: HashSet<u32>,
     content_bounds: Option<Bounds<Pixels>>,
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
@@ -318,6 +326,8 @@ impl BrowserView {
             tooltip: SharedString::default(),
             tooltip_generation: 0,
             dialog: None,
+            downloads: Vec::new(),
+            dismissed_downloads: HashSet::default(),
             content_bounds: None,
             shown: false,
             _event_task: event_task,
@@ -381,6 +391,8 @@ impl BrowserView {
         self.cursor = CursorStyle::default();
         self.tooltip = SharedString::default();
         self.close_dialog(window, cx);
+        self.fail_downloads();
+        self.dismissed_downloads.clear();
         self.content_bounds = None;
         self.shown = false;
         true
@@ -441,10 +453,18 @@ impl BrowserView {
             BrowserEvent::DialogClosed => {
                 self.close_dialog(window, cx);
             }
+            BrowserEvent::DownloadChanged(download) => self.update_download(download),
             BrowserEvent::FilesRequested(request) => self.ask_for_files(request, window, cx),
             BrowserEvent::PageFocused => window.focus(&self.focus_handle, cx),
             BrowserEvent::Crashed(reason) => {
                 self.close_dialog(window, cx);
+                if self
+                    .engine
+                    .as_ref()
+                    .is_none_or(|engine| !engine.is_running())
+                {
+                    self.fail_downloads();
+                }
                 self.loading = false;
                 self.crash = Some(reason.into());
             }
@@ -776,6 +796,7 @@ impl Render for BrowserView {
                         },
                     ),
             )
+            .children(self.render_downloads(cx))
     }
 }
 
@@ -881,6 +902,9 @@ mod tests {
         fn choose_files(&mut self, paths: Vec<PathBuf>) {
             self.0.borrow_mut().calls.push(format!("files {paths:?}"));
         }
+        fn cancel_download(&mut self, id: u32) {
+            self.0.borrow_mut().calls.push(format!("cancel {id}"));
+        }
         fn handle_input(&mut self, input: BrowserInput) {
             if let BrowserInput::KeyDown { keystroke } = input {
                 self.0
@@ -914,6 +938,13 @@ mod tests {
 
     fn take_calls(log: &Rc<RefCell<EngineLog>>) -> Vec<String> {
         std::mem::take(&mut log.borrow_mut().calls)
+    }
+
+    fn states(view: &BrowserView) -> Vec<(u32, DownloadState)> {
+        view.downloads
+            .iter()
+            .map(|download| (download.id, download.state))
+            .collect()
     }
 
     #[gpui::test]
@@ -1055,9 +1086,41 @@ mod tests {
             [r#"files ["/a.txt", "/b.txt"]"#, "files []"]
         );
 
+        let download = |id, state| {
+            events
+                .unbounded_send(BrowserEvent::DownloadChanged(Download {
+                    id,
+                    path: "/downloads/a.zip".into(),
+                    received_bytes: 10,
+                    total_bytes: Some(20),
+                    state,
+                }))
+                .unwrap();
+        };
+        download(1, DownloadState::InProgress);
+        download(2, DownloadState::InProgress);
+        download(1, DownloadState::Complete);
+        cx.run_until_parked();
+        view.update_in(cx, |view, _, cx| {
+            assert_eq!(
+                states(view),
+                [(2, DownloadState::InProgress), (1, DownloadState::Complete)]
+            );
+            view.cancel_download(2);
+            view.dismiss_downloads(cx);
+        });
+        assert!(take_calls(&log).contains(&"cancel 2".to_string()));
+        download(2, DownloadState::InProgress);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(states(view), []));
+        download(2, DownloadState::Failed);
+        download(3, DownloadState::InProgress);
+        cx.run_until_parked();
+
         view.update_in(cx, |view, window, cx| {
             view.focus_address_bar(&FocusAddressBar, window, cx);
         });
+        take_calls(&log);
         cx.simulate_keystrokes("b");
         assert_eq!(
             take_calls(&log),
@@ -1095,6 +1158,10 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert!(view.crash.is_none());
             assert!(!view.can_go_back, "the history went with the old engine");
+            assert_eq!(
+                states(view),
+                [(3, DownloadState::Failed), (2, DownloadState::Failed)]
+            );
         });
 
         workspace.update_in(cx, |workspace, window, cx| {

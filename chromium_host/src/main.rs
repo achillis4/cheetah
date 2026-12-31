@@ -99,6 +99,9 @@ enum Command {
     ChooseFiles {
         paths: Vec<String>,
     },
+    CancelDownload {
+        id: u32,
+    },
     Quit,
 }
 
@@ -149,6 +152,13 @@ enum Event {
         default_text: String,
     },
     DialogClosed,
+    Download {
+        id: u32,
+        path: String,
+        received: u64,
+        total: Option<u64>,
+        state: &'static str,
+    },
     /// The page waits for `ChooseFiles`.
     FileDialog {
         kind: &'static str,
@@ -184,6 +194,7 @@ fn send(tab: u64, event: &Event) {
 
 /// The directory for cookies, site data and the cache.
 const PROFILE_VARIABLE: &str = "CHEETAH_BROWSER_PROFILE";
+const DOWNLOADS_VARIABLE: &str = "CHEETAH_BROWSER_DOWNLOADS";
 /// The temporary profile's directory.
 static CACHE_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -435,6 +446,8 @@ struct Tab {
     last_click: Cell<Option<Click>>,
     dialog: RefCell<Option<JsdialogCallback>>,
     file_dialog: RefCell<Option<FileDialogCallback>>,
+    /// Those in progress.
+    downloads: RefCell<HashMap<u32, RunningDownload>>,
 }
 
 impl Default for Tab {
@@ -449,6 +462,7 @@ impl Default for Tab {
             last_click: Cell::default(),
             dialog: RefCell::default(),
             file_dialog: RefCell::default(),
+            downloads: RefCell::default(),
         }
     }
 }
@@ -616,6 +630,14 @@ fn handle(id: u64, command: Command) {
             if let Some(dialog) = closed.as_ref().and_then(|state| state.file_dialog.take()) {
                 dialog.cancel();
             }
+            for download in closed
+                .iter()
+                .flat_map(|state| state.downloads.take().into_values())
+            {
+                if let Some(callback) = download.callback {
+                    callback.cancel();
+                }
+            }
             let browser = closed.and_then(|state| state.browser.borrow_mut().take());
             if let Some(host) = browser.and_then(|browser| browser.host()) {
                 host.close_browser(1);
@@ -761,6 +783,16 @@ fn handle(id: u64, command: Command) {
                     }
                     dialog.cont(Some(&mut list));
                 }
+            }
+        }
+        Command::CancelDownload { id } => {
+            let callback = state
+                .downloads
+                .borrow()
+                .get(&id)
+                .and_then(|download| download.callback.clone());
+            if let Some(callback) = callback {
+                callback.cancel();
             }
         }
         Command::Blur => {
@@ -960,6 +992,10 @@ wrap_client! {
 
         fn dialog_handler(&self) -> Option<DialogHandler> {
             Some(HostFileDialogHandler::new(self.tab))
+        }
+
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(HostDownloadHandler::new(self.tab))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
@@ -1328,6 +1364,145 @@ wrap_dialog_handler! {
     }
 }
 
+struct RunningDownload {
+    path: PathBuf,
+    /// CEF hands it over once the download has started.
+    callback: Option<DownloadItemCallback>,
+}
+
+/// A path in `directory` that no file and no other download has.
+fn download_path(directory: &Path, suggested_name: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    let name = Path::new(suggested_name)
+        .file_name()
+        .map_or(Path::new("download"), Path::new);
+    let stem = name.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = name
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_default();
+    let mut path = directory.join(name);
+    let mut number = 1;
+    while taken(&path) {
+        path = directory.join(format!("{stem} ({number}){extension}"));
+        number += 1;
+    }
+    path
+}
+
+wrap_download_handler! {
+    struct HostDownloadHandler {
+        tab: u64,
+    }
+
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> ::std::os::raw::c_int {
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            browser: Option<&mut Browser>,
+            download: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(state), Some(download), Some(callback)) =
+                (tab(self.tab), download, callback)
+            else {
+                return 0;
+            };
+            let id = download.id();
+            let directory =
+                std::env::var_os(DOWNLOADS_VARIABLE).map_or_else(std::env::temp_dir, PathBuf::from);
+            if let Err(error) = std::fs::create_dir_all(&directory) {
+                eprintln!("could not create {}: {error}", directory.display());
+            }
+            let suggested_name = suggested_name.map(CefString::to_string).unwrap_or_default();
+            let path = download_path(&directory, &suggested_name, |path| {
+                path.exists()
+                    || TABS.with(|tabs| {
+                        tabs.borrow().values().any(|tab| {
+                            tab.downloads.borrow().iter().any(|(other, running)| {
+                                // Chromium asks again when it retries a download.
+                                *other != id && running.path == path
+                            })
+                        })
+                    })
+            });
+            let target = CefString::from(path.to_string_lossy().as_ref());
+            state.downloads.borrow_mut().insert(
+                id,
+                RunningDownload {
+                    path,
+                    callback: None,
+                },
+            );
+            callback.cont(Some(&target), 0);
+            // The page stays, but the address bar shows where the download came from.
+            let url = browser
+                .and_then(|browser| browser.main_frame())
+                .map(|frame| CefString::from(&frame.url()).to_string());
+            if let Some(url) = url.filter(|url| !url.is_empty()) {
+                send(self.tab, &Event::Url { url });
+            }
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download: Option<&mut DownloadItem>,
+            callback: Option<&mut DownloadItemCallback>,
+        ) {
+            let (Some(state), Some(download)) = (tab(self.tab), download) else {
+                return;
+            };
+            let id = download.id();
+            let outcome = if download.is_complete() != 0 {
+                "complete"
+            } else if download.is_canceled() != 0 {
+                "cancelled"
+            } else if download.is_interrupted() != 0 {
+                "failed"
+            } else {
+                "in_progress"
+            };
+            let path = {
+                let mut downloads = state.downloads.borrow_mut();
+                // Updates also come before the download has a path, and after it ended.
+                let Some(running) = downloads.get_mut(&id) else {
+                    return;
+                };
+                running.callback = callback.cloned();
+                let path = running.path.to_string_lossy().into_owned();
+                if outcome != "in_progress" {
+                    downloads.remove(&id);
+                }
+                path
+            };
+            send(
+                self.tab,
+                &Event::Download {
+                    id,
+                    path,
+                    received: download.received_bytes().try_into().unwrap_or_default(),
+                    total: download
+                        .total_bytes()
+                        .try_into()
+                        .ok()
+                        .filter(|total| *total > 0),
+                    state: outcome,
+                },
+            );
+        }
+    }
+}
+
 wrap_load_handler! {
     struct HostLoadHandler {
         tab: u64,
@@ -1639,6 +1814,21 @@ mod tests {
             incoming.command,
             Command::Resize { width: 800, .. }
         ));
+    }
+
+    #[test]
+    fn test_downloads_keep_existing_files() {
+        let path = |name: &str, taken: &[&str]| {
+            let path = download_path(Path::new("/d"), name, |path| {
+                taken.iter().any(|name| path == Path::new("/d").join(name))
+            });
+            path.to_string_lossy().into_owned()
+        };
+        assert_eq!(path("a.txt", &[]), "/d/a.txt");
+        assert_eq!(path("a.txt", &["a.txt", "a (1).txt"]), "/d/a (2).txt");
+        assert_eq!(path("LICENSE", &["LICENSE"]), "/d/LICENSE (1)");
+        assert_eq!(path("../../etc/passwd", &[]), "/d/passwd");
+        assert_eq!(path("", &[]), "/d/download");
     }
 
     #[test]

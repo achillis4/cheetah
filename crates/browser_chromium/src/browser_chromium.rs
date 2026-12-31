@@ -21,8 +21,8 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow};
 use browser::{
-    BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, FileRequest, PageDialog,
-    PageDialogKind,
+    BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, Download, DownloadState,
+    FileRequest, PageDialog, PageDialogKind,
 };
 use futures::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, StreamExt as _, channel::mpsc,
@@ -38,6 +38,7 @@ const HOST_BINARY: &str = "cheetah-chromium-host";
 const HOST_DIRECTORY: &str = "cheetah-chromium-host";
 
 const PROFILE_VARIABLE: &str = "CHEETAH_BROWSER_PROFILE";
+const DOWNLOADS_VARIABLE: &str = "CHEETAH_BROWSER_DOWNLOADS";
 
 pub fn init(cx: &mut App) {
     browser::set_engine_provider(ChromiumProvider::default(), cx);
@@ -96,6 +97,9 @@ enum HostCommand {
     ChooseFiles {
         paths: Vec<String>,
     },
+    CancelDownload {
+        id: u32,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -114,6 +118,15 @@ enum DialogKind {
     Leave,
     Reload,
     FolderUploadUnsupported,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HostDownloadState {
+    InProgress,
+    Complete,
+    Cancelled,
+    Failed,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,6 +172,13 @@ enum HostEvent {
         default_text: String,
     },
     DialogClosed,
+    Download {
+        id: u32,
+        path: PathBuf,
+        received: u64,
+        total: Option<u64>,
+        state: HostDownloadState,
+    },
     FileDialog {
         kind: FileDialogKind,
         suggested_name: Option<String>,
@@ -208,6 +228,10 @@ fn host_binary() -> Result<PathBuf> {
     ))
 }
 
+fn downloads_directory() -> PathBuf {
+    dirs::download_dir().unwrap_or_else(|| paths::home_dir().join("Downloads"))
+}
+
 /// The host process. Every Chromium tab holds it, and the last one to close stops it.
 struct Host {
     // Saves its profile and stops by itself once its input closes.
@@ -226,6 +250,7 @@ impl Host {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .env(PROFILE_VARIABLE, paths::data_dir().join("browser"))
+            .env(DOWNLOADS_VARIABLE, downloads_directory())
             .spawn()
             .with_context(|| format!("starting {}", binary.display()))?;
         let mut stdin = child.stdin.take().context("no stdin")?;
@@ -372,6 +397,24 @@ async fn read_events(
                 message,
             }),
             HostEvent::DialogClosed => BrowserEvent::DialogClosed,
+            HostEvent::Download {
+                id,
+                path,
+                received,
+                total,
+                state,
+            } => BrowserEvent::DownloadChanged(Download {
+                id,
+                path,
+                received_bytes: received,
+                total_bytes: total,
+                state: match state {
+                    HostDownloadState::InProgress => DownloadState::InProgress,
+                    HostDownloadState::Complete => DownloadState::Complete,
+                    HostDownloadState::Cancelled => DownloadState::Cancelled,
+                    HostDownloadState::Failed => DownloadState::Failed,
+                },
+            }),
             HostEvent::FileDialog {
                 kind,
                 suggested_name,
@@ -563,6 +606,10 @@ impl BrowserEngine for ChromiumEngine {
             })
             .collect();
         self.send(HostCommand::ChooseFiles { paths });
+    }
+
+    fn cancel_download(&mut self, id: u32) {
+        self.send(HostCommand::CancelDownload { id });
     }
 
     fn frame(&mut self) -> Option<SurfaceFrame> {
