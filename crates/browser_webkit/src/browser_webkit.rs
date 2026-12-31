@@ -125,7 +125,10 @@ mod macos {
         NSObjectProtocol, NSOperatingSystemVersion, NSProcessInfo, NSRect, NSString, NSURL,
         NSURLRequest,
     };
-    use objc2_web_kit::{WKContentWorld, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
+    use objc2_web_kit::{
+        WKContentWorld, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration,
+        WKWebsiteDataStore,
+    };
 
     use crate::delegate::PageDelegate;
 
@@ -588,6 +591,23 @@ mod macos {
         fn set_zoom(&mut self, zoom: f32) {
             // SAFETY: main-thread call on a live web view.
             unsafe { self.webview.setPageZoom(f64::from(zoom)) };
+        }
+
+        fn add_startup_script(&mut self, script: &str) {
+            let main_thread = self.webview.mtm();
+            // SAFETY: main-thread calls on a live web view's configuration.
+            unsafe {
+                let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
+                    WKUserScript::alloc(main_thread),
+                    &NSString::from_str(script),
+                    WKUserScriptInjectionTime::AtDocumentStart,
+                    true,
+                );
+                self.webview
+                    .configuration()
+                    .userContentController()
+                    .addUserScript(&script);
+            }
         }
 
         fn snapshot(&mut self) -> SnapshotResult {

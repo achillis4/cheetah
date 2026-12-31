@@ -477,6 +477,9 @@ pub trait BrowserEngine {
     /// Whether pages that have light and dark styles show their dark one; `None` follows the
     /// system.
     fn set_dark_mode(&mut self, _dark: Option<bool>) {}
+    /// Runs `script` in the page's own world at the start of every later page of the main
+    /// frame, before the page's scripts.
+    fn add_startup_script(&mut self, _script: &str) {}
     /// The visible part of the page, as PNG.
     fn snapshot(&mut self) -> SnapshotResult {
         let (done, result) = oneshot::channel();
@@ -1078,6 +1081,53 @@ impl BrowserView {
 
     pub fn reload_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reload(&Reload, window, cx);
+    }
+
+    /// Runs `script` in the page's own world at the start of every later page, before the
+    /// page's scripts.
+    pub fn add_startup_script(&mut self, script: &str) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.add_startup_script(script);
+        }
+    }
+
+    /// The page's open alert, confirm or prompt, which an agent may answer, as its kind and
+    /// message. Logins, certificates and device permissions are left to the user.
+    pub fn agent_dialog(&self) -> Option<(&'static str, SharedString)> {
+        let dialog = self.dialogs.front()?;
+        let kind = match dialog.kind {
+            PageDialogKind::Alert(_) => "alert",
+            PageDialogKind::Confirm(_) => "confirm",
+            PageDialogKind::Prompt(_) => "prompt",
+            PageDialogKind::Credentials(_)
+            | PageDialogKind::Certificate(_)
+            | PageDialogKind::Permission(_) => return None,
+        };
+        Some((kind, dialog.message.clone()))
+    }
+
+    /// Answers `agent_dialog`, with `text` for a prompt.
+    pub fn answer_agent_dialog(
+        &mut self,
+        accept: bool,
+        text: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.agent_dialog().is_none() {
+            return false;
+        }
+        if let (Some(text), Some(input)) = (
+            text,
+            self.dialogs
+                .front()
+                .and_then(|dialog| dialog.inputs.first())
+                .cloned(),
+        ) {
+            input.update(cx, |input, cx| input.set_text(text, window, cx));
+        }
+        self.answer_dialog(accept, window, cx);
+        true
     }
 
     /// The visible part of the page, as PNG.
@@ -3936,6 +3986,27 @@ mod tests {
                 .count()
         });
         assert_eq!(agent_tabs, 2);
+
+        // The agent answers the page's questions.
+        let (done, answer) = oneshot::channel();
+        requests
+            .unbounded_send(BrowserRequest::Prompt {
+                origin: "localhost".into(),
+                message: "Name?".into(),
+                default_text: "Ada".into(),
+                done,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.agent_dialog(), Some(("prompt", "Name?".into())))
+        });
+        let answered = view.update_in(cx, |view, window, cx| {
+            view.answer_agent_dialog(true, Some("Grace"), window, cx)
+        });
+        assert!(answered);
+        assert_eq!(answer.await.unwrap(), Some("Grace".to_string()));
+        view.read_with(cx, |view, _| assert_eq!(view.agent_dialog(), None));
 
         view.update(cx, |view, cx| view.take_over(cx));
         view.read_with(cx, |view, _| assert_eq!(view.agent_chat(), None));
