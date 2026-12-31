@@ -622,6 +622,7 @@ fn main() {
 
         editor::init(cx);
         image_viewer::init(cx);
+        browser::init(cx);
         diagnostics::init(cx);
 
         workspace::init(app_state.clone(), cx);

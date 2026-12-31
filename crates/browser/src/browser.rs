@@ -1,0 +1,787 @@
+//! A web browser workspace item. The engine that loads and draws pages is supplied by another
+//! crate through [`set_engine_provider`]; this crate holds what every engine shares: the item,
+//! its address bar and navigation buttons, and the two ways an engine can show a page.
+//!
+//! - A native view (WKWebView, a CEF browser view) placed over the content area. See
+//!   [`native_view`].
+//! - Frames the engine renders offscreen, which the content area draws as a surface and to
+//!   which it forwards input. See [`BrowserEngine::frame`] and [`BrowserEngine::handle_input`].
+
+#[cfg(target_os = "macos")]
+pub mod native_view;
+
+use std::rc::Rc;
+
+use anyhow::Result;
+use editor::Editor;
+use futures::{StreamExt as _, channel::mpsc};
+use gpui::{
+    Action, App, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable, Global,
+    KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, Render, ScrollWheelEvent, Subscription, Task, WeakEntity, Window, actions,
+    canvas,
+};
+use i18n::t;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use ui::{IconButton, IconName, Tooltip, prelude::*};
+use util::ResultExt as _;
+use workspace::{
+    Workspace,
+    item::{Item, ItemEvent},
+};
+
+actions!(
+    browser,
+    [
+        /// Opens a new browser tab.
+        Open,
+        /// Goes back to the previous page.
+        GoBack,
+        /// Goes forward to the next page.
+        GoForward,
+        /// Reloads the page.
+        Reload,
+        /// Moves focus to the address bar.
+        FocusAddressBar,
+    ]
+);
+
+/// Opens a URL in a new browser tab.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = browser)]
+#[serde(deny_unknown_fields)]
+pub struct OpenUrl {
+    pub url: String,
+}
+
+/// What an engine reports about its page.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BrowserEvent {
+    TitleChanged(String),
+    UrlChanged(String),
+    /// Load progress from 0 to 1.
+    LoadProgress(f32),
+    LoadingChanged(bool),
+    NavigationChanged {
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    /// A frames-mode engine has a new frame to draw.
+    FrameReady,
+    /// The engine or its content process stopped.
+    Crashed(String),
+}
+
+/// Input for frames-mode engines. Positions are in logical pixels from the top left of the
+/// content area.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BrowserInput {
+    MouseMove {
+        position: Point<Pixels>,
+    },
+    MouseDown {
+        position: Point<Pixels>,
+        button: MouseButton,
+        click_count: usize,
+    },
+    MouseUp {
+        position: Point<Pixels>,
+        button: MouseButton,
+    },
+    Scroll {
+        position: Point<Pixels>,
+        delta: Point<Pixels>,
+    },
+    KeyDown {
+        keystroke: Keystroke,
+    },
+    KeyUp {
+        keystroke: Keystroke,
+    },
+}
+
+/// One page, driven by an engine.
+pub trait BrowserEngine {
+    fn navigate(&mut self, url: &str);
+    fn go_back(&mut self);
+    fn go_forward(&mut self);
+    fn reload(&mut self);
+    fn stop(&mut self);
+    /// The content area, in window coordinates, after every layout that changed it.
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>, window: &mut Window);
+    /// Whether the content area is on screen: a native view must hide when its tab is not
+    /// shown or something is drawn over it.
+    fn set_visible(&mut self, visible: bool);
+    fn focus(&mut self, window: &mut Window);
+    /// The latest frame of a frames-mode engine.
+    #[cfg(target_os = "macos")]
+    fn frame(&mut self) -> Option<core_video::pixel_buffer::CVPixelBuffer> {
+        None
+    }
+    fn handle_input(&mut self, _input: BrowserInput) {}
+}
+
+/// Creates engines. Registered once by the crate that brings the engine.
+pub trait BrowserEngineProvider {
+    fn name(&self) -> &'static str;
+    fn create(
+        &self,
+        events: mpsc::UnboundedSender<BrowserEvent>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Box<dyn BrowserEngine>>;
+}
+
+struct GlobalEngineProvider(Rc<dyn BrowserEngineProvider>);
+
+impl Global for GlobalEngineProvider {}
+
+pub fn set_engine_provider(provider: impl BrowserEngineProvider + 'static, cx: &mut App) {
+    cx.set_global(GlobalEngineProvider(Rc::new(provider)));
+}
+
+pub fn engine_name(cx: &App) -> Option<&'static str> {
+    cx.try_global::<GlobalEngineProvider>()
+        .map(|provider| provider.0.name())
+}
+
+pub fn init(cx: &mut App) {
+    cx.observe_new(|workspace: &mut Workspace, _, _| {
+        workspace
+            .register_action(|workspace, _: &Open, window, cx| {
+                open(workspace, None, window, cx);
+            })
+            .register_action(|workspace, action: &OpenUrl, window, cx| {
+                open(workspace, Some(action.url.clone()), window, cx);
+            });
+    })
+    .detach();
+}
+
+fn open(
+    workspace: &mut Workspace,
+    url: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let has_url = url.is_some();
+    let weak_workspace = cx.weak_entity();
+    let view = cx.new(|cx| BrowserView::new(url, weak_workspace, window, cx));
+    workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+    if !has_url {
+        view.update(cx, |view, cx| {
+            view.focus_address_bar(&FocusAddressBar, window, cx)
+        });
+    }
+}
+
+/// Turns what was typed in the address bar into a URL.
+pub fn url_from_input(input: &str) -> String {
+    let input = input.trim();
+    if input.contains("://") || input.starts_with("about:") || input.starts_with("data:") {
+        return input.to_string();
+    }
+    if input.starts_with('/') {
+        return format!("file://{input}");
+    }
+    let host = input.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_name = host.split(':').next().unwrap_or_default();
+    if host_name == "localhost" || host_name.parse::<std::net::Ipv4Addr>().is_ok() {
+        return format!("http://{input}");
+    }
+    if !input.contains(' ') && host.contains('.') {
+        return format!("https://{input}");
+    }
+    let mut url = url::Url::parse("https://duckduckgo.com/").expect("a valid URL");
+    url.query_pairs_mut().append_pair("q", input);
+    url.to_string()
+}
+
+pub enum BrowserViewEvent {
+    TitleChanged,
+}
+
+pub struct BrowserView {
+    focus_handle: FocusHandle,
+    address_bar: Entity<Editor>,
+    engine: Option<Box<dyn BrowserEngine>>,
+    engine_error: Option<SharedString>,
+    title: SharedString,
+    url: SharedString,
+    loading: bool,
+    progress: f32,
+    can_go_back: bool,
+    can_go_forward: bool,
+    crash: Option<SharedString>,
+    content_bounds: Option<Bounds<Pixels>>,
+    /// Whether the content area was drawn since the tab was last hidden.
+    shown: bool,
+    covered: bool,
+    workspace: WeakEntity<Workspace>,
+    _event_task: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl BrowserView {
+    pub fn new(
+        url: Option<String>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        let address_bar = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text(&t!("Enter a URL or search"), window, cx);
+            editor
+        });
+
+        let (events, mut event_stream) = mpsc::unbounded();
+        let (engine, engine_error) = match cx.try_global::<GlobalEngineProvider>() {
+            Some(provider) => {
+                let provider = provider.0.clone();
+                match provider.create(events, window, cx) {
+                    Ok(engine) => (Some(engine), None),
+                    Err(error) => {
+                        log::error!("could not start the {} engine: {error:#}", provider.name());
+                        (None, Some(SharedString::from(format!("{error:#}"))))
+                    }
+                }
+            }
+            None => (None, Some(t!("This build has no browser engine."))),
+        };
+
+        let event_task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = event_stream.next().await {
+                if this
+                    .update_in(cx, |this, window, cx| this.handle_event(event, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        // Focus moves when a modal opens or closes, which is when the native view has to hide
+        // or come back.
+        let subscriptions = vec![
+            cx.on_focus_in(&focus_handle, window, |_, _, cx| cx.notify()),
+            cx.on_focus_out(&focus_handle, window, |_, _, _, cx| cx.notify()),
+        ];
+
+        let mut this = Self {
+            focus_handle,
+            address_bar,
+            engine,
+            engine_error,
+            title: SharedString::default(),
+            url: SharedString::default(),
+            loading: false,
+            progress: 0.,
+            can_go_back: false,
+            can_go_forward: false,
+            crash: None,
+            content_bounds: None,
+            shown: false,
+            covered: false,
+            workspace,
+            _event_task: event_task,
+            _subscriptions: subscriptions,
+        };
+        if let Some(url) = url {
+            this.navigate(&url, window, cx);
+        }
+        this
+    }
+
+    pub fn url(&self) -> &SharedString {
+        &self.url
+    }
+
+    pub fn title(&self) -> &SharedString {
+        &self.title
+    }
+
+    pub fn navigate(&mut self, input: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let url = url_from_input(input);
+        self.url = url.clone().into();
+        self.crash = None;
+        self.address_bar
+            .update(cx, |editor, cx| editor.set_text(url.as_str(), window, cx));
+        if let Some(engine) = self.engine.as_mut() {
+            engine.navigate(&url);
+            engine.focus(window);
+        }
+        cx.notify();
+    }
+
+    fn handle_event(&mut self, event: BrowserEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            BrowserEvent::TitleChanged(title) => {
+                self.title = title.into();
+                cx.emit(BrowserViewEvent::TitleChanged);
+            }
+            BrowserEvent::UrlChanged(url) => {
+                if !self.address_bar.focus_handle(cx).is_focused(window) {
+                    self.address_bar
+                        .update(cx, |editor, cx| editor.set_text(url.as_str(), window, cx));
+                }
+                self.url = url.into();
+                cx.emit(BrowserViewEvent::TitleChanged);
+            }
+            BrowserEvent::LoadProgress(progress) => self.progress = progress.clamp(0., 1.),
+            BrowserEvent::LoadingChanged(loading) => {
+                self.loading = loading;
+                if loading {
+                    self.progress = 0.;
+                }
+            }
+            BrowserEvent::NavigationChanged {
+                can_go_back,
+                can_go_forward,
+            } => {
+                self.can_go_back = can_go_back;
+                self.can_go_forward = can_go_forward;
+            }
+            BrowserEvent::FrameReady => {}
+            BrowserEvent::Crashed(reason) => {
+                self.loading = false;
+                self.crash = Some(reason.into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn go_back(&mut self, _: &GoBack, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.go_back();
+        }
+    }
+
+    fn go_forward(&mut self, _: &GoForward, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.go_forward();
+        }
+    }
+
+    fn reload(&mut self, _: &Reload, _: &mut Window, _: &mut Context<Self>) {
+        if let Some(engine) = self.engine.as_mut() {
+            if self.loading {
+                engine.stop();
+            } else {
+                engine.reload();
+            }
+        }
+    }
+
+    fn focus_address_bar(&mut self, _: &FocusAddressBar, window: &mut Window, cx: &mut App) {
+        self.address_bar.update(cx, |editor, cx| {
+            editor.select_all(&editor::actions::SelectAll, window, cx);
+        });
+        window.focus(&self.address_bar.focus_handle(cx), cx);
+    }
+
+    fn confirm_address(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.address_bar.read(cx).text(cx);
+        if input.trim().is_empty() {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        self.navigate(&input, window, cx);
+    }
+
+    fn content_painted(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        if self.content_bounds != Some(bounds) {
+            self.content_bounds = Some(bounds);
+            engine.set_bounds(bounds, window);
+        }
+        if !self.shown {
+            self.shown = true;
+            engine.set_visible(!self.covered);
+        }
+    }
+
+    fn hide(&mut self) {
+        self.shown = false;
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_visible(false);
+        }
+    }
+
+    fn send_input(&mut self, input: BrowserInput) {
+        if let Some(engine) = self.engine.as_mut() {
+            engine.handle_input(input);
+        }
+    }
+
+    fn content_position(&self, position: Point<Pixels>) -> Point<Pixels> {
+        self.content_bounds
+            .map_or(position, |bounds| position - bounds.origin)
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let reload = if self.loading {
+            IconButton::new("browser-stop", IconName::Close).tooltip(Tooltip::text(t!("Stop")))
+        } else {
+            IconButton::new("browser-reload", IconName::RotateCw)
+                .tooltip(Tooltip::text(t!("Reload")))
+        };
+        h_flex()
+            .gap_1()
+            .px_1()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().colors().border)
+            .child(
+                IconButton::new("browser-back", IconName::ArrowLeft)
+                    .disabled(!self.can_go_back)
+                    .tooltip(Tooltip::text(t!("Back")))
+                    .on_click(cx.listener(|this, _, window, cx| this.go_back(&GoBack, window, cx))),
+            )
+            .child(
+                IconButton::new("browser-forward", IconName::ArrowRight)
+                    .disabled(!self.can_go_forward)
+                    .tooltip(Tooltip::text(t!("Forward")))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.go_forward(&GoForward, window, cx)),
+                    ),
+            )
+            .child(
+                reload
+                    .on_click(cx.listener(|this, _, window, cx| this.reload(&Reload, window, cx))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(cx.theme().colors().editor_background)
+                    .on_action(cx.listener(Self::confirm_address))
+                    .child(self.address_bar.clone()),
+            )
+    }
+
+    fn render_message(&self, message: SharedString) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Label::new(message).color(Color::Muted))
+    }
+}
+
+impl Drop for BrowserView {
+    fn drop(&mut self) {
+        self.hide();
+    }
+}
+
+impl Render for BrowserView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let covered = self.workspace.upgrade().is_some_and(|workspace| {
+            workspace.update(cx, |workspace, cx| workspace.has_active_modal(window, cx))
+        });
+        if covered != self.covered {
+            self.covered = covered;
+            self.shown = false;
+            if covered {
+                self.hide();
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        let frame = self.engine.as_mut().and_then(|engine| engine.frame());
+        let this = cx.weak_entity();
+        let content = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                #[cfg(target_os = "macos")]
+                if let Some(frame) = frame {
+                    window.paint_surface(bounds, frame);
+                }
+                this.update(cx, |this, _| this.content_painted(bounds, window))
+                    .log_err();
+            },
+        )
+        .size_full();
+
+        let progress = (self.loading).then(|| {
+            div()
+                .h(px(2.))
+                .w(relative(self.progress.max(0.05)))
+                .bg(cx.theme().colors().text_accent)
+        });
+
+        v_flex()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .key_context("Browser")
+            .on_action(cx.listener(Self::go_back))
+            .on_action(cx.listener(Self::go_forward))
+            .on_action(cx.listener(Self::reload))
+            .on_action(
+                cx.listener(|this, action, window, cx| this.focus_address_bar(action, window, cx)),
+            )
+            .child(self.render_toolbar(cx))
+            .child(div().h(px(2.)).w_full().children(progress))
+            .child(
+                div()
+                    .id("browser-content")
+                    .flex_1()
+                    .w_full()
+                    .relative()
+                    .bg(gpui::white())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            if let Some(engine) = this.engine.as_mut() {
+                                engine.focus(window);
+                            }
+                            this.send_input(BrowserInput::MouseDown {
+                                position: this.content_position(event.position),
+                                button: event.button,
+                                click_count: event.click_count,
+                            });
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseUpEvent, _, _| {
+                            this.send_input(BrowserInput::MouseUp {
+                                position: this.content_position(event.position),
+                                button: event.button,
+                            });
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+                        this.send_input(BrowserInput::MouseMove {
+                            position: this.content_position(event.position),
+                        });
+                    }))
+                    .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, _| {
+                        this.send_input(BrowserInput::Scroll {
+                            position: this.content_position(event.position),
+                            delta: event.delta.pixel_delta(window.line_height()),
+                        });
+                    }))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, _| {
+                        this.send_input(BrowserInput::KeyDown {
+                            keystroke: event.keystroke.clone(),
+                        });
+                    }))
+                    .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                        this.send_input(BrowserInput::KeyUp {
+                            keystroke: event.keystroke.clone(),
+                        });
+                    }))
+                    .child(content)
+                    .when_some(
+                        self.crash.clone().or(self.engine_error.clone()),
+                        |this, message| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .bg(cx.theme().colors().editor_background)
+                                    .child(self.render_message(message)),
+                            )
+                        },
+                    ),
+            )
+    }
+}
+
+impl EventEmitter<BrowserViewEvent> for BrowserView {}
+
+impl Focusable for BrowserView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Item for BrowserView {
+    type Event = BrowserViewEvent;
+
+    fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
+        match event {
+            BrowserViewEvent::TitleChanged => f(ItemEvent::UpdateTab),
+        }
+    }
+
+    fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
+        if !self.title.is_empty() {
+            self.title.clone()
+        } else if !self.url.is_empty() {
+            self.url.clone()
+        } else {
+            t!("New Tab")
+        }
+    }
+
+    fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
+        (!self.url.is_empty()).then(|| self.url.clone())
+    }
+
+    fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
+        Some(Icon::new(IconName::Public))
+    }
+
+    fn deactivated(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        self.hide();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use project::{FakeFs, Project};
+    use std::cell::RefCell;
+    use workspace::{AppState, MultiWorkspace};
+
+    #[derive(Default)]
+    struct EngineLog {
+        calls: Vec<String>,
+        events: Option<mpsc::UnboundedSender<BrowserEvent>>,
+    }
+
+    struct FakeEngine(Rc<RefCell<EngineLog>>);
+
+    impl BrowserEngine for FakeEngine {
+        fn navigate(&mut self, url: &str) {
+            self.0.borrow_mut().calls.push(format!("navigate {url}"));
+        }
+        fn go_back(&mut self) {
+            self.0.borrow_mut().calls.push("back".into());
+        }
+        fn go_forward(&mut self) {
+            self.0.borrow_mut().calls.push("forward".into());
+        }
+        fn reload(&mut self) {
+            self.0.borrow_mut().calls.push("reload".into());
+        }
+        fn stop(&mut self) {
+            self.0.borrow_mut().calls.push("stop".into());
+        }
+        fn set_bounds(&mut self, _: Bounds<Pixels>, _: &mut Window) {
+            self.0.borrow_mut().calls.push("bounds".into());
+        }
+        fn set_visible(&mut self, visible: bool) {
+            self.0.borrow_mut().calls.push(format!("visible {visible}"));
+        }
+        fn focus(&mut self, _: &mut Window) {}
+    }
+
+    struct FakeProvider(Rc<RefCell<EngineLog>>);
+
+    impl BrowserEngineProvider for FakeProvider {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+
+        fn create(
+            &self,
+            events: mpsc::UnboundedSender<BrowserEvent>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Result<Box<dyn BrowserEngine>> {
+            self.0.borrow_mut().events = Some(events);
+            Ok(Box::new(FakeEngine(self.0.clone())))
+        }
+    }
+
+    fn take_calls(log: &Rc<RefCell<EngineLog>>) -> Vec<String> {
+        std::mem::take(&mut log.borrow_mut().calls)
+    }
+
+    #[gpui::test]
+    async fn test_browser_view_drives_its_engine(cx: &mut TestAppContext) {
+        let log = Rc::new(RefCell::new(EngineLog::default()));
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            AppState::test(cx);
+            editor::init(cx);
+            crate::init(cx);
+            set_engine_provider(FakeProvider(log.clone()), cx);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .update(cx, |multi_workspace, _, _| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            open(workspace, Some("example.com".into()), window, cx);
+        });
+        cx.run_until_parked();
+        let view = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_item_as::<BrowserView>(cx)
+            })
+            .unwrap();
+        assert_eq!(
+            take_calls(&log),
+            ["navigate https://example.com", "bounds", "visible true"]
+        );
+
+        let events = log.borrow().events.clone().unwrap();
+        events
+            .unbounded_send(BrowserEvent::TitleChanged("Example Domain".into()))
+            .unwrap();
+        events
+            .unbounded_send(BrowserEvent::NavigationChanged {
+                can_go_back: true,
+                can_go_forward: false,
+            })
+            .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tab_content_text(0, cx), "Example Domain");
+            assert!(view.can_go_back);
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            view.go_back(&GoBack, window, cx);
+            view.reload(&Reload, window, cx);
+        });
+        assert_eq!(take_calls(&log), ["back", "reload"]);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            open(workspace, None, window, cx)
+        });
+        cx.run_until_parked();
+        let calls = take_calls(&log);
+        assert!(
+            calls.contains(&"visible false".to_string()),
+            "a tab that is no longer shown hides its page: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn test_url_from_input() {
+        assert_eq!(url_from_input("https://zed.dev"), "https://zed.dev");
+        assert_eq!(url_from_input(" example.com/a "), "https://example.com/a");
+        assert_eq!(url_from_input("localhost:3000"), "http://localhost:3000");
+        assert_eq!(
+            url_from_input("127.0.0.1:8080/x"),
+            "http://127.0.0.1:8080/x"
+        );
+        assert_eq!(url_from_input("/tmp/page.html"), "file:///tmp/page.html");
+        assert_eq!(url_from_input("about:blank"), "about:blank");
+        assert_eq!(
+            url_from_input("rust borrow checker"),
+            "https://duckduckgo.com/?q=rust+borrow+checker"
+        );
+    }
+}

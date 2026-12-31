@@ -1,0 +1,26 @@
+{
+  "browser::FocusAddressBar": {
+    "name": "聚焦地址栏",
+    "description": "将焦点移到地址栏。"
+  },
+  "browser::GoBack": {
+    "name": "后退",
+    "description": "返回上一页。"
+  },
+  "browser::GoForward": {
+    "name": "前进",
+    "description": "前进到下一页。"
+  },
+  "browser::Open": {
+    "name": "打开浏览器",
+    "description": "打开新的浏览器标签页。"
+  },
+  "browser::OpenUrl": {
+    "name": "打开网址",
+    "description": "在新的浏览器标签页中打开网址。"
+  },
+  "browser::Reload": {
+    "name": "重新加载",
+    "description": "重新加载页面。"
+  }
+}

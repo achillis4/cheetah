@@ -1239,6 +1239,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "core-video",
+ "db",
+ "editor",
+ "futures",
+ "gpui",
+ "i18n",
+ "log",
+ "menu",
+ "objc2 0.6.3",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "project",
+ "raw-window-handle",
+ "schemars",
+ "serde",
+ "ui",
+ "url",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "bstr"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -16684,6 +16710,7 @@ dependencies = [
  "auto_update",
  "auto_update_ui",
  "breadcrumbs",
+ "browser",
  "call_hierarchy",
  "chrono",
  "clap",
