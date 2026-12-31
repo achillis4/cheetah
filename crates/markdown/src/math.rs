@@ -14,6 +14,33 @@ const PADDING_EM: f32 = (SVG_PADDING / SVG_UNITS_PER_EM) as f32;
 /// looks small next to most text fonts.
 pub(crate) const FORMULA_SCALE: f32 = 1.21;
 
+/// A formula as SVG for a web page, with the box it takes in the text, in `em`.
+#[derive(Debug)]
+pub struct FormulaSvg {
+    /// Black, the default, is drawn in `currentColor`, so the formula takes the text's color;
+    /// colors the TeX sets are kept.
+    pub svg: String,
+    pub width: f32,
+    pub height: f32,
+    /// How far the box reaches below the baseline, for `vertical-align`.
+    pub depth: f32,
+}
+
+/// Draws a TeX formula for a web page, at the size the preview draws formulas next to text.
+/// Returns `None` for TeX that is invalid or that isn't supported.
+pub fn formula_svg(tex: &str, display: bool) -> Option<FormulaSvg> {
+    let formula = Formula::render(tex, display)?;
+    let svg = String::from_utf8(formula.svg)
+        .ok()?
+        .replace("\"rgb(0,0,0)\"", "\"currentColor\"");
+    Some(FormulaSvg {
+        svg,
+        width: (formula.width + PADDING_EM * 2.) * FORMULA_SCALE,
+        height: (formula.height + formula.depth + PADDING_EM * 2.) * FORMULA_SCALE,
+        depth: (formula.depth + PADDING_EM) * FORMULA_SCALE,
+    })
+}
+
 /// A drawn TeX formula. All sizes are relative to its font size.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Formula {
@@ -131,6 +158,15 @@ mod tests {
             assert!(svg.contains("<path"), "{tex}: {svg}");
             assert!(!svg.contains("<text"), "{tex}: {svg}");
         }
+    }
+
+    #[test]
+    fn formulas_for_pages_take_the_text_color() {
+        let formula = formula_svg(r"x^2 + \color{red}{y}", false).expect("formula should draw");
+        assert!(formula.svg.contains("currentColor"), "{}", formula.svg);
+        assert!(!formula.svg.contains("rgb(0,0,0)"), "{}", formula.svg);
+        assert!(formula.svg.contains("rgb(255,0,0)"), "{}", formula.svg);
+        assert!(formula.depth > 0. && formula.height > formula.depth && formula.width > 0.);
     }
 
     #[test]

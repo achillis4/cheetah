@@ -1,5 +1,7 @@
 pub mod html;
 mod math;
+
+pub use math::{FormulaSvg, formula_svg};
 pub mod parser;
 mod path_range;
 mod selection;
