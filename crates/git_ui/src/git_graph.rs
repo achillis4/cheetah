@@ -8095,6 +8095,8 @@ mod tests {
                     old_text: Some("content".into()),
                     new_text: Some("updated content".into()),
                     is_binary: false,
+                    old_image: None,
+                    new_image: None,
                 }],
                 is_shallow_boundary: false,
             });

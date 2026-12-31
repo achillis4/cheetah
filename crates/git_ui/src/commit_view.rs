@@ -50,6 +50,7 @@ use workspace::{
 
 use crate::commit_tooltip::CommitAvatar;
 use crate::git_panel::GitPanel;
+use crate::image_diff::{add_image_block, remove_image_blocks};
 
 actions!(
     git,
@@ -1232,7 +1233,15 @@ pub(crate) async fn show_files(
     let mut binary_buffer_ids: HashSet<language::BufferId> = HashSet::default();
     let mut file_statuses: HashMap<language::BufferId, FileStatus> = HashMap::default();
 
+    editor.update(cx, |editor, cx| {
+        editor
+            .rhs_editor()
+            .update(cx, |editor, cx| remove_image_blocks(editor, cx));
+    });
+
     for file in files {
+        let images = (file.old_image.is_some() || file.new_image.is_some())
+            .then(|| (file.old_image.clone(), file.new_image.clone()));
         let commented_rows = extra_rows.get(&file.path).cloned().unwrap_or_default();
         let is_created = file.old_text.is_none();
         let is_deleted = file.new_text.is_none();
@@ -1241,7 +1250,9 @@ pub(crate) async fn show_files(
 
         let is_binary = file.is_binary;
 
-        let new_text = if is_binary {
+        let new_text = if images.is_some() {
+            String::new()
+        } else if is_binary {
             t!("(binary file not shown)").to_string()
         } else {
             raw_new_text
@@ -1288,7 +1299,7 @@ pub(crate) async fn show_files(
             }),
         );
 
-        if is_binary {
+        if is_binary && images.is_none() {
             binary_buffer_ids.insert(buffer_id);
         }
 
@@ -1362,6 +1373,13 @@ pub(crate) async fn show_files(
             if batch_end < total {
                 yield_now().await;
             }
+        }
+        if let Some((old, new)) = images {
+            editor.update(cx, |editor, cx| {
+                editor.rhs_editor().update(cx, |editor, cx| {
+                    add_image_block(editor, buffer_id, old, new, cx)
+                });
+            });
         }
         on_shown(&path, cx)?;
     }

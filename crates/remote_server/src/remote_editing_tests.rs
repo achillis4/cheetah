@@ -4009,7 +4009,11 @@ async fn test_remote_commit_operations(cx: &mut TestAppContext, server_cx: &mut 
     fs.insert_tree("/code", json!({ "project1": { ".git": {}, "a.txt": "a" } }))
         .await;
     let dot_git = Path::new("/code/project1/.git");
-    fs.set_head_for_repo(dot_git, &[("a.txt", "a".into())], "head");
+    fs.set_head_for_repo(
+        dot_git,
+        &[("a.txt", "a".into()), ("b.gif", "GIF89a\0".into())],
+        "head",
+    );
     fs.set_merge_base_content_for_repo(dot_git, &[("a.txt", "old".into())]);
     let (project, _headless) = init_test(&fs, cx, server_cx).await;
     project
@@ -4044,9 +4048,24 @@ async fn test_remote_commit_operations(cx: &mut TestAppContext, server_cx: &mut 
         })
         .await
         .unwrap();
-    let [file] = &changes.files[..] else {
-        panic!("one file should have changed");
+    let [file, image] = &changes.files[..] else {
+        panic!("two files should have changed");
     };
+    let bytes =
+        |image: &Option<Arc<gpui::Image>>| image.as_ref().map(|image| image.bytes().to_vec());
+    assert!(image.is_binary);
+    assert_eq!(bytes(&image.old_image), None);
+    assert_eq!(bytes(&image.new_image), Some(b"GIF89a\0".to_vec()));
+    for (path, expected) in [("b.gif", Some(b"GIF89a\0".to_vec())), ("a.txt", None)] {
+        let image = repository
+            .read_with(cx, |repository, cx| {
+                let path = RepoPath::new(path).unwrap();
+                repository.load_image_at_revision("HEAD".into(), path, cx)
+            })
+            .await
+            .unwrap();
+        assert_eq!(bytes(&image), expected);
+    }
     assert_eq!(file.path.as_unix_str(), "a.txt");
     assert_eq!(file.old_text.as_deref(), Some("old"));
     assert_eq!(file.new_text.as_deref(), Some("a"));

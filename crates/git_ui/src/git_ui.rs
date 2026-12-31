@@ -35,6 +35,7 @@ use workspace::{
 };
 use wu_actions;
 
+use crate::image_diff::ImageDiffView;
 use crate::{
     commit_view::CommitView,
     git_panel::{GitPanel, GitStatusEntry, RemoteOperationKind},
@@ -58,6 +59,7 @@ pub mod git_picker;
 mod git_runtime_diagnostics;
 mod git_status_item;
 mod history_graph;
+mod image_diff;
 mod merge_editor;
 pub mod multi_diff_view;
 pub mod picker_prompt;
@@ -457,6 +459,17 @@ fn open_file_diff(
 ) {
     window.defer(cx, move |window, cx| {
         let base = SoloDiffBase::for_status(entry.status);
+        if ImageDiffView::open(
+            &entry.repo_path,
+            base,
+            &repository,
+            &workspace,
+            true,
+            window,
+            cx,
+        ) {
+            return;
+        }
         SoloDiffView::open_or_focus(entry, base, repository, workspace.clone(), window, cx)
             .detach_and_notify_err(workspace, window, cx);
     });

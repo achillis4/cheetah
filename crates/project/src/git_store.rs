@@ -7,6 +7,7 @@ pub mod pending_op;
 use crate::{
     Project, ProjectEnvironment, ProjectItem, ProjectPath,
     buffer_store::{BufferStore, BufferStoreEvent},
+    image_store::create_gpui_image,
     project_settings::ProjectSettings,
     trusted_worktrees::{
         PathTrust, TrustedWorktrees, TrustedWorktreesEvent, TrustedWorktreesStore,
@@ -248,6 +249,20 @@ pub struct CommitFile {
     pub old_text: Option<String>,
     pub new_text: Option<String>,
     pub is_binary: bool,
+    /// The old version, if it is an image
+    pub old_image: Option<Arc<gpui::Image>>,
+    /// The new version, if it is an image
+    pub new_image: Option<Arc<gpui::Image>>,
+}
+
+/// Larger images are not loaded for diffs.
+const MAX_DIFF_IMAGE_SIZE: usize = 10 * 1024 * 1024;
+
+fn diff_image(content: Vec<u8>) -> Option<Arc<gpui::Image>> {
+    if content.len() > MAX_DIFF_IMAGE_SIZE {
+        return None;
+    }
+    create_gpui_image(content).ok()
 }
 
 impl CommitFile {
@@ -275,9 +290,11 @@ fn decode_commit_diff(diff: git::repository::CommitDiff) -> CommitDiff {
             if is_binary {
                 return CommitFile {
                     path,
-                    old_text: old_content.map(|_| String::new()),
-                    new_text: new_content.map(|_| String::new()),
+                    old_text: old_content.is_some().then(String::new),
+                    new_text: new_content.is_some().then(String::new),
                     is_binary,
+                    old_image: old_content.and_then(diff_image),
+                    new_image: new_content.and_then(diff_image),
                 };
             }
 
@@ -306,6 +323,8 @@ fn decode_commit_diff(diff: git::repository::CommitDiff) -> CommitDiff {
                 old_text,
                 new_text,
                 is_binary,
+                old_image: None,
+                new_image: None,
             }
         })
         .collect();
@@ -619,6 +638,8 @@ fn commit_diff_to_proto(commit_diff: CommitDiff) -> proto::LoadCommitDiffRespons
                 old_text: file.old_text,
                 new_text: file.new_text,
                 is_binary: file.is_binary,
+                old_image: file.old_image.map(|image| image.bytes().to_vec()),
+                new_image: file.new_image.map(|image| image.bytes().to_vec()),
             })
             .collect(),
         is_shallow_boundary: commit_diff.is_shallow_boundary,
@@ -636,6 +657,8 @@ fn commit_diff_from_proto(response: proto::LoadCommitDiffResponse) -> Result<Com
                     old_text: file.old_text,
                     new_text: file.new_text,
                     is_binary: file.is_binary,
+                    old_image: file.old_image.and_then(diff_image),
+                    new_image: file.new_image.and_then(diff_image),
                 })
             })
             .collect::<Result<Vec<_>>>()?,
@@ -1182,6 +1205,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_tree_diff);
         client.add_entity_request_handler(Self::handle_get_blob_content);
         client.add_entity_request_handler(Self::handle_load_conflict_sides);
+        client.add_entity_request_handler(Self::handle_load_image_at_revision);
         client.add_entity_request_handler(Self::handle_load_commit_template);
         client.add_entity_request_handler(Self::handle_open_unstaged_diff);
         client.add_entity_request_handler(Self::handle_open_uncommitted_diff);
@@ -5127,6 +5151,24 @@ impl GitStore {
             base: sides.base,
             ours: sides.ours,
             theirs: sides.theirs,
+        })
+    }
+
+    async fn handle_load_image_at_revision(
+        this: Entity<Self>,
+        request: TypedEnvelope<proto::LoadImageAtRevision>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::LoadImageAtRevisionResponse> {
+        let repository_id = RepositoryId::from_proto(request.payload.repository_id);
+        let repository = Self::repository_for_request(&this, repository_id, &mut cx)?;
+        let path = RepoPath::from_proto(&request.payload.path)?;
+        let image = repository
+            .update(&mut cx, |repository, cx| {
+                repository.load_image_at_revision(request.payload.revision, path, cx)
+            })
+            .await?;
+        Ok(proto::LoadImageAtRevisionResponse {
+            image: image.map(|image| image.bytes().to_vec()),
         })
     }
 
@@ -11259,6 +11301,41 @@ impl Repository {
                 files,
                 is_shallow_boundary: false,
             }))
+        })
+    }
+
+    /// `None` if the revision does not have the file, or has something else than an image there.
+    /// An empty revision is the index.
+    pub fn load_image_at_revision(
+        &self,
+        revision: String,
+        path: RepoPath,
+        cx: &App,
+    ) -> Task<Result<Option<Arc<gpui::Image>>>> {
+        let id = self.id;
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let _permit = object_read_limiter.acquire_arc().await;
+            let content = match repository_state.await.map_err(|err| anyhow::anyhow!(err))? {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => backend
+                    .load_revisions(vec![format!("{revision}:{}", path.as_unix_str())])
+                    .await?
+                    .pop()
+                    .flatten(),
+                RepositoryState::Remote(RemoteRepositoryState { client, project_id }) => {
+                    client
+                        .request(proto::LoadImageAtRevision {
+                            project_id: project_id.0,
+                            repository_id: id.to_proto(),
+                            revision,
+                            path: path.as_unix_str().to_owned(),
+                        })
+                        .await?
+                        .image
+                }
+            };
+            Ok(content.and_then(diff_image))
         })
     }
 

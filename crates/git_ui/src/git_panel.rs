@@ -3046,6 +3046,17 @@ impl GitPanel {
                 SoloDiffBase::for_status(entry.status)
             };
 
+            if crate::image_diff::ImageDiffView::open(
+                &entry.repo_path,
+                base,
+                &repository,
+                &self.workspace,
+                !keep_panel_focused,
+                window,
+                cx,
+            ) {
+                return Some(());
+            }
             let open = SoloDiffView::open_or_focus(
                 entry,
                 base,

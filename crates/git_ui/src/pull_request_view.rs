@@ -954,7 +954,7 @@ impl PullRequestView {
             let editor = self.editor.read(cx).focused_editor().clone();
             let rhs_snapshot = rhs_editor.read(cx).buffer().read(cx).snapshot(cx);
             let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
-            let selection = editor.read(cx).selections.newest_anchor().clone();
+            let selection = *editor.read(cx).selections.newest_anchor();
             let start = selection.start.to_point(&snapshot);
             let end = selection.end.to_point(&snapshot);
             // A selection of whole lines ends at the start of the next one.
@@ -1438,11 +1438,13 @@ fn comment_lines(
 }
 
 fn lines_label(start: Option<u32>, end: Option<u32>) -> Option<Label> {
-    Some(
-        Label::new(t!("Lines {start}–{end}", start = start?, end = end?))
+    let (start, end) = (start?, end?);
+    // GitHub repeats the line for some comments about a single one.
+    (start != end).then(|| {
+        Label::new(t!("Lines {start}–{end}", start = start, end = end))
             .size(LabelSize::Small)
-            .color(Color::Muted),
-    )
+            .color(Color::Muted)
+    })
 }
 
 fn check_icon(state: CheckState) -> (IconName, Color) {
@@ -1744,6 +1746,13 @@ mod tests {
                 });
             });
         });
+    }
+
+    #[test]
+    fn test_lines_label() {
+        assert!(lines_label(Some(3), Some(5)).is_some());
+        assert!(lines_label(Some(5), Some(5)).is_none());
+        assert!(lines_label(None, Some(5)).is_none());
     }
 
     #[gpui::test]

@@ -421,7 +421,9 @@ message Envelope {
     LoadConflictSides load_conflict_sides = 500;
     LoadConflictSidesResponse load_conflict_sides_response = 501;
     GitRunCommitOperation git_run_commit_operation = 502;
-    LoadChangesBetween load_changes_between = 503; // current max
+    LoadChangesBetween load_changes_between = 503;
+    LoadImageAtRevision load_image_at_revision = 504;
+    LoadImageAtRevisionResponse load_image_at_revision_response = 505; // current max
   }
 
   reserved 87 to 88;

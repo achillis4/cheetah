@@ -365,6 +365,8 @@ message CommitFile {
   optional string old_text = 2;
   optional string new_text = 3;
   bool is_binary = 4;
+  optional bytes old_image = 5;
+  optional bytes new_image = 6;
 }
 
 message GitReset {
@@ -677,6 +679,17 @@ message LoadConflictSidesResponse {
   optional string base = 1;
   optional string ours = 2;
   optional string theirs = 3;
+}
+
+message LoadImageAtRevision {
+  uint64 project_id = 1;
+  uint64 repository_id = 2;
+  string revision = 3;
+  string path = 4;
+}
+
+message LoadImageAtRevisionResponse {
+  optional bytes image = 1;
 }
 
 message LoadCommitTemplate {
