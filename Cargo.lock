@@ -1274,6 +1274,7 @@ dependencies = [
  "gpui",
  "libc",
  "log",
+ "paths",
  "serde",
  "serde_json",
  "smol",

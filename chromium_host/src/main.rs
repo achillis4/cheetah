@@ -12,13 +12,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{BufRead as _, Write as _};
 use std::ops::Range;
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -137,21 +138,66 @@ struct Outgoing<'a> {
 }
 
 fn send(tab: u64, event: &Event) {
+    if STOPPING.load(Ordering::Acquire) {
+        return;
+    }
     let mut stdout = std::io::stdout().lock();
     let written = serde_json::to_writer(&mut stdout, &Outgoing { tab, event })
         .map_err(anyhow::Error::from)
         .and_then(|()| Ok(stdout.write_all(b"\n")?))
         .and_then(|()| Ok(stdout.flush()?));
     if let Err(error) = written {
+        drop(stdout);
         eprintln!("stopping, stdout closed: {error:#}");
+        request_stop();
+    }
+}
+
+/// The directory for cookies, site data and the cache.
+const PROFILE_VARIABLE: &str = "CHEETAH_BROWSER_PROFILE";
+/// The temporary profile's directory.
+static CACHE_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static OPEN_BROWSERS: AtomicUsize = AtomicUsize::new(0);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Has CEF shut down, which saves cookies and the like, from any thread. Gives up if that takes
+/// too long.
+fn request_stop() {
+    if STOPPING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        std::thread::sleep(STOP_TIMEOUT);
+        eprintln!("Chromium took too long to shut down");
+        quit();
+    });
+    if post_task(ThreadId::UI, Some(&mut CloseBrowsers::new())) == 0 {
         quit();
     }
 }
 
-static CACHE_PATH: OnceLock<PathBuf> = OnceLock::new();
+wrap_task! {
+    struct CloseBrowsers;
 
-/// Ends the process without waiting for CEF to shut down: its child processes stop on their own
-/// once this one is gone, and nothing here needs saving.
+    impl Task {
+        fn execute(&self) {
+            let tabs = TABS.with(|tabs| std::mem::take(&mut *tabs.borrow_mut()));
+            for state in tabs.into_values() {
+                let browser = state.browser.borrow_mut().take();
+                if let Some(host) = browser.and_then(|browser| browser.host()) {
+                    host.close_browser(1);
+                }
+            }
+            if OPEN_BROWSERS.load(Ordering::Acquire) == 0 {
+                quit_message_loop();
+            }
+        }
+    }
+}
+
+/// Ends the process at once. Its child processes stop on their own once it is gone.
 fn quit() -> ! {
     if let Some(cache) = CACHE_PATH.get() {
         std::fs::remove_dir_all(cache).ok();
@@ -415,8 +461,8 @@ wrap_app! {
             ] {
                 command_line.append_switch(Some(&switch.into()));
             }
-            // The desktop's keyring would encrypt cookies, but these last only as long as this
-            // process, and pages stay blank while Chromium waits for a keyring.
+            // The desktop's keyring would encrypt cookies, but pages stay blank while Chromium
+            // waits for a keyring. Only the user can read the profile's directory.
             command_line.append_switch_with_value(
                 Some(&"password-store".into()),
                 Some(&"basic".into()),
@@ -462,7 +508,7 @@ fn start_reading_commands() {
                 Err(error) => eprintln!("bad command {line:?}: {error}"),
             }
         }
-        quit();
+        request_stop();
     });
 }
 
@@ -531,7 +577,10 @@ fn handle(id: u64, command: Command) {
             }
             return;
         }
-        Command::Quit => quit(),
+        Command::Quit => {
+            request_stop();
+            return;
+        }
         _ => {}
     }
     let Some(state) = tab(id) else {
@@ -1049,6 +1098,17 @@ wrap_life_span_handler! {
     struct HostLifeSpanHandler;
 
     impl LifeSpanHandler {
+        fn on_after_created(&self, _browser: Option<&mut Browser>) {
+            OPEN_BROWSERS.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            let others = OPEN_BROWSERS.fetch_sub(1, Ordering::AcqRel) - 1;
+            if others == 0 && STOPPING.load(Ordering::Acquire) {
+                quit_message_loop();
+            }
+        }
+
         /// A tab shows one page: links that would open a window open in place instead.
         fn on_before_popup(
             &self,
@@ -1100,7 +1160,34 @@ wrap_request_handler! {
     }
 }
 
-/// Where hosts keep their profiles: the user's cache directory, which other users can't read.
+/// The profile that Cheetah names, once no other host uses it, and the lock that says so: Chromium
+/// allows one process per profile. The last host may still be saving it.
+fn open_profile(directory: &Path) -> Result<(PathBuf, File)> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    let lock = File::create(directory.join("cheetah.lock"))?;
+    let deadline = Instant::now() + STOP_TIMEOUT + Duration::from_secs(1);
+    while let Err(error) = lock.try_lock() {
+        if matches!(error, TryLockError::Error(_)) || Instant::now() > deadline {
+            return Err(error.into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Chromium's own locks, left by a host that was killed, would keep the profile closed if the
+    // computer's name has changed since.
+    for name in ["SingletonLock", "SingletonCookie", "SingletonSocket"] {
+        match std::fs::remove_file(directory.join(name)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+    Ok((directory.to_path_buf(), lock))
+}
+
+/// Where hosts without a profile of their own keep temporary ones: the user's cache directory,
+/// which other users can't read.
 fn cache_directory() -> Result<PathBuf> {
     let caches = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -1211,21 +1298,28 @@ fn run() -> Result<()> {
 
     check_sandbox()?;
 
-    // Each host has its own profile, because Chromium allows one process per profile.
-    let caches = cache_directory()?;
-    remove_stale_caches(&caches);
-    let cache = caches.join(std::process::id().to_string());
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&cache)?;
-    CACHE_PATH
-        .set(cache.clone())
-        .map_err(|_| anyhow!("cache path set twice"))?;
+    let profile = std::env::var_os(PROFILE_VARIABLE).and_then(|directory| {
+        open_profile(Path::new(&directory))
+            .inspect_err(|error| eprintln!("using a temporary profile: {error:#}"))
+            .ok()
+    });
+    // Without a cache path, Chromium keeps everything in memory.
+    let (root, cache_path, _lock) = match profile {
+        Some((directory, lock)) => {
+            let cache_path = directory.join("Default");
+            (directory, Some(cache_path), Some(lock))
+        }
+        None => (create_temporary_profile()?, None, None),
+    };
 
     let settings = Settings {
         windowless_rendering_enabled: true as _,
-        root_cache_path: cache.to_string_lossy().as_ref().into(),
+        root_cache_path: root.to_string_lossy().as_ref().into(),
+        cache_path: cache_path
+            .unwrap_or_default()
+            .to_string_lossy()
+            .as_ref()
+            .into(),
         background_color: 0xFFFF_FFFF,
         ..Default::default()
     };
@@ -1239,7 +1333,22 @@ fn run() -> Result<()> {
         return Err(anyhow!("CEF did not start"));
     }
     run_message_loop();
+    shutdown();
     quit();
+}
+
+fn create_temporary_profile() -> Result<PathBuf> {
+    let caches = cache_directory()?;
+    remove_stale_caches(&caches);
+    let cache = caches.join(std::process::id().to_string());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&cache)?;
+    CACHE_PATH
+        .set(cache.clone())
+        .map_err(|_| anyhow!("cache path set twice"))?;
+    Ok(cache)
 }
 
 #[cfg(test)]

@@ -34,6 +34,8 @@ const HOST_BINARY: &str = "cheetah-chromium-host";
 /// Next to Cheetah's executable, with the libraries and resources Chromium loads.
 const HOST_DIRECTORY: &str = "cheetah-chromium-host";
 
+const PROFILE_VARIABLE: &str = "CHEETAH_BROWSER_PROFILE";
+
 pub fn init(cx: &mut App) {
     browser::set_engine_provider(ChromiumProvider::default(), cx);
 }
@@ -162,7 +164,7 @@ fn host_binary() -> Result<PathBuf> {
 
 /// The host process. Every Chromium tab holds it, and the last one to close stops it.
 struct Host {
-    // Killed when dropped.
+    // Saves its profile and stops by itself once its input closes.
     _child: smol::process::Child,
     commands: mpsc::UnboundedSender<Outgoing>,
     tabs: Tabs,
@@ -177,7 +179,7 @@ impl Host {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true)
+            .env(PROFILE_VARIABLE, paths::data_dir().join("browser"))
             .spawn()
             .with_context(|| format!("starting {}", binary.display()))?;
         let mut stdin = child.stdin.take().context("no stdin")?;
