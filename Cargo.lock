@@ -13190,6 +13190,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_cheetah_extension"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "zed_extension_api 0.8.0",
+]
+
+[[package]]
 name = "text"
 version = "0.1.0"
 dependencies = [

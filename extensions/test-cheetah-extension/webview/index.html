@@ -1,0 +1,13 @@
+<!DOCTYPE html>
+<html>
+  <body>
+    <p id="message">Waiting for the extension.</p>
+    <script>
+      const cheetah = acquireCheetahApi();
+      window.addEventListener("message", (event) => {
+        document.getElementById("message").textContent = JSON.stringify(event.data);
+      });
+      cheetah.postMessage("ready");
+    </script>
+  </body>
+</html>

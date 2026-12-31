@@ -1,0 +1,19 @@
+id = "test-cheetah-extension"
+name = "Test Cheetah Extension"
+description = "An extension that uses Cheetah's API, for use in tests."
+version = "0.1.0"
+schema_version = 1
+authors = ["Cheetah"]
+repository = "https://github.com/achillis4/cheetah"
+
+[commands.open-greeting]
+title = "Open Greeting"
+description = "Opens the greeting page in a tab."
+
+[commands.fail]
+title = "Fail"
+
+[webview_panels.notes]
+title = "Notes"
+dock = "right"
+entry = "notes.html"

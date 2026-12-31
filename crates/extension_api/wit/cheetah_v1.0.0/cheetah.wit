@@ -1,0 +1,58 @@
+package cheetah:extension@1.0.0;
+
+/// Web views: pages from the extension's `webview` folder, shown in a tab or in one of the
+/// panels its manifest declares.
+interface webview {
+    /// Where a web view is shown.
+    enum location {
+        /// An editor tab.
+        tab,
+        /// A panel from the manifest's `webview_panels`, in its dock.
+        panel,
+    }
+
+    record webview-options {
+        /// For a tab, a name of the extension's choosing; opening the same id again shows the
+        /// open tab. For a panel, the panel's id in the manifest.
+        id: string,
+        /// The tab's title. Panels take theirs from the manifest.
+        title: string,
+        location: location,
+        /// The page to open, relative to the `webview` folder. Defaults to `index.html`, or
+        /// the panel's `entry`.
+        entry: option<string>,
+        /// Whether the page's own scripts may run.
+        enable-scripts: bool,
+        /// Whether the page is kept while its tab or panel is hidden. Otherwise it is closed
+        /// after a while and reopened with its saved state.
+        retain-when-hidden: bool,
+    }
+
+    /// Opens a web view, or shows the open one with the same id, and returns its handle.
+    open: func(options: webview-options) -> result<u32, string>;
+
+    /// Sends a message, as JSON, to the page, which receives it as a `message` event.
+    post-message: func(webview: u32, message: string) -> result<_, string>;
+
+    /// Changes a tab's title.
+    set-title: func(webview: u32, title: string) -> result<_, string>;
+
+    /// Closes a web view.
+    close: func(webview: u32);
+}
+
+/// What an extension adds to Cheetah beyond Zed's extension API.
+world cheetah {
+    import webview;
+
+    /// Runs one of the commands the manifest declares, with arguments as JSON (`null` when it
+    /// was run from the command palette).
+    export run-command: func(id: string, args: string) -> result<_, string>;
+
+    /// A message, as JSON, that a page posted with `acquireCheetahApi().postMessage`. `id` is
+    /// the id the web view was opened with.
+    export webview-message: func(webview: u32, id: string, message: string);
+
+    /// A web view was closed, by the user or by the extension.
+    export webview-closed: func(webview: u32, id: string);
+}

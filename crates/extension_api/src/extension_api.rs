@@ -248,6 +248,17 @@ pub trait Extension: Send + Sync {
 #[macro_export]
 macro_rules! register_extension {
     ($extension_type:ty) => {
+        zed_extension_api::__extension_entry_point!(zed_extension_api::register_extension(|| {
+            Box::new(<$extension_type as zed_extension_api::Extension>::new())
+        }));
+    };
+}
+
+/// The extension's `init-extension` export, which runs `$register`.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __extension_entry_point {
+    ($register:expr) => {
         #[cfg(target_os = "wasi")]
         mod wasi_ext {
             unsafe extern "C" {
@@ -285,17 +296,22 @@ macro_rules! register_extension {
             #[cfg(target_os = "wasi")]
             wasi_ext::init_cwd();
 
-            zed_extension_api::register_extension(|| {
-                Box::new(<$extension_type as zed_extension_api::Extension>::new())
-            });
+            $register;
         }
     };
 }
 
 #[doc(hidden)]
 pub fn register_extension(build_extension: fn() -> Box<dyn Extension>) {
-    unsafe { EXTENSION = Some((build_extension)()) }
+    register_extension_boxed((build_extension)())
 }
+
+fn register_extension_boxed(extension: Box<dyn Extension>) {
+    unsafe { EXTENSION = Some(extension) }
+}
+
+#[cfg(feature = "cheetah")]
+pub mod cheetah;
 
 fn extension() -> &'static mut dyn Extension {
     #[expect(static_mut_refs)]
