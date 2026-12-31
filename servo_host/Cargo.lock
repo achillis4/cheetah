@@ -759,13 +759,18 @@ name = "cheetah-servo-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dpi",
  "euclid",
+ "gleam",
+ "glow",
  "log",
- "memmap2",
+ "objc2-core-foundation",
+ "objc2-io-surface",
  "rustls",
  "serde",
  "serde_json",
  "servo",
+ "surfman",
  "url",
  "winit",
 ]

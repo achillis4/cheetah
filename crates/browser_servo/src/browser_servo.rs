@@ -1,14 +1,17 @@
 //! The Servo engine for the browser item. Servo runs in its own process, `cheetah-servo-host`
-//! (built from `servo_host/`), which renders offscreen and hands each frame over through a
-//! shared file; this crate starts it, forwards commands and input, and turns frames into pixel
-//! buffers that the browser item draws.
+//! (built from `servo_host/`), which every tab shares: this crate starts it with the first tab and
+//! stops it with the last, forwards commands and input, and draws the IOSurfaces the host renders
+//! frames into, without copying them.
 
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     path::PathBuf,
     process::Stdio,
+    rc::{Rc, Weak},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -21,15 +24,16 @@ use gpui::{App, AppContext as _, Bounds, MouseButton, NavigationDirection, Pixel
 use serde::{Deserialize, Serialize};
 
 const HOST_BINARY: &str = "cheetah-servo-host";
-const SLOT_BYTES: usize = 4096 * 2560 * 4;
 
 pub fn init(cx: &mut App) {
-    browser::set_engine_provider(ServoProvider, cx);
+    browser::set_engine_provider(ServoProvider::default(), cx);
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum HostCommand {
+    Create,
+    Close,
     Navigate {
         url: String,
     },
@@ -72,6 +76,13 @@ enum HostCommand {
     Focus,
 }
 
+#[derive(Debug, Serialize)]
+struct Outgoing {
+    tab: u64,
+    #[serde(flatten)]
+    command: HostCommand,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum HostEvent {
@@ -90,7 +101,7 @@ enum HostEvent {
         can_go_forward: bool,
     },
     Frame {
-        slot: usize,
+        surface: u32,
         width: u32,
         height: u32,
     },
@@ -99,13 +110,28 @@ enum HostEvent {
     },
 }
 
+#[derive(Debug, Deserialize)]
+struct Incoming {
+    #[serde(default)]
+    tab: u64,
+    #[serde(flatten)]
+    event: HostEvent,
+}
+
+/// A frame the host finished, in the global IOSurface it names.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameInfo {
-    sequence: usize,
-    slot: usize,
+    surface: u32,
     width: u32,
     height: u32,
 }
+
+struct TabChannel {
+    events: mpsc::UnboundedSender<BrowserEvent>,
+    latest_frame: Arc<Mutex<Option<FrameInfo>>>,
+}
+
+type Tabs = Arc<Mutex<HashMap<u64, TabChannel>>>;
 
 /// Where the host binary is: next to Cheetah's executable in a bundle, or in `servo_host/`'s
 /// build output when running from the repository.
@@ -130,52 +156,20 @@ fn host_binary() -> Result<PathBuf> {
     ))
 }
 
-struct ServoProvider;
-
-impl BrowserEngineProvider for ServoProvider {
-    fn name(&self) -> &'static str {
-        "Servo"
-    }
-
-    fn create(
-        &self,
-        events: mpsc::UnboundedSender<BrowserEvent>,
-        _: &mut Window,
-        cx: &mut App,
-    ) -> Result<Box<dyn BrowserEngine>> {
-        Ok(Box::new(ServoEngine::start(events, cx)?))
-    }
-}
-
-struct ServoEngine {
+/// The host process. Every Servo tab holds it, and the last one to close stops it.
+struct Host {
     // Killed when dropped.
     _child: smol::process::Child,
-    commands: mpsc::UnboundedSender<HostCommand>,
+    commands: mpsc::UnboundedSender<Outgoing>,
+    tabs: Tabs,
+    running: Arc<AtomicBool>,
     _tasks: [Task<()>; 2],
-    frames_path: PathBuf,
-    latest_frame: Arc<Mutex<Option<FrameInfo>>>,
-    #[cfg(target_os = "macos")]
-    drawn_frame: Option<(FrameInfo, core_video::pixel_buffer::CVPixelBuffer)>,
-    /// Frames are copied into these in turn. Allocating an IOSurface for every frame grew
-    /// Cheetah's memory by gigabytes before they were released.
-    #[cfg(target_os = "macos")]
-    pixel_buffers: Vec<core_video::pixel_buffer::CVPixelBuffer>,
-    #[cfg(target_os = "macos")]
-    next_pixel_buffer: usize,
 }
 
-impl ServoEngine {
-    fn start(events: mpsc::UnboundedSender<BrowserEvent>, cx: &mut App) -> Result<Self> {
-        static NEXT_ENGINE: AtomicUsize = AtomicUsize::new(0);
-        let frames_path = std::env::temp_dir().join(format!(
-            "cheetah-servo-{}-{}.frames",
-            std::process::id(),
-            NEXT_ENGINE.fetch_add(1, Ordering::Relaxed)
-        ));
+impl Host {
+    fn start(cx: &mut App) -> Result<Self> {
         let binary = host_binary()?;
         let mut child = smol::process::Command::new(&binary)
-            .arg("--frames")
-            .arg(&frames_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -185,7 +179,7 @@ impl ServoEngine {
         let mut stdin = child.stdin.take().context("no stdin")?;
         let stdout = child.stdout.take().context("no stdout")?;
 
-        let (commands, mut command_queue) = mpsc::unbounded::<HostCommand>();
+        let (commands, mut command_queue) = mpsc::unbounded::<Outgoing>();
         let write_task = cx.background_spawn(async move {
             while let Some(command) = command_queue.next().await {
                 let mut line = match serde_json::to_string(&command) {
@@ -202,129 +196,58 @@ impl ServoEngine {
             }
         });
 
-        let latest_frame = Arc::new(Mutex::new(None));
-        let read_task = cx.background_spawn({
-            let latest_frame = latest_frame.clone();
-            read_events(smol::io::BufReader::new(stdout), events, latest_frame)
-        });
+        let tabs = Tabs::default();
+        let running = Arc::new(AtomicBool::new(true));
+        let read_task = cx.background_spawn(read_events(
+            smol::io::BufReader::new(stdout),
+            tabs.clone(),
+            running.clone(),
+        ));
 
         Ok(Self {
             _child: child,
             commands,
-            frames_path,
-            latest_frame,
+            tabs,
+            running,
             _tasks: [write_task, read_task],
-            #[cfg(target_os = "macos")]
-            drawn_frame: None,
-            #[cfg(target_os = "macos")]
-            pixel_buffers: Vec::new(),
-            #[cfg(target_os = "macos")]
-            next_pixel_buffer: 0,
         })
     }
 
-    fn send(&self, command: HostCommand) {
-        if self.commands.unbounded_send(command).is_err() {
+    fn send(&self, tab: u64, command: HostCommand) {
+        if self
+            .commands
+            .unbounded_send(Outgoing { tab, command })
+            .is_err()
+        {
             log::debug!("the Servo host has stopped");
         }
     }
-
-    #[cfg(target_os = "macos")]
-    fn read_frame(&mut self, frame: FrameInfo) -> Result<core_video::pixel_buffer::CVPixelBuffer> {
-        use core_foundation::{
-            base::{CFType, TCFType as _},
-            boolean::CFBoolean,
-            dictionary::CFDictionary,
-            string::CFString,
-        };
-        use core_video::pixel_buffer::{
-            CVPixelBuffer, CVPixelBufferKeys, kCVPixelFormatType_32BGRA,
-        };
-        use std::os::unix::fs::FileExt as _;
-
-        let width = frame.width as usize;
-        let height = frame.height as usize;
-        let options = CFDictionary::<CFString, CFType>::from_CFType_pairs(&[
-            (
-                CFString::from(CVPixelBufferKeys::IOSurfaceProperties),
-                CFDictionary::<CFString, CFType>::from_CFType_pairs(&[]).as_CFType(),
-            ),
-            (
-                CFString::from(CVPixelBufferKeys::MetalCompatibility),
-                CFBoolean::true_value().as_CFType(),
-            ),
-        ]);
-        const PIXEL_BUFFER_COUNT: usize = 3;
-        let index = self.next_pixel_buffer;
-        self.next_pixel_buffer = (index + 1) % PIXEL_BUFFER_COUNT;
-        let reusable = self
-            .pixel_buffers
-            .get(index)
-            .filter(|buffer| buffer.get_width() == width && buffer.get_height() == height);
-        let buffer = match reusable {
-            Some(buffer) => buffer.clone(),
-            None => {
-                let buffer =
-                    CVPixelBuffer::new(kCVPixelFormatType_32BGRA, width, height, Some(&options))
-                        .map_err(|status| anyhow!("CVPixelBufferCreate failed: {status}"))?;
-                if index < self.pixel_buffers.len() {
-                    self.pixel_buffers[index] = buffer.clone();
-                } else {
-                    self.pixel_buffers.push(buffer.clone());
-                }
-                buffer
-            }
-        };
-
-        let file = std::fs::File::open(&self.frames_path)?;
-        let row_bytes = width * 4;
-        let slot_start = (frame.slot * SLOT_BYTES) as u64;
-        buffer.lock_base_address(0);
-        let result = (|| {
-            let bytes_per_row = buffer.get_bytes_per_row();
-            // SAFETY: the base address is locked and spans `bytes_per_row * height` bytes.
-            let pixels = unsafe {
-                std::slice::from_raw_parts_mut(
-                    buffer.get_base_address().cast::<u8>(),
-                    bytes_per_row * height,
-                )
-            };
-            if bytes_per_row == row_bytes {
-                file.read_exact_at(pixels, slot_start)?;
-            } else {
-                for (row, target) in pixels.chunks_exact_mut(bytes_per_row).enumerate() {
-                    file.read_exact_at(
-                        &mut target[..row_bytes],
-                        slot_start + (row * row_bytes) as u64,
-                    )?;
-                }
-            }
-            anyhow::Ok(())
-        })();
-        buffer.unlock_base_address(0);
-        result?;
-        Ok(buffer)
-    }
 }
 
-async fn read_events(
-    stdout: impl AsyncBufRead + Unpin,
-    events: mpsc::UnboundedSender<BrowserEvent>,
-    latest_frame: Arc<Mutex<Option<FrameInfo>>>,
-) {
-    let mut sequence = 0;
+async fn read_events(stdout: impl AsyncBufRead + Unpin, tabs: Tabs, running: Arc<AtomicBool>) {
     let mut lines = stdout.lines();
     while let Some(line) = lines.next().await {
         let Ok(line) = line else { break };
-        let event = match serde_json::from_str::<HostEvent>(&line) {
-            Ok(event) => event,
+        let Incoming { tab, event } = match serde_json::from_str::<Incoming>(&line) {
+            Ok(incoming) => incoming,
             Err(error) => {
                 log::error!("bad event from the Servo host {line:?}: {error}");
                 continue;
             }
         };
+        let Ok(tabs) = tabs.lock() else { break };
         let event = match event {
             HostEvent::Ready => continue,
+            HostEvent::Crashed { reason } if tab == 0 => {
+                for channel in tabs.values() {
+                    channel
+                        .events
+                        .unbounded_send(BrowserEvent::Crashed(reason.clone()))
+                        .ok();
+                }
+                continue;
+            }
+            HostEvent::Crashed { reason } => BrowserEvent::Crashed(reason),
             HostEvent::Title { title } => BrowserEvent::TitleChanged(title),
             HostEvent::Url { url } => BrowserEvent::UrlChanged(url),
             HostEvent::Loading { loading } => BrowserEvent::LoadingChanged(loading),
@@ -336,33 +259,178 @@ async fn read_events(
                 can_go_forward,
             },
             HostEvent::Frame {
-                slot,
+                surface,
                 width,
                 height,
             } => {
-                sequence += 1;
-                if let Ok(mut latest_frame) = latest_frame.lock() {
+                if let Some(channel) = tabs.get(&tab)
+                    && let Ok(mut latest_frame) = channel.latest_frame.lock()
+                {
                     *latest_frame = Some(FrameInfo {
-                        sequence,
-                        slot,
+                        surface,
                         width,
                         height,
                     });
                 }
                 BrowserEvent::FrameReady
             }
-            HostEvent::Crashed { reason } => BrowserEvent::Crashed(reason),
         };
-        if events.unbounded_send(event).is_err() {
-            return;
+        // A closed tab's events can still arrive.
+        if let Some(channel) = tabs.get(&tab) {
+            channel.events.unbounded_send(event).ok();
         }
     }
-    if events
-        .unbounded_send(BrowserEvent::Crashed("The Servo process stopped.".into()))
-        .is_err()
-    {
-        log::debug!("the Servo host stopped after its tab closed");
+    running.store(false, Ordering::Release);
+    if let Ok(tabs) = tabs.lock() {
+        for channel in tabs.values() {
+            channel
+                .events
+                .unbounded_send(BrowserEvent::Crashed("The Servo process stopped.".into()))
+                .ok();
+        }
     }
+}
+
+#[derive(Default)]
+struct ServoProvider {
+    host: RefCell<Weak<Host>>,
+}
+
+impl ServoProvider {
+    fn host(&self, cx: &mut App) -> Result<Rc<Host>> {
+        let running = self
+            .host
+            .borrow()
+            .upgrade()
+            .filter(|host| host.running.load(Ordering::Acquire));
+        if let Some(host) = running {
+            return Ok(host);
+        }
+        let host = Rc::new(Host::start(cx)?);
+        *self.host.borrow_mut() = Rc::downgrade(&host);
+        Ok(host)
+    }
+}
+
+impl BrowserEngineProvider for ServoProvider {
+    fn name(&self) -> &'static str {
+        "Servo"
+    }
+
+    fn create(
+        &self,
+        events: mpsc::UnboundedSender<BrowserEvent>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Result<Box<dyn BrowserEngine>> {
+        Ok(Box::new(ServoEngine::new(self.host(cx)?, events)))
+    }
+}
+
+struct ServoEngine {
+    host: Rc<Host>,
+    tab: u64,
+    latest_frame: Arc<Mutex<Option<FrameInfo>>>,
+    #[cfg(target_os = "macos")]
+    drawn_frame: Option<(FrameInfo, core_video::pixel_buffer::CVPixelBuffer)>,
+    /// The host's surfaces this tab has looked up, by ID.
+    #[cfg(target_os = "macos")]
+    pixel_buffers: HashMap<u32, core_video::pixel_buffer::CVPixelBuffer>,
+}
+
+impl ServoEngine {
+    fn new(host: Rc<Host>, events: mpsc::UnboundedSender<BrowserEvent>) -> Self {
+        static NEXT_TAB: AtomicU64 = AtomicU64::new(1);
+        let tab = NEXT_TAB.fetch_add(1, Ordering::Relaxed);
+        let latest_frame = Arc::new(Mutex::new(None));
+        if let Ok(mut tabs) = host.tabs.lock() {
+            tabs.insert(
+                tab,
+                TabChannel {
+                    events,
+                    latest_frame: latest_frame.clone(),
+                },
+            );
+        }
+        host.send(tab, HostCommand::Create);
+        Self {
+            host,
+            tab,
+            latest_frame,
+            #[cfg(target_os = "macos")]
+            drawn_frame: None,
+            #[cfg(target_os = "macos")]
+            pixel_buffers: HashMap::new(),
+        }
+    }
+
+    fn send(&self, command: HostCommand) {
+        self.host.send(self.tab, command);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pixel_buffer(
+        &mut self,
+        frame: FrameInfo,
+    ) -> Result<core_video::pixel_buffer::CVPixelBuffer> {
+        if let Some(buffer) = self.pixel_buffers.get(&frame.surface) {
+            return Ok(buffer.clone());
+        }
+        // A resize replaces the host's surfaces; holding the old ones would keep them alive.
+        self.pixel_buffers.retain(|_, buffer| {
+            buffer.get_width() == frame.width as usize
+                && buffer.get_height() == frame.height as usize
+        });
+        let buffer = pixel_buffer_for_surface(frame.surface)?;
+        self.pixel_buffers.insert(frame.surface, buffer.clone());
+        Ok(buffer)
+    }
+}
+
+/// Wraps the global IOSurface with this ID in a pixel buffer, without copying it.
+#[cfg(target_os = "macos")]
+fn pixel_buffer_for_surface(id: u32) -> Result<core_video::pixel_buffer::CVPixelBuffer> {
+    use core_foundation::base::{CFRelease, TCFType as _, kCFAllocatorDefault};
+    use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
+    use std::ffi::c_void;
+
+    #[link(name = "IOSurface", kind = "framework")]
+    unsafe extern "C" {
+        fn IOSurfaceLookup(id: u32) -> *const c_void;
+    }
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        fn CVPixelBufferCreateWithIOSurface(
+            allocator: *const c_void,
+            surface: *const c_void,
+            attributes: *const c_void,
+            pixel_buffer: *mut CVPixelBufferRef,
+        ) -> i32;
+    }
+
+    // SAFETY: IOSurfaceLookup returns a retained surface, or null when there is none.
+    let surface = unsafe { IOSurfaceLookup(id) };
+    if surface.is_null() {
+        return Err(anyhow!("there is no IOSurface {id}"));
+    }
+    let mut pixel_buffer: CVPixelBufferRef = std::ptr::null_mut();
+    // SAFETY: the surface is live, and the pixel buffer takes a reference of its own, so the
+    // lookup's reference is released either way.
+    let status = unsafe {
+        let status = CVPixelBufferCreateWithIOSurface(
+            kCFAllocatorDefault.cast(),
+            surface,
+            std::ptr::null(),
+            &mut pixel_buffer,
+        );
+        CFRelease(surface);
+        status
+    };
+    if status != 0 || pixel_buffer.is_null() {
+        return Err(anyhow!("CVPixelBufferCreateWithIOSurface failed: {status}"));
+    }
+    // SAFETY: the pixel buffer was just created, and this takes over its reference.
+    Ok(unsafe { CVPixelBuffer::wrap_under_create_rule(pixel_buffer) })
 }
 
 impl BrowserEngine for ServoEngine {
@@ -396,6 +464,17 @@ impl BrowserEngine for ServoEngine {
     }
 
     fn set_visible(&mut self, visible: bool) {
+        // A hidden tab's host gives its surfaces up, so this lets go of them too.
+        if !visible {
+            if let Ok(mut latest_frame) = self.latest_frame.lock() {
+                *latest_frame = None;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.drawn_frame = None;
+                self.pixel_buffers.clear();
+            }
+        }
         self.send(HostCommand::Visible { visible });
     }
 
@@ -411,13 +490,13 @@ impl BrowserEngine for ServoEngine {
         {
             return Some(buffer.clone());
         }
-        match self.read_frame(latest) {
+        match self.pixel_buffer(latest) {
             Ok(buffer) => {
                 self.drawn_frame = Some((latest, buffer.clone()));
                 Some(buffer)
             }
             Err(error) => {
-                log::error!("could not read a Servo frame: {error:#}");
+                log::error!("could not draw a Servo frame: {error:#}");
                 self.drawn_frame.as_ref().map(|(_, buffer)| buffer.clone())
             }
         }
@@ -471,8 +550,40 @@ fn key_command(keystroke: gpui::Keystroke, down: bool) -> HostCommand {
 
 impl Drop for ServoEngine {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.frames_path) {
-            log::debug!("removing {}: {error}", self.frames_path.display());
+        if let Ok(mut tabs) = self.host.tabs.lock() {
+            tabs.remove(&self.tab);
         }
+        self.send(HostCommand::Close);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_commands_name_their_tab() {
+        let line = serde_json::to_string(&Outgoing {
+            tab: 4,
+            command: HostCommand::Visible { visible: true },
+        })
+        .unwrap();
+        assert_eq!(line, r#"{"tab":4,"type":"visible","visible":true}"#);
+    }
+
+    #[test]
+    fn test_events_parse() {
+        let incoming: Incoming =
+            serde_json::from_str(r#"{"tab":2,"type":"frame","surface":7,"width":10,"height":20}"#)
+                .unwrap();
+        assert_eq!(incoming.tab, 2);
+        assert!(matches!(
+            incoming.event,
+            HostEvent::Frame {
+                surface: 7,
+                width: 10,
+                height: 20
+            }
+        ));
     }
 }
