@@ -58,7 +58,10 @@ mod macos {
         rc::Retained,
         runtime::{AnyObject, ProtocolObject},
     };
-    use objc2_app_kit::{NSView, NSWindow};
+    use objc2_app_kit::{
+        NSAppearance, NSAppearanceCustomization as _, NSAppearanceNameAqua,
+        NSAppearanceNameDarkAqua, NSView, NSWindow,
+    };
     use objc2_foundation::NSError;
     use objc2_foundation::{
         NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration as _,
@@ -386,6 +389,23 @@ mod macos {
         fn reload(&mut self) {
             // SAFETY: main-thread call on a live web view.
             unsafe { self.webview.reload() };
+        }
+
+        fn set_dark_mode(&mut self, dark: Option<bool>) {
+            let appearance = dark.and_then(|dark| {
+                // SAFETY: AppKit's constant appearance names.
+                let name = unsafe {
+                    if dark {
+                        NSAppearanceNameDarkAqua
+                    } else {
+                        NSAppearanceNameAqua
+                    }
+                };
+                NSAppearance::appearanceNamed(name)
+            });
+            // The page's `prefers-color-scheme` follows the view's appearance; without one the
+            // view inherits the window's, which follows the system.
+            self.webview.setAppearance(appearance.as_deref());
         }
 
         fn reload_from_origin(&mut self) {

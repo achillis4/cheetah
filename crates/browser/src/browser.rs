@@ -47,7 +47,7 @@ use page_dialog::OpenDialog;
 use project::DirectoryLister;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use settings::{BrowserLinks, RegisterSetting, Settings, SettingsStore};
+use settings::{BrowserColorScheme, BrowserLinks, RegisterSetting, Settings, SettingsStore};
 use ui::{
     ContextMenu, Headline, HeadlineSize, IconButton, IconName, PopoverMenu, Tooltip, prelude::*,
 };
@@ -461,6 +461,9 @@ pub trait BrowserEngine {
     }
     /// Scales the page's content, 1 being its own size.
     fn set_zoom(&mut self, _zoom: f32) {}
+    /// Whether pages that have light and dark styles show their dark one; `None` follows the
+    /// system.
+    fn set_dark_mode(&mut self, _dark: Option<bool>) {}
     /// Runs `script` in the page's main frame as the body of an async function, and answers
     /// with what it returns, as JSON.
     fn evaluate(&mut self, _script: &str, _world: ScriptWorld) -> ScriptResult {
@@ -504,7 +507,11 @@ pub struct BrowserSettings {
     pub enabled: bool,
     pub open_links: BrowserLinks,
     pub default_zoom: f32,
+    pub color_scheme: BrowserColorScheme,
+    pub search_url: String,
 }
+
+const DEFAULT_SEARCH_URL: &str = "https://duckduckgo.com/?q={query}";
 
 impl Settings for BrowserSettings {
     fn from_settings(content: &settings::SettingsContent) -> Self {
@@ -513,7 +520,23 @@ impl Settings for BrowserSettings {
             enabled: browser.enabled.unwrap_or_default(),
             open_links: browser.open_links.unwrap_or_default(),
             default_zoom: browser.default_zoom.unwrap_or(1.).clamp(0.25, 5.),
+            color_scheme: browser.color_scheme.unwrap_or_default(),
+            search_url: browser
+                .search_url
+                .filter(|url| url.contains("{query}"))
+                .unwrap_or_else(|| DEFAULT_SEARCH_URL.to_string()),
         }
+    }
+}
+
+/// Whether pages should show their dark style, by the `color_scheme` setting; `None` follows
+/// the system.
+fn dark_mode(cx: &App) -> Option<bool> {
+    match BrowserSettings::get_global(cx).color_scheme {
+        BrowserColorScheme::Theme => Some(!cx.theme().appearance().is_light()),
+        BrowserColorScheme::System => None,
+        BrowserColorScheme::Light => Some(false),
+        BrowserColorScheme::Dark => Some(true),
     }
 }
 
@@ -581,7 +604,8 @@ pub fn init(cx: &mut App) {
                 if is_enabled(cx) {
                     open(workspace, Some(action.url.clone()), window, cx);
                 } else {
-                    cx.open_url(&url_from_input(&action.url));
+                    let search_url = &BrowserSettings::get_global(cx).search_url;
+                    cx.open_url(&url_from_input(&action.url, search_url));
                 }
             });
     })
@@ -720,8 +744,9 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// Turns what was typed in the address bar into a URL.
-pub fn url_from_input(input: &str) -> String {
+/// Turns what was typed in the address bar into a URL, searching for it with `search_url` when
+/// it isn't one.
+pub fn url_from_input(input: &str, search_url: &str) -> String {
     let input = input.trim();
     if input.contains("://") || input.starts_with("about:") || input.starts_with("data:") {
         return input.to_string();
@@ -737,9 +762,8 @@ pub fn url_from_input(input: &str) -> String {
     if !input.contains(' ') && host.contains('.') {
         return format!("https://{input}");
     }
-    let mut url = url::Url::parse("https://duckduckgo.com/").expect("a valid URL");
-    url.query_pairs_mut().append_pair("q", input);
-    url.to_string()
+    let query = url::form_urlencoded::byte_serialize(input.as_bytes()).collect::<String>();
+    search_url.replace("{query}", &query)
 }
 
 pub enum BrowserViewEvent {
@@ -818,6 +842,7 @@ pub struct BrowserView {
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
     zoom: f32,
+    dark_mode: Option<bool>,
     /// A restored tab's address, loaded when the tab is first shown so that restoring many
     /// tabs doesn't start a page process for each.
     deferred_url: Option<String>,
@@ -880,6 +905,10 @@ impl BrowserView {
         } else {
             100
         };
+        let dark_mode = dark_mode(cx);
+        if let Some(engine) = engine.as_mut() {
+            engine.set_dark_mode(dark_mode);
+        }
 
         let subscriptions = vec![
             cx.on_blur(&focus_handle, window, |this, _, _| {
@@ -895,6 +924,8 @@ impl BrowserView {
                     engine.focus(window);
                 }
             }),
+            cx.observe_global::<SettingsStore>(Self::update_dark_mode),
+            cx.observe_global::<theme::GlobalTheme>(Self::update_dark_mode),
         ];
 
         Self {
@@ -929,6 +960,7 @@ impl BrowserView {
             content_bounds: None,
             shown: false,
             zoom,
+            dark_mode,
             deferred_url: None,
             _event_task: event_task,
             _request_task: request_task,
@@ -1022,6 +1054,12 @@ impl BrowserView {
             Ok(engine) => (Some(engine), None),
             Err(error) => (None, Some(error)),
         };
+        if let Some(engine) = self.engine.as_mut() {
+            if !engine.can_zoom() && self.zoom != 1. {
+                engine.set_zoom(self.zoom);
+            }
+            engine.set_dark_mode(self.dark_mode);
+        }
         (self._event_task, self._request_task) = Self::listen(streams, window, cx);
         self.loading = false;
         self.can_go_back = false;
@@ -1046,7 +1084,7 @@ impl BrowserView {
 
     pub fn navigate(&mut self, input: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.restart_stopped_engine(window, cx);
-        let url = url_from_input(input);
+        let url = url_from_input(input, &BrowserSettings::get_global(cx).search_url);
         self.url = url.clone().into();
         self.crash = None;
         self.load_error = None;
@@ -1593,6 +1631,16 @@ impl BrowserView {
     ) {
         if !self.url.is_empty() {
             cx.open_url(&self.url);
+        }
+    }
+
+    fn update_dark_mode(&mut self, cx: &mut Context<Self>) {
+        let dark_mode = dark_mode(cx);
+        if dark_mode != self.dark_mode {
+            self.dark_mode = dark_mode;
+            if let Some(engine) = self.engine.as_mut() {
+                engine.set_dark_mode(dark_mode);
+            }
         }
     }
 
@@ -2542,6 +2590,9 @@ mod tests {
         fn set_zoom(&mut self, zoom: f32) {
             self.0.borrow_mut().calls.push(format!("zoom {zoom}"));
         }
+        fn set_dark_mode(&mut self, dark: Option<bool>) {
+            self.0.borrow_mut().calls.push(format!("dark {dark:?}"));
+        }
         fn evaluate(&mut self, script: &str, world: ScriptWorld) -> ScriptResult {
             let mut log = self.0.borrow_mut();
             let last_line = script.lines().last().unwrap_or_default();
@@ -2762,7 +2813,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             take_calls(&log),
-            ["navigate https://example.com", "bounds", "visible true"]
+            [
+                "dark Some(true)",
+                "navigate https://example.com",
+                "bounds",
+                "visible true"
+            ]
         );
 
         let events = log.borrow().events.clone().unwrap();
@@ -3041,8 +3097,13 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             take_calls(&log),
-            ["navigate https://example.com/", "bounds", "visible true"],
-            "a new engine shows the page again"
+            [
+                "dark Some(true)",
+                "navigate https://example.com/",
+                "bounds",
+                "visible true"
+            ],
+            "a new engine gets the color scheme and shows the page again"
         );
         view.read_with(cx, |view, _| {
             assert!(view.crash.is_none());
@@ -3070,7 +3131,10 @@ mod tests {
         };
         request_tab(true);
         cx.run_until_parked();
-        assert_eq!(take_calls(&log), ["navigate https://b.example/"]);
+        assert_eq!(
+            take_calls(&log),
+            ["dark Some(true)", "navigate https://b.example/"]
+        );
         assert_eq!(tabs(cx), (2, 0));
 
         workspace.update_in(cx, |workspace, window, cx| {
@@ -3422,6 +3486,24 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_pages_follow_the_color_scheme_setting(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        open_page("example.com", &workspace, cx);
+        take_calls(&log);
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.browser.get_or_insert_default().color_scheme =
+                        Some(BrowserColorScheme::Light);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(take_calls(&log), ["dark Some(false)"]);
+    }
+
+    #[gpui::test]
     async fn test_zoom_steps_through_levels(cx: &mut TestAppContext) {
         let (log, workspace, mut cx) = browser_workspace(cx).await;
         let cx = &mut cx;
@@ -3509,6 +3591,7 @@ mod tests {
 
     #[test]
     fn test_url_from_input() {
+        let url_from_input = |input| url_from_input(input, DEFAULT_SEARCH_URL);
         assert_eq!(url_from_input("https://zed.dev"), "https://zed.dev");
         assert_eq!(url_from_input(" example.com/a "), "https://example.com/a");
         assert_eq!(url_from_input("localhost:3000"), "http://localhost:3000");

@@ -674,6 +674,8 @@ impl VsCodeSettings {
         skip_default(BrowserSettingsContent {
             enabled: None,
             default_zoom: None,
+            color_scheme: None,
+            search_url: None,
             open_links: self
                 .read_bool("workbench.browser.openLocalhostLinks")
                 .map(|opens_here| {

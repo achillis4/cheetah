@@ -262,7 +262,6 @@ pub struct SettingsContent {
     /// The settings for the image viewer.
     pub image_viewer: Option<ImageViewerSettingsContent>,
 
-
     /// The settings for the markdown preview.
     pub markdown_preview: Option<MarkdownPreviewSettingsContent>,
 
@@ -1501,6 +1500,42 @@ pub struct BrowserSettingsContent {
     ///
     /// Default: "never"
     pub open_links: Option<BrowserLinks>,
+    /// Whether pages are shown in their light or dark style, for pages that have both.
+    ///
+    /// Default: theme
+    pub color_scheme: Option<BrowserColorScheme>,
+    /// The address searched when what is typed in the address bar isn't one, with `{query}`
+    /// where the search terms go.
+    ///
+    /// Default: "https://duckduckgo.com/?q={query}"
+    pub search_url: Option<String>,
+}
+
+/// Whether pages are shown in their light or dark style.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserColorScheme {
+    /// Like Cheetah's theme.
+    #[default]
+    Theme,
+    /// Like the system.
+    System,
+    /// Always light.
+    Light,
+    /// Always dark.
+    Dark,
 }
 
 #[with_fallible_options]

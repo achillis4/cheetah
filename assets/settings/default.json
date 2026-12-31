@@ -169,6 +169,12 @@
     "open_links": "never",
     // The zoom level new browser tabs start at, from 0.25 to 5.
     "default_zoom": 1.0,
+    // Whether pages that have light and dark styles are shown light or dark:
+    // "theme" (like Cheetah's theme), "system", "light" or "dark".
+    "color_scheme": "theme",
+    // The address searched when what is typed in the address bar isn't one, with `{query}`
+    // where the search terms go.
+    "search_url": "https://duckduckgo.com/?q={query}",
   },
   // Image viewer settings
   "image_viewer": {
