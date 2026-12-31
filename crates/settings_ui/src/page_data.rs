@@ -8447,7 +8447,7 @@ fn agent_chat_page() -> SettingsPage {
         ]
     }
 
-    fn agents_section() -> [SettingsPageItem; 6] {
+    fn agents_section() -> [SettingsPageItem; 7] {
         [
             SettingsPageItem::SectionHeader(n!("Agents")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8469,6 +8469,30 @@ fn agent_chat_page() -> SettingsPage {
                             .agent_chat
                             .get_or_insert_default()
                             .claude_in_chrome = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Browser Tools"),
+                description: n!(
+                    "Let agents open and use pages in Cheetah's built-in browser, as tabs in the chat's window. Needs the built-in browser. Applies from the next message."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("agent_chat.browser_tools"),
+                    pick: |settings_content| {
+                        settings_content
+                            .agent_chat
+                            .as_ref()?
+                            .browser_tools
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .agent_chat
+                            .get_or_insert_default()
+                            .browser_tools = value;
                     },
                 }),
                 metadata: None,

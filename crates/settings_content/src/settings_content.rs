@@ -1214,6 +1214,11 @@ pub struct AgentChatSettingsContent {
     ///
     /// Default: true
     pub claude_in_chrome: Option<bool>,
+    /// Give agents tools that open and use pages in Cheetah's built-in browser, as tabs in the
+    /// chat's window. Needs `browser.enabled`.
+    ///
+    /// Default: true
+    pub browser_tools: Option<bool>,
     /// How the Git panel writes commit messages.
     pub commit_message: Option<AgentChatCommitMessageContent>,
 }

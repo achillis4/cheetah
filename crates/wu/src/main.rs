@@ -228,6 +228,11 @@ fn main() {
         return;
     }
 
+    // `cheetah --mcp-relay <socket> <token>` connects an agent to the browser tools.
+    if let [socket, token] = args.mcp_relay.as_slice() {
+        browser_tools::relay(socket, token);
+    }
+
     #[cfg(target_os = "windows")]
     if args.record_etw_trace {
         let Some(etw_socket) = args.etw_socket else {
@@ -1512,6 +1517,11 @@ struct Args {
     #[cfg(not(target_os = "windows"))]
     #[arg(hide = true)]
     askpass: Option<String>,
+
+    /// Copies stdio to the socket of the browser tools, for an agent that starts Cheetah as an
+    /// MCP server.
+    #[arg(long, num_args = 2, value_names = ["SOCKET", "TOKEN"], hide = true)]
+    mcp_relay: Vec<String>,
 
     #[arg(long, hide = true)]
     dump_all_actions: bool,

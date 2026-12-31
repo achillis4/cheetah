@@ -107,6 +107,30 @@ impl AgentKind {
 }
 
 /// `shell_env_loaded` resolves once the login shell's PATH is applied, so agent CLIs can be found.
+/// Makes the MCP server for Cheetah's browser tools for a chat. The tools live in a crate that
+/// depends on this one, so it registers itself.
+struct BrowserTools(std::rc::Rc<dyn Fn(&str, &mut App) -> Option<agent_harness::McpServer>>);
+
+impl gpui::Global for BrowserTools {}
+
+pub fn set_browser_tools(
+    server_for_chat: impl Fn(&str, &mut App) -> Option<agent_harness::McpServer> + 'static,
+    cx: &mut App,
+) {
+    cx.set_global(BrowserTools(std::rc::Rc::new(server_for_chat)));
+}
+
+/// The MCP servers Cheetah gives an agent of `chat`, besides the agent's own.
+pub(crate) fn mcp_servers_for(chat: &str, cx: &mut App) -> Vec<agent_harness::McpServer> {
+    if !AgentChatSettings::get_global(cx).browser_tools {
+        return Vec::new();
+    }
+    let Some(server_for_chat) = cx.try_global::<BrowserTools>().map(|tools| tools.0.clone()) else {
+        return Vec::new();
+    };
+    server_for_chat(chat, cx).into_iter().collect()
+}
+
 pub fn init(shell_env_loaded: Option<futures::channel::oneshot::Receiver<()>>, cx: &mut App) {
     if let Some(loaded) = shell_env_loaded {
         cx.set_global(session::ShellEnvLoaded(loaded.shared()));

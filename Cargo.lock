@@ -16805,6 +16805,7 @@ dependencies = [
  "breadcrumbs",
  "browser",
  "browser_chromium",
+ "browser_tools",
  "browser_webkit",
  "call_hierarchy",
  "chrono",

@@ -1,4 +1,5 @@
 {
+  "Give agents tools that open and use pages in Cheetah's built-in browser, as tabs in the\nchat's window. Needs `browser.enabled`.\n\nDefault: true": "为智能体提供在 Cheetah 内置浏览器中打开并使用网页的工具，网页以标签页形式显示在对话所在的窗口中。需要 `browser.enabled`。\n\n默认值：true",
   "No pages.": "不重新加载任何页面。",
   "Pages opened from files, and pages served from this computer when a file in the\nproject changes.": "从文件打开的页面，以及当项目中的文件更改时由本机提供的页面。",
   "Pages opened from files, when a file in their folder changes.": "从文件打开的页面，在其所在文件夹中的文件更改时重新加载。",
