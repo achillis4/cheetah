@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Frees disk space in the build folder without making cargo rebuild anything.
+#
+# Usage: script/clean-build-cache [-n] [-a] [-g GB]
+#   -n     Dry run: report what would be removed.
+#   -a     Also remove the incremental caches that are still current. Nothing is rebuilt, but
+#          the next change to each crate compiles it in full once.
+#   -g GB  Only clean when less than GB gigabytes are free; exit 0 at once otherwise.
+#
+# Without -a, only incremental sessions that rustc no longer reads are removed: for each crate,
+# every session except the newest finished one. Compiled crates (deps/, build/) are never
+# touched. Run it only while no cargo build is running.
+
+set -uo pipefail
+
+dry_run=false
+all=false
+needed_gb=""
+while getopts 'nag:h' flag; do
+    case "$flag" in
+        n) dry_run=true ;;
+        a) all=true ;;
+        g) needed_gb="$OPTARG" ;;
+        *) sed -n '2,12p' "$0"; exit 0 ;;
+    esac
+done
+
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+target_dir="$(cd "$repo_root/target" 2>/dev/null && pwd -P)" || {
+    echo "No build folder at $repo_root/target." >&2
+    exit 1
+}
+
+free_gb() {
+    df -g "$target_dir" | awk 'NR == 2 { print $4 }'
+}
+
+if [[ -n "$needed_gb" ]] && (( $(free_gb) >= needed_gb )); then
+    exit 0
+fi
+
+if pgrep -f "cargo (build|test|check|run|rustc|clippy)" >/dev/null; then
+    echo "A cargo build is running; not cleaning." >&2
+    exit 1
+fi
+
+before=$(free_gb)
+DRY_RUN="$dry_run" ALL="$all" python3 -I - "$target_dir" <<'EOF'
+import os, shutil, sys
+
+target_dir = sys.argv[1]
+dry_run = os.environ["DRY_RUN"] == "true"
+remove_all = os.environ["ALL"] == "true"
+
+def size(path):
+    total = 0
+    for directory, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(directory, name)).st_size
+            except OSError:
+                pass
+    return total
+
+def remove(path):
+    if not dry_run:
+        if os.path.isdir(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+
+freed = 0
+sessions = 0
+for profile_dir, _, _ in os.walk(target_dir):
+    if os.path.basename(profile_dir) != "incremental":
+        continue
+    for crate in os.listdir(profile_dir):
+        crate_dir = os.path.join(profile_dir, crate)
+        if not os.path.isdir(crate_dir):
+            continue
+        if remove_all:
+            freed += size(crate_dir)
+            sessions += 1
+            remove(crate_dir)
+            continue
+        entries = [e for e in os.listdir(crate_dir) if e.startswith("s-")]
+        dirs = [e for e in entries if os.path.isdir(os.path.join(crate_dir, e))]
+        finished = [d for d in dirs if not d.endswith("-working")]
+        keep = max(finished, key=lambda d: os.path.getmtime(os.path.join(crate_dir, d)), default=None)
+        for d in dirs:
+            if d == keep:
+                continue
+            path = os.path.join(crate_dir, d)
+            freed += size(path)
+            sessions += 1
+            remove(path)
+            lock = path.removesuffix("-working") + ".lock"
+            if os.path.exists(lock):
+                remove(lock)
+
+verb = "Would remove" if dry_run else "Removed"
+what = "incremental caches" if remove_all else "stale incremental sessions"
+print(f"{verb} {sessions} {what}, {freed / 1e9:.1f} GB.")
+EOF
+if [[ "$dry_run" = false ]]; then
+    echo "Free space: ${before} GB -> $(free_gb) GB."
+fi
