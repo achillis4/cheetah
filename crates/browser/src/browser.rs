@@ -14,6 +14,9 @@ mod find_bar;
 pub mod native_view;
 mod page_dialog;
 mod page_menu;
+mod webview;
+
+pub use webview::*;
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -200,6 +203,10 @@ pub enum BrowserEvent {
         path: PathBuf,
         error: Option<String>,
     },
+    /// A web view's page sent its owner a message through `acquireCheetahApi().postMessage`.
+    WebviewMessage(serde_json::Value),
+    /// A web view's page saved its state through `acquireCheetahApi().setState`.
+    WebviewStateChanged(serde_json::Value),
 }
 
 /// Where a download is saved: the Downloads folder, under the name the server suggested, made
@@ -525,6 +532,20 @@ pub trait BrowserEngineProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Result<Box<dyn BrowserEngine>>;
+    /// An engine for a web view: it serves `options.root` from `cheetah-webview://<owner>/`
+    /// with `options.content_security_policy()`, runs `bootstrap`'s script at the start of
+    /// every page and sends what the page posts as `BrowserEvent::Webview*`, keeps the owner's
+    /// storage apart, and opens links that leave the web view as `BrowserRequest::OpenInNewTab`.
+    fn create_webview(
+        &self,
+        _channels: EngineChannels,
+        _options: &WebviewOptions,
+        _bootstrap: &WebviewBootstrap,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Result<Box<dyn BrowserEngine>> {
+        anyhow::bail!("The {} engine can't show web views.", self.name())
+    }
 }
 
 #[derive(Clone, Debug, RegisterSetting)]
@@ -554,6 +575,14 @@ impl Settings for BrowserSettings {
             auto_reload: browser.auto_reload.unwrap_or_default(),
         }
     }
+}
+
+struct WebviewMode {
+    title: SharedString,
+    icon: IconName,
+    state: Option<serde_json::Value>,
+    /// The theme last sent to the page.
+    theme: serde_json::Value,
 }
 
 /// How long file changes have to stop for before an automatic reload.
@@ -852,6 +881,8 @@ pub fn url_from_input(input: &str, search_url: &str) -> String {
 pub enum BrowserViewEvent {
     TitleChanged,
     Closed,
+    /// A web view's page sent its owner a message.
+    WebviewMessage(serde_json::Value),
 }
 
 /// A question the page is waiting on, drawn over the page while its tab is shown.
@@ -932,6 +963,8 @@ pub struct BrowserView {
     auto_reload_override: Option<bool>,
     auto_reload: Option<(ReloadTrigger, AutoReloadWatch)>,
     pending_reload: Task<()>,
+    /// Set for a web view: a page from its owner's files instead of a browsing tab.
+    webview: Option<WebviewMode>,
     /// A restored tab's address, loaded when the tab is first shown so that restoring many
     /// tabs doesn't start a page process for each.
     deferred_url: Option<String>,
@@ -953,6 +986,94 @@ impl BrowserView {
             this.navigate(&url, window, cx);
         }
         this
+    }
+
+    /// A web view showing `options.entry` from its owner's folder. `state` is what its page
+    /// saved last time, from `webview_state`, for an owner that recreates the view.
+    pub fn webview(
+        options: WebviewOptions,
+        title: SharedString,
+        icon: IconName,
+        state: Option<serde_json::Value>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (channels, streams) = engine_channels();
+        let bootstrap = WebviewBootstrap {
+            state: state.clone(),
+            theme: webview::theme(cx),
+        };
+        let engine = options
+            .validate()
+            .and_then(|()| {
+                let provider = cx
+                    .try_global::<GlobalEngineProvider>()
+                    .context("Cheetah was built without a browser engine.")?
+                    .0
+                    .clone();
+                provider.create_webview(channels, &options, &bootstrap, window, cx)
+            })
+            .map_err(|error| {
+                log::error!(
+                    "could not start a web view for {}: {error:#}",
+                    options.owner
+                );
+                SharedString::from(format!("{error:#}"))
+            });
+        let mut this = Self::with_engine(engine, streams, workspace, window, cx);
+        let url = options.url(&options.entry);
+        if let Some(engine) = this.engine.as_mut() {
+            engine.navigate(&url);
+        }
+        this.url = url.into();
+        this.webview = Some(WebviewMode {
+            title,
+            icon,
+            state,
+            theme: bootstrap.theme,
+        });
+        this
+    }
+
+    /// Sends a web view's page a message, which it receives as a `message` event on `window`.
+    pub fn post_message(&mut self, message: &serde_json::Value) {
+        if self.webview.is_some()
+            && let Some(engine) = self.engine.as_mut()
+        {
+            let result = engine.evaluate(&webview::receive_script(message), ScriptWorld::Page);
+            drop(result);
+        }
+    }
+
+    /// What a web view's page saved last through `setState`.
+    pub fn webview_state(&self) -> Option<&serde_json::Value> {
+        self.webview.as_ref()?.state.as_ref()
+    }
+
+    pub fn set_webview_title(&mut self, title: SharedString, cx: &mut Context<Self>) {
+        if let Some(webview) = self.webview.as_mut() {
+            webview.title = title;
+            cx.emit(BrowserViewEvent::TitleChanged);
+        }
+    }
+
+    pub fn is_webview(&self) -> bool {
+        self.webview.is_some()
+    }
+
+    fn update_webview_theme(&mut self, cx: &mut Context<Self>) {
+        let Some(webview) = self.webview.as_mut() else {
+            return;
+        };
+        let theme = webview::theme(cx);
+        if theme == webview.theme {
+            return;
+        }
+        if let Some(engine) = self.engine.as_mut() {
+            drop(engine.evaluate(&webview::set_theme_script(&theme), ScriptWorld::Page));
+        }
+        webview.theme = theme;
     }
 
     /// A tab for a page the engine already created, such as a popup.
@@ -1014,6 +1135,8 @@ impl BrowserView {
             }),
             cx.observe_global::<SettingsStore>(Self::update_dark_mode),
             cx.observe_global::<SettingsStore>(Self::update_auto_reload),
+            cx.observe_global::<SettingsStore>(Self::update_webview_theme),
+            cx.observe_global::<theme::GlobalTheme>(Self::update_webview_theme),
             cx.observe_global::<theme::GlobalTheme>(Self::update_dark_mode),
         ];
 
@@ -1055,6 +1178,7 @@ impl BrowserView {
             auto_reload_override: None,
             auto_reload: None,
             pending_reload: Task::ready(()),
+            webview: None,
             deferred_url: None,
             _event_task: event_task,
             _request_task: request_task,
@@ -1294,6 +1418,16 @@ impl BrowserView {
                         None,
                         cx,
                     ),
+                }
+            }
+            BrowserEvent::WebviewMessage(message) => {
+                if self.webview.is_some() {
+                    cx.emit(BrowserViewEvent::WebviewMessage(message));
+                }
+            }
+            BrowserEvent::WebviewStateChanged(state) => {
+                if let Some(webview) = self.webview.as_mut() {
+                    webview.state = Some(state);
                 }
             }
             BrowserEvent::LoadFailed { url, description } => {
@@ -1898,6 +2032,9 @@ impl BrowserView {
     }
 
     fn focus_address_bar(&mut self, _: &FocusAddressBar, window: &mut Window, cx: &mut App) {
+        if self.webview.is_some() {
+            return;
+        }
         self.address_bar.update(cx, |editor, cx| {
             editor.select_all(&editor::actions::SelectAll, window, cx);
         });
@@ -2234,18 +2371,25 @@ impl Render for BrowserView {
                     });
                 }
             }))
-            .when(!self.is_dev_tools, |this| {
+            .when(!self.is_dev_tools && self.webview.is_none(), |this| {
                 this.child(self.render_toolbar(cx))
             })
             .children(self.render_find_bar(cx))
-            .child(div().h(px(2.)).w_full().children(progress))
+            .when(self.webview.is_none(), |this| {
+                this.child(div().h(px(2.)).w_full().children(progress))
+            })
             .child(
                 div()
                     .id("browser-content")
                     .flex_1()
                     .w_full()
                     .relative()
-                    .bg(gpui::white())
+                    // A web view follows the theme, so it starts in the editor's color rather
+                    // than flashing white.
+                    .map(|this| match &self.webview {
+                        Some(_) => this.bg(cx.theme().colors().editor_background),
+                        None => this.bg(gpui::white()),
+                    })
                     .cursor(self.cursor)
                     .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus_handle, cx);
@@ -2592,8 +2736,9 @@ impl SerializableItem for BrowserView {
         _closing: bool,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
-        // Developer tools belong to their page and close with it.
-        if self.is_dev_tools {
+        // Developer tools belong to their page and close with it, and a web view's owner
+        // recreates it.
+        if self.is_dev_tools || self.webview.is_some() {
             return None;
         }
         let workspace_id = workspace.database_id()?;
@@ -2606,7 +2751,7 @@ impl SerializableItem for BrowserView {
     }
 
     fn should_serialize(&self, event: &Self::Event) -> bool {
-        matches!(event, BrowserViewEvent::TitleChanged)
+        self.webview.is_none() && matches!(event, BrowserViewEvent::TitleChanged)
     }
 }
 
@@ -2668,12 +2813,15 @@ impl Item for BrowserView {
         match event {
             BrowserViewEvent::TitleChanged => f(ItemEvent::UpdateTab),
             BrowserViewEvent::Closed => f(ItemEvent::CloseItem),
+            BrowserViewEvent::WebviewMessage(_) => {}
         }
     }
 
     fn tab_content_text(&self, _: usize, _: &App) -> SharedString {
         if self.is_dev_tools {
             t!("Developer Tools")
+        } else if let Some(webview) = &self.webview {
+            webview.title.clone()
         } else if !self.title.is_empty() {
             self.title.clone()
         } else if !self.url.is_empty() {
@@ -2718,6 +2866,9 @@ impl Item for BrowserView {
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
         if self.is_dev_tools {
             return Some(Icon::new(IconName::Code));
+        }
+        if let Some(webview) = &self.webview {
+            return Some(Icon::new(webview.icon));
         }
         self.favicon.is_none().then(|| Icon::new(IconName::Public))
     }
@@ -2901,6 +3052,23 @@ mod tests {
             log.requests = Some(channels.requests);
             log.stopped = false;
             drop(log);
+            Ok(Box::new(FakeEngine(self.0.clone())))
+        }
+
+        fn create_webview(
+            &self,
+            channels: EngineChannels,
+            options: &WebviewOptions,
+            bootstrap: &WebviewBootstrap,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Result<Box<dyn BrowserEngine>> {
+            let mut log = self.0.borrow_mut();
+            let state = bootstrap.state.clone().unwrap_or_default();
+            log.calls
+                .push(format!("webview {} state {state}", options.owner));
+            log.events = Some(channels.events);
+            log.requests = Some(channels.requests);
             Ok(Box::new(FakeEngine(self.0.clone())))
         }
     }
@@ -3864,6 +4032,80 @@ mod tests {
                 "dev servers reload their own pages unless asked"
             )
         });
+    }
+
+    #[gpui::test]
+    async fn test_webviews_talk_to_their_owner(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = workspace.update_in(cx, |workspace, window, cx| {
+            let weak_workspace = cx.weak_entity();
+            let view = cx.new(|cx| {
+                BrowserView::webview(
+                    WebviewOptions {
+                        owner: "builtin-test".into(),
+                        root: PathBuf::from("/site"),
+                        entry: "index.html".into(),
+                        enable_scripts: true,
+                        allowed_origins: Vec::new(),
+                    },
+                    "Preview".into(),
+                    IconName::Eye,
+                    Some(serde_json::json!({"scroll": 4})),
+                    weak_workspace,
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        });
+        cx.run_until_parked();
+        let calls = take_calls(&log);
+        assert_eq!(calls[0], r#"webview builtin-test state {"scroll":4}"#);
+        assert!(calls.contains(&"navigate cheetah-webview://builtin-test/index.html".to_string()));
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.tab_content_text(0, cx), "Preview");
+            assert!(view.is_webview());
+        });
+
+        let received = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|_, cx| {
+            let received = received.clone();
+            cx.subscribe(&view, move |_, event: &BrowserViewEvent, _| {
+                if let BrowserViewEvent::WebviewMessage(message) = event {
+                    received.borrow_mut().push(message.clone());
+                }
+            })
+        });
+        let events = log.borrow().events.clone().unwrap();
+        events
+            .unbounded_send(BrowserEvent::WebviewMessage(
+                serde_json::json!({"type": "ready"}),
+            ))
+            .unwrap();
+        events
+            .unbounded_send(BrowserEvent::WebviewStateChanged(
+                serde_json::json!({"scroll": 9}),
+            ))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(*received.borrow(), [serde_json::json!({"type": "ready"})]);
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.webview_state(),
+                Some(&serde_json::json!({"scroll": 9}))
+            );
+            assert!(!view.should_serialize(&BrowserViewEvent::TitleChanged));
+        });
+
+        view.update(cx, |view, _| {
+            view.post_message(&serde_json::json!({"html": "<p>hi</p>"}))
+        });
+        assert_eq!(
+            take_calls(&log),
+            [r#"evaluate Page window.__cheetahWebview?.receive({"html":"<p>hi</p>"});"#]
+        );
     }
 
     #[gpui::test]
