@@ -297,6 +297,20 @@ function sign_app_binaries() {
         dmg_file_path="${dmg_target_directory}/Cheetah-${arch_suffix}.dmg"
         xcode_bin_dir_path="$(xcode-select -p)/usr/bin"
 
+        if [[ $can_code_sign = true ]]; then
+            # The DMG's stapled ticket stays with the DMG, so an app copied out of it would need
+            # Apple's servers on its first launch. The app gets its own ticket, stapled before it
+            # goes into the DMG, so that it also opens offline.
+            echo "Notarizing the app with Apple"
+            app_zip_directory=$(mktemp -d)
+            app_key_file=$(mktemp)
+            ditto -c -k --keepParent "${app_path}" "${app_zip_directory}/Cheetah.zip"
+            echo "$APPLE_NOTARIZATION_KEY" > "$app_key_file"
+            "${xcode_bin_dir_path}/notarytool" submit --wait --key "$app_key_file" --key-id "$APPLE_NOTARIZATION_KEY_ID" --issuer "$APPLE_NOTARIZATION_ISSUER_ID" --team-id "$APPLE_NOTARIZATION_TEAM" "${app_zip_directory}/Cheetah.zip"
+            rm -rf "$app_key_file" "$app_zip_directory"
+            "${xcode_bin_dir_path}/stapler" staple "${app_path}"
+        fi
+
         rm -rf ${dmg_source_directory}
         mkdir -p ${dmg_source_directory}
         mv "${app_path}" "${dmg_source_directory}"
