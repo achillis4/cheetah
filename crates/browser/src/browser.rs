@@ -26,7 +26,7 @@ pub use downloads::{Download, DownloadState};
 pub use page_dialog::{ScriptDialog, ScriptDialogKind};
 pub use page_menu::{PageEdit, PageMenu};
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use command_palette_hooks::CommandPaletteFilter;
 use editor::Editor;
 use find_bar::FindBar;
@@ -51,9 +51,11 @@ use settings::{BrowserLinks, RegisterSetting, Settings, SettingsStore};
 use ui::{ContextMenu, Headline, HeadlineSize, IconButton, IconName, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
-    Workspace,
-    item::{Item, ItemEvent},
+    ItemId, Workspace, WorkspaceId,
+    item::{Item, ItemEvent, SerializableItem},
 };
+
+use crate::persistence::BrowserDb;
 
 actions!(
     browser,
@@ -495,6 +497,7 @@ pub fn open_beside(
 
 pub fn init(cx: &mut App) {
     workspace::set_link_opener(open_link, cx);
+    workspace::register_serializable_item::<BrowserView>(cx);
     update_command_palette(cx);
     cx.observe_global::<SettingsStore>(update_command_palette)
         .detach();
@@ -746,6 +749,9 @@ pub struct BrowserView {
     content_bounds: Option<Bounds<Pixels>>,
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
+    /// A restored tab's address, loaded when the tab is first shown so that restoring many
+    /// tabs doesn't start a page process for each.
+    deferred_url: Option<String>,
     _event_task: Task<()>,
     _request_task: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -842,6 +848,7 @@ impl BrowserView {
             dialog_focus_handle: cx.focus_handle(),
             content_bounds: None,
             shown: false,
+            deferred_url: None,
             _event_task: event_task,
             _request_task: request_task,
             _subscriptions: subscriptions,
@@ -1500,6 +1507,11 @@ impl BrowserView {
         if !self.shown {
             self.shown = true;
             engine.set_visible(true);
+            if let Some(url) = self.deferred_url.take() {
+                cx.defer_in(window, move |this, window, cx| {
+                    this.navigate(&url, window, cx)
+                });
+            }
             // A dialog that arrived while the tab was hidden takes the keyboard once it shows.
             if !self.dialogs.is_empty() {
                 cx.defer_in(window, |this, window, cx| this.focus_dialog(window, cx));
@@ -1939,6 +1951,129 @@ impl EventEmitter<BrowserViewEvent> for BrowserView {}
 impl Focusable for BrowserView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+impl SerializableItem for BrowserView {
+    fn serialized_item_kind() -> &'static str {
+        "BrowserView"
+    }
+
+    fn cleanup(
+        workspace_id: WorkspaceId,
+        alive_items: Vec<ItemId>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let db = BrowserDb::global(cx);
+        workspace::delete_unloaded_items(alive_items, workspace_id, "browser_tabs", &db, cx)
+    }
+
+    fn deserialize(
+        _project: Entity<project::Project>,
+        workspace: WeakEntity<Workspace>,
+        workspace_id: WorkspaceId,
+        item_id: ItemId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        if !is_enabled(cx) {
+            return Task::ready(Err(anyhow::anyhow!("the browser is turned off")));
+        }
+        let db = BrowserDb::global(cx);
+        window.spawn(cx, async move |cx| {
+            let (url, title) = db
+                .get_browser_tab(item_id, workspace_id)?
+                .context("no browser tab to restore")?;
+            cx.update(|window, cx| {
+                cx.new(|cx| {
+                    let mut view = BrowserView::new(None, workspace, window, cx);
+                    view.title = title.into();
+                    if !url.is_empty() {
+                        view.url = url.clone().into();
+                        view.address_bar
+                            .update(cx, |editor, cx| editor.set_text(url.as_str(), window, cx));
+                        view.deferred_url = Some(url);
+                    }
+                    view
+                })
+            })
+        })
+    }
+
+    fn serialize(
+        &mut self,
+        workspace: &mut Workspace,
+        item_id: ItemId,
+        _closing: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<()>>> {
+        // Developer tools belong to their page and close with it.
+        if self.is_dev_tools {
+            return None;
+        }
+        let workspace_id = workspace.database_id()?;
+        let db = BrowserDb::global(cx);
+        let url = self.url.to_string();
+        let title = self.title.to_string();
+        Some(cx.background_spawn(async move {
+            db.save_browser_tab(item_id, workspace_id, url, title).await
+        }))
+    }
+
+    fn should_serialize(&self, event: &Self::Event) -> bool {
+        matches!(event, BrowserViewEvent::TitleChanged)
+    }
+}
+
+mod persistence {
+    use db::{query, sqlez::domain::Domain, sqlez_macros::sql};
+    use workspace::{ItemId, WorkspaceDb, WorkspaceId};
+
+    pub struct BrowserDb(db::sqlez::thread_safe_connection::ThreadSafeConnection);
+
+    impl Domain for BrowserDb {
+        const NAME: &str = stringify!(BrowserDb);
+
+        const MIGRATIONS: &[&str] = &[sql!(
+            CREATE TABLE browser_tabs (
+                workspace_id INTEGER,
+                item_id INTEGER UNIQUE,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+
+                PRIMARY KEY(workspace_id, item_id),
+                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                ON DELETE CASCADE
+            ) STRICT;
+        )];
+    }
+
+    db::static_connection!(BrowserDb, [WorkspaceDb]);
+
+    impl BrowserDb {
+        query! {
+            pub async fn save_browser_tab(
+                item_id: ItemId,
+                workspace_id: WorkspaceId,
+                url: String,
+                title: String
+            ) -> Result<()> {
+                INSERT OR REPLACE INTO browser_tabs(item_id, workspace_id, url, title)
+                VALUES (?, ?, ?, ?)
+            }
+        }
+
+        query! {
+            pub fn get_browser_tab(
+                item_id: ItemId,
+                workspace_id: WorkspaceId
+            ) -> Result<Option<(String, String)>> {
+                SELECT url, title
+                FROM browser_tabs
+                WHERE item_id = ? AND workspace_id = ?
+            }
+        }
     }
 }
 
@@ -2509,6 +2644,9 @@ mod tests {
         );
         let tools_events = log.borrow().tools_events.clone().unwrap();
         tools_events.unbounded_send(BrowserEvent::Closed).unwrap();
+        // The workspace holds a tab it is about to save until the save runs.
+        cx.executor()
+            .advance_clock(workspace::SERIALIZATION_THROTTLE_TIME);
         cx.run_until_parked();
         assert_eq!(shown(cx), (1, Some("Example Domain".into())));
         view.update_in(cx, |view, window, cx| {
@@ -2880,6 +3018,55 @@ mod tests {
             chosen.try_recv().unwrap(),
             Some(Some(vec![PathBuf::from("/tmp/a.png")]))
         );
+    }
+
+    #[gpui::test]
+    async fn test_tabs_are_restored_without_loading_until_shown(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let item_id: ItemId = 7;
+        let (workspace_db, browser_db) =
+            cx.update(|_, cx| (workspace::WorkspaceDb::global(cx), BrowserDb::global(cx)));
+        let workspace_id = workspace_db.next_id().await.unwrap();
+        browser_db
+            .save_browser_tab(
+                item_id,
+                workspace_id,
+                "https://example.com/docs".into(),
+                "Docs".into(),
+            )
+            .await
+            .unwrap();
+
+        let restored = workspace
+            .update_in(cx, |workspace, window, cx| {
+                BrowserView::deserialize(
+                    workspace.project().clone(),
+                    workspace.weak_handle(),
+                    workspace_id,
+                    item_id,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        restored.read_with(cx, |view, cx| {
+            assert_eq!(view.tab_content_text(0, cx), "Docs");
+            assert_eq!(view.url(), "https://example.com/docs");
+        });
+        assert!(
+            !take_calls(&log)
+                .iter()
+                .any(|call| call.starts_with("navigate")),
+            "a restored tab doesn't load before it is shown"
+        );
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(restored), None, true, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(take_calls(&log).contains(&"navigate https://example.com/docs".to_string()));
     }
 
     #[gpui::test]
