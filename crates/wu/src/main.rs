@@ -625,6 +625,8 @@ fn main() {
         browser::init(cx);
         #[cfg(target_os = "macos")]
         browser_webkit::init(cx);
+        #[cfg(target_os = "linux")]
+        browser_chromium::init(cx);
         diagnostics::init(cx);
 
         workspace::init(app_state.clone(), cx);

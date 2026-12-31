@@ -1,0 +1,1317 @@
+//! Runs Chromium, through the Chromium Embedded Framework, for Cheetah's built-in browser on Linux:
+//! one process for all tabs, with a CEF browser per tab.
+//!
+//! The protocol is JSON lines, commands on stdin and events on stdout, each naming its tab. CEF
+//! renders each browser offscreen and hands its frames over as BGRA, with the rectangles that
+//! changed. Those are copied into one of three anonymous files in memory per tab. A `frame` event
+//! names the file's descriptor, which Cheetah opens through this process's `/proc` entry, so only
+//! processes of the same user can. Hidden tabs give their files up.
+//!
+//! Everything that touches CEF runs on its UI thread, the main thread: commands read from stdin
+//! are posted there as tasks.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead as _, Write as _};
+use std::ops::Range;
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::unix::fs::{DirBuilderExt as _, FileExt as _};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow};
+use cef::args::Args;
+use cef::*;
+use serde::{Deserialize, Serialize};
+
+/// The largest frame, in device pixels.
+const MAX_WIDTH: u32 = 8192;
+const MAX_HEIGHT: u32 = 8192;
+/// Cheetah reads the latest frame while the next one is copied into another file.
+const SURFACE_COUNT: usize = 3;
+const BYTES_PER_PIXEL: usize = 4;
+
+const EVENTFLAG_SHIFT_DOWN: u32 = 1 << 1;
+const EVENTFLAG_CONTROL_DOWN: u32 = 1 << 2;
+const EVENTFLAG_ALT_DOWN: u32 = 1 << 3;
+const EVENTFLAG_LEFT_MOUSE_BUTTON: u32 = 1 << 4;
+const EVENTFLAG_MIDDLE_MOUSE_BUTTON: u32 = 1 << 5;
+const EVENTFLAG_RIGHT_MOUSE_BUTTON: u32 = 1 << 6;
+const EVENTFLAG_COMMAND_DOWN: u32 = 1 << 7;
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Command {
+    Create,
+    Close,
+    Navigate {
+        url: String,
+    },
+    Back,
+    Forward,
+    Reload,
+    /// The content area in device pixels and its scale factor.
+    Resize {
+        width: u32,
+        height: u32,
+        scale: f32,
+    },
+    Visible {
+        visible: bool,
+    },
+    /// Positions are in logical pixels from the top left of the content area.
+    MouseMove {
+        x: f32,
+        y: f32,
+    },
+    MouseButton {
+        x: f32,
+        y: f32,
+        button: u16,
+        down: bool,
+    },
+    Wheel {
+        x: f32,
+        y: f32,
+        dx: f64,
+        dy: f64,
+    },
+    Key {
+        key: String,
+        text: Option<String>,
+        down: bool,
+        shift: bool,
+        control: bool,
+        alt: bool,
+        meta: bool,
+    },
+    Focus,
+    Blur,
+    Quit,
+}
+
+#[derive(Debug, Deserialize)]
+struct Incoming {
+    #[serde(default)]
+    tab: u64,
+    #[serde(flatten)]
+    command: Command,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Event {
+    Ready,
+    Title {
+        title: String,
+    },
+    Url {
+        url: String,
+    },
+    Loading {
+        loading: bool,
+    },
+    History {
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    /// The descriptor of the file holding the frame, in BGRA without padding.
+    Frame {
+        surface: i32,
+        width: u32,
+        height: u32,
+    },
+    Crashed {
+        reason: String,
+    },
+}
+
+#[derive(Serialize)]
+struct Outgoing<'a> {
+    tab: u64,
+    #[serde(flatten)]
+    event: &'a Event,
+}
+
+fn send(tab: u64, event: &Event) {
+    let mut stdout = std::io::stdout().lock();
+    let written = serde_json::to_writer(&mut stdout, &Outgoing { tab, event })
+        .map_err(anyhow::Error::from)
+        .and_then(|()| Ok(stdout.write_all(b"\n")?))
+        .and_then(|()| Ok(stdout.flush()?));
+    if let Err(error) = written {
+        eprintln!("stopping, stdout closed: {error:#}");
+        quit();
+    }
+}
+
+static CACHE_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Ends the process without waiting for CEF to shut down: its child processes stop on their own
+/// once this one is gone, and nothing here needs saving.
+fn quit() -> ! {
+    if let Some(cache) = CACHE_PATH.get() {
+        std::fs::remove_dir_all(cache).ok();
+    }
+    std::process::exit(0)
+}
+
+/// A rectangle of a frame, in device pixels, with exclusive right and bottom edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Damage {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+}
+
+impl Damage {
+    fn full(width: usize, height: usize) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    /// Where its pixels are in a frame of this width: one range if it is as wide as the frame, or
+    /// one for each row.
+    fn byte_ranges(self, width: usize) -> impl Iterator<Item = Range<usize>> {
+        let row_bytes = width * BYTES_PER_PIXEL;
+        let full_width = self.left == 0 && self.right == width;
+        let (step, rows) = if full_width {
+            ((self.bottom - self.top).max(1), self.bottom - self.top)
+        } else {
+            (1, 1)
+        };
+        (self.top..self.bottom).step_by(step).map(move |row| {
+            let start = row * row_bytes + self.left * BYTES_PER_PIXEL;
+            let end = (row + rows - 1) * row_bytes + self.right * BYTES_PER_PIXEL;
+            start..end
+        })
+    }
+
+    /// The bounds of CEF's dirty rectangles, within a frame of this size.
+    fn from_rects(rects: Option<&[Rect]>, width: usize, height: usize) -> Self {
+        let clamp = |value: i32, limit: usize| usize::try_from(value).unwrap_or(0).min(limit);
+        rects
+            .unwrap_or_default()
+            .iter()
+            .map(|rect| Self {
+                left: clamp(rect.x, width),
+                top: clamp(rect.y, height),
+                right: clamp(rect.x.saturating_add(rect.width), width),
+                bottom: clamp(rect.y.saturating_add(rect.height), height),
+            })
+            .reduce(Self::union)
+            .unwrap_or_else(|| Self::full(width, height))
+    }
+}
+
+/// A file in memory that frames are copied into, and the part of the latest frame it lacks.
+struct SharedSurface {
+    file: File,
+    missing: Option<Damage>,
+}
+
+impl SharedSurface {
+    fn new(width: usize, height: usize) -> Result<Self> {
+        // SAFETY: the name is a valid C string, and a returned descriptor isn't owned by anyone
+        // else.
+        let file = unsafe {
+            let descriptor =
+                libc::memfd_create(c"cheetah-browser-frame".as_ptr(), libc::MFD_CLOEXEC);
+            if descriptor < 0 {
+                return Err(std::io::Error::last_os_error()).context("memfd_create failed");
+            }
+            File::from_raw_fd(descriptor)
+        };
+        file.set_len((width * height * BYTES_PER_PIXEL) as u64)?;
+        Ok(Self {
+            file,
+            missing: Some(Damage::full(width, height)),
+        })
+    }
+
+    /// Copies the part of the frame this surface lacks from CEF's buffer.
+    fn update(&mut self, pixels: &[u8], width: usize) -> Result<()> {
+        let Some(missing) = self.missing.take() else {
+            return Ok(());
+        };
+        for range in missing.byte_ranges(width) {
+            let bytes = pixels
+                .get(range.clone())
+                .context("damage outside the frame")?;
+            self.file.write_all_at(bytes, range.start as u64)?;
+        }
+        Ok(())
+    }
+}
+
+/// A tab's surfaces, all of one size, written in turn.
+struct SurfaceRing {
+    width: usize,
+    height: usize,
+    surfaces: Vec<SharedSurface>,
+    next: usize,
+}
+
+impl SurfaceRing {
+    fn new(width: usize, height: usize) -> Result<Self> {
+        let surfaces = (0..SURFACE_COUNT)
+            .map(|_| SharedSurface::new(width, height))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            width,
+            height,
+            surfaces,
+            next: 0,
+        })
+    }
+
+    /// Brings the next surface up to date with the frame and returns its descriptor.
+    fn write(&mut self, pixels: &[u8], damage: Damage) -> Result<i32> {
+        for surface in &mut self.surfaces {
+            surface.missing = Some(match surface.missing {
+                Some(missing) => missing.union(damage),
+                None => damage,
+            });
+        }
+        let index = self.next % self.surfaces.len();
+        self.next = index + 1;
+        let surface = self.surfaces.get_mut(index).context("no surface")?;
+        surface.update(pixels, self.width)?;
+        Ok(surface.file.as_raw_fd())
+    }
+}
+
+/// The last press: when, which button, where, and its click count.
+#[derive(Clone, Copy)]
+struct Click {
+    time: Instant,
+    button: u16,
+    x: f32,
+    y: f32,
+    count: i32,
+}
+
+/// An open drop-down list, which CEF paints apart from the page.
+#[derive(Default)]
+struct Popup {
+    /// Its place in the page, in device pixels.
+    left: i32,
+    top: i32,
+    width: usize,
+    height: usize,
+    pixels: Vec<u8>,
+}
+
+impl Popup {
+    /// Draws the list over a frame of the page and returns the part it covers.
+    fn draw_over(&self, frame: &mut [u8], width: usize, height: usize) -> Option<Damage> {
+        let clamp = |position: i32, limit: usize| usize::try_from(position).unwrap_or(0).min(limit);
+        let covered = Damage {
+            left: clamp(self.left, width),
+            top: clamp(self.top, height),
+            right: clamp(self.left.saturating_add(self.width as i32), width),
+            bottom: clamp(self.top.saturating_add(self.height as i32), height),
+        };
+        if covered.left >= covered.right || covered.top >= covered.bottom {
+            return None;
+        }
+        let row_bytes = (covered.right - covered.left) * BYTES_PER_PIXEL;
+        let skipped_columns = usize::try_from(-i64::from(self.left)).unwrap_or(0);
+        let skipped_rows = usize::try_from(-i64::from(self.top)).unwrap_or(0);
+        for row in 0..covered.bottom - covered.top {
+            let source = ((row + skipped_rows) * self.width + skipped_columns) * BYTES_PER_PIXEL;
+            let target = ((row + covered.top) * width + covered.left) * BYTES_PER_PIXEL;
+            // The list has no pixels until CEF first paints it.
+            frame
+                .get_mut(target..target + row_bytes)?
+                .copy_from_slice(self.pixels.get(source..source + row_bytes)?);
+        }
+        Some(covered)
+    }
+}
+
+/// A tab's state. CEF calls back into the handlers synchronously from some of the calls made
+/// here, so each piece is borrowed only for as long as it is read or written.
+struct Tab {
+    browser: RefCell<Option<Browser>>,
+    surfaces: RefCell<Option<SurfaceRing>>,
+    popup: RefCell<Option<Popup>>,
+    /// The content area in device pixels, and the scale factor.
+    size: Cell<(u32, u32, f32)>,
+    visible: Cell<bool>,
+    pressed_buttons: Cell<u32>,
+    last_click: Cell<Option<Click>>,
+}
+
+impl Default for Tab {
+    fn default() -> Self {
+        Self {
+            browser: RefCell::default(),
+            surfaces: RefCell::default(),
+            popup: RefCell::default(),
+            size: Cell::new((800, 600, 1.0)),
+            visible: Cell::new(false),
+            pressed_buttons: Cell::default(),
+            last_click: Cell::default(),
+        }
+    }
+}
+
+thread_local! {
+    static TABS: RefCell<HashMap<u64, Rc<Tab>>> = RefCell::default();
+}
+
+fn tab(id: u64) -> Option<Rc<Tab>> {
+    TABS.with(|tabs| tabs.borrow().get(&id).cloned())
+}
+
+wrap_app! {
+    struct HostApp;
+
+    impl App {
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            let Some(command_line) = command_line else {
+                return;
+            };
+            for switch in [
+                "noerrdialogs",
+                "hide-crash-restore-bubble",
+                // Pages can't show notifications from a tab inside Cheetah.
+                "disable-notifications",
+                // Chrome's background services, which an embedded browser doesn't use, each
+                // cost memory and sometimes a process.
+                "disable-component-update",
+                "disable-background-networking",
+                "disable-sync",
+                "disable-default-apps",
+                "no-first-run",
+                "no-default-browser-check",
+                // Tabs on the same site share a renderer.
+                "process-per-site",
+                // Frames go to Cheetah through memory anyway, and compositing on the GPU kept
+                // 180 MB more in the GPU process for five tabs, for 20% less CPU when scrolling.
+                "disable-gpu-compositing",
+            ] {
+                command_line.append_switch(Some(&switch.into()));
+            }
+            // The desktop's keyring would encrypt cookies, but these last only as long as this
+            // process, and pages stay blank while Chromium waits for a keyring.
+            command_line.append_switch_with_value(
+                Some(&"password-store".into()),
+                Some(&"basic".into()),
+            );
+            command_line.append_switch_with_value(
+                Some(&"disable-features".into()),
+                Some(
+                    &"Translate,MediaRouter,\
+                      OptimizationHints,AutofillServerCommunication"
+                        .into(),
+                ),
+            );
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(HostBrowserProcessHandler::new())
+        }
+    }
+}
+
+wrap_browser_process_handler! {
+    struct HostBrowserProcessHandler;
+
+    impl BrowserProcessHandler {
+        fn on_context_initialized(&self) {
+            start_reading_commands();
+            send(0, &Event::Ready);
+        }
+    }
+}
+
+fn start_reading_commands() {
+    std::thread::spawn(|| {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            match serde_json::from_str::<Incoming>(&line) {
+                Ok(incoming) => {
+                    let mut task = RunCommand::new(Arc::new(Mutex::new(Some(incoming))));
+                    if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                        break;
+                    }
+                }
+                Err(error) => eprintln!("bad command {line:?}: {error}"),
+            }
+        }
+        quit();
+    });
+}
+
+wrap_task! {
+    struct RunCommand {
+        incoming: Arc<Mutex<Option<Incoming>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let incoming = self.incoming.lock().ok().and_then(|mut incoming| incoming.take());
+            if let Some(Incoming { tab, command }) = incoming {
+                handle(tab, command);
+            }
+        }
+    }
+}
+
+fn create_tab(id: u64) -> Result<()> {
+    // The handlers look the tab up while the browser is created.
+    let state = Rc::new(Tab::default());
+    TABS.with(|tabs| tabs.borrow_mut().insert(id, state.clone()));
+    let window_info = WindowInfo {
+        windowless_rendering_enabled: true as _,
+        ..Default::default()
+    };
+    let browser_settings = BrowserSettings {
+        windowless_frame_rate: 60,
+        background_color: 0xFFFF_FFFF,
+        ..Default::default()
+    };
+    let browser = browser_host_create_browser_sync(
+        Some(&window_info),
+        Some(&mut HostClient::new(id)),
+        Some(&"about:blank".into()),
+        Some(&browser_settings),
+        None,
+        None,
+    )
+    .ok_or_else(|| anyhow!("CEF did not create a browser"))?;
+    if let Some(host) = browser.host() {
+        host.was_hidden(1);
+    }
+    *state.browser.borrow_mut() = Some(browser);
+    Ok(())
+}
+
+fn handle(id: u64, command: Command) {
+    match command {
+        Command::Create => {
+            if let Err(error) = create_tab(id) {
+                send(
+                    id,
+                    &Event::Crashed {
+                        reason: format!("{error:#}"),
+                    },
+                );
+            }
+            return;
+        }
+        Command::Close => {
+            let closed = TABS.with(|tabs| tabs.borrow_mut().remove(&id));
+            let browser = closed.and_then(|state| state.browser.borrow_mut().take());
+            if let Some(host) = browser.and_then(|browser| browser.host()) {
+                host.close_browser(1);
+            }
+            return;
+        }
+        Command::Quit => quit(),
+        _ => {}
+    }
+    let Some(state) = tab(id) else {
+        eprintln!("no tab {id} for {command:?}");
+        return;
+    };
+    let Some(browser) = state.browser.borrow().clone() else {
+        return;
+    };
+    let host = browser.host();
+    match command {
+        Command::Create | Command::Close | Command::Quit => {}
+        Command::Navigate { url } => {
+            if let Some(frame) = browser.main_frame() {
+                frame.load_url(Some(&url.as_str().into()));
+            }
+        }
+        Command::Back => browser.go_back(),
+        Command::Forward => browser.go_forward(),
+        Command::Reload => browser.reload(),
+        Command::Resize {
+            width,
+            height,
+            scale,
+        } => {
+            let size = (
+                width.clamp(1, MAX_WIDTH),
+                height.clamp(1, MAX_HEIGHT),
+                if scale > 0. { scale } else { 1. },
+            );
+            if state.size.replace(size) != size
+                && let Some(host) = host
+            {
+                host.notify_screen_info_changed();
+                host.was_resized();
+            }
+        }
+        Command::Visible { visible } => {
+            state.visible.set(visible);
+            if !visible {
+                *state.surfaces.borrow_mut() = None;
+            }
+            if let Some(host) = host {
+                host.was_hidden((!visible).into());
+                if visible {
+                    host.invalidate(PaintElementType::VIEW);
+                }
+            }
+        }
+        Command::MouseMove { x, y } => {
+            if let Some(host) = host {
+                host.send_mouse_move_event(Some(&mouse_event(&state, x, y)), 0);
+            }
+        }
+        Command::MouseButton { x, y, button, down } => {
+            let (button_type, flag) = match button {
+                0 => (MouseButtonType::LEFT, EVENTFLAG_LEFT_MOUSE_BUTTON),
+                1 => (MouseButtonType::MIDDLE, EVENTFLAG_MIDDLE_MOUSE_BUTTON),
+                2 => (MouseButtonType::RIGHT, EVENTFLAG_RIGHT_MOUSE_BUTTON),
+                3 => {
+                    if down {
+                        browser.go_back();
+                    }
+                    return;
+                }
+                4 => {
+                    if down {
+                        browser.go_forward();
+                    }
+                    return;
+                }
+                _ => return,
+            };
+            let pressed = state.pressed_buttons.get();
+            state.pressed_buttons.set(if down {
+                pressed | flag
+            } else {
+                pressed & !flag
+            });
+            let click_count = click_count(&state, button, x, y, down);
+            if let Some(host) = host {
+                host.send_mouse_click_event(
+                    Some(&mouse_event(&state, x, y)),
+                    button_type,
+                    (!down).into(),
+                    click_count,
+                );
+            }
+        }
+        Command::Wheel { x, y, dx, dy } => {
+            if let Some(host) = host {
+                host.send_mouse_wheel_event(Some(&mouse_event(&state, x, y)), dx as i32, dy as i32);
+            }
+        }
+        Command::Key {
+            key,
+            text,
+            down,
+            shift,
+            control,
+            alt,
+            meta,
+        } => {
+            let mut modifiers = 0;
+            for (held, flag) in [
+                (shift, EVENTFLAG_SHIFT_DOWN),
+                (control, EVENTFLAG_CONTROL_DOWN),
+                (alt, EVENTFLAG_ALT_DOWN),
+                (meta, EVENTFLAG_COMMAND_DOWN),
+            ] {
+                if held {
+                    modifiers |= flag;
+                }
+            }
+            if let Some(host) = host {
+                send_key(&host, &key, text.as_deref(), down, modifiers);
+            }
+        }
+        Command::Blur => {
+            if let Some(host) = host {
+                host.set_focus(0);
+            }
+        }
+        Command::Focus => {
+            if let Some(host) = host {
+                host.set_focus(1);
+            }
+        }
+    }
+}
+
+fn mouse_event(state: &Tab, x: f32, y: f32) -> MouseEvent {
+    MouseEvent {
+        x: x as i32,
+        y: y as i32,
+        modifiers: state.pressed_buttons.get(),
+    }
+}
+
+/// Counts presses of the same button close together in time and place, as double and triple
+/// clicks.
+fn click_count(state: &Tab, button: u16, x: f32, y: f32, down: bool) -> i32 {
+    const INTERVAL: Duration = Duration::from_millis(500);
+    const DISTANCE: f32 = 4.;
+    let now = Instant::now();
+    let count = match state.last_click.get() {
+        Some(last)
+            if last.button == button
+                && now.duration_since(last.time) < INTERVAL
+                && (x - last.x).abs() <= DISTANCE
+                && (y - last.y).abs() <= DISTANCE =>
+        {
+            if down {
+                last.count + 1
+            } else {
+                last.count
+            }
+        }
+        _ => 1,
+    };
+    state.last_click.set(Some(Click {
+        time: now,
+        button,
+        x,
+        y,
+        count,
+    }));
+    count
+}
+
+fn send_key(host: &BrowserHost, key: &str, text: Option<&str>, down: bool, modifiers: u32) {
+    // GPUI names the symbol that Shift and a key type, and leaves Shift out.
+    let (key, modifiers) = match unshifted(key) {
+        Some(unshifted) => (unshifted, modifiers | EVENTFLAG_SHIFT_DOWN),
+        None => (key, modifiers),
+    };
+    let (windows_key_code, native_key_code) = key_codes(key);
+    let event = KeyEvent {
+        size: std::mem::size_of::<sys::cef_key_event_t>(),
+        type_: if down {
+            KeyEventType::RAWKEYDOWN
+        } else {
+            KeyEventType::KEYUP
+        },
+        modifiers,
+        windows_key_code,
+        native_key_code,
+        ..Default::default()
+    };
+    host.send_key_event(Some(&event));
+    let printable = modifiers & (EVENTFLAG_CONTROL_DOWN | EVENTFLAG_COMMAND_DOWN) == 0;
+    if down && printable {
+        let characters: Vec<u16> = match (key, text) {
+            ("enter", _) => vec![u16::from(b'\r')],
+            (_, Some(text)) => text.encode_utf16().collect(),
+            _ => Vec::new(),
+        };
+        for character in characters {
+            host.send_key_event(Some(&KeyEvent {
+                type_: KeyEventType::CHAR,
+                windows_key_code: i32::from(character),
+                character,
+                unmodified_character: character,
+                ..event.clone()
+            }));
+        }
+    }
+}
+
+/// The key, on a US keyboard, that types this symbol together with Shift.
+fn unshifted(symbol: &str) -> Option<&'static str> {
+    Some(match symbol {
+        "!" => "1",
+        "@" => "2",
+        "#" => "3",
+        "$" => "4",
+        "%" => "5",
+        "^" => "6",
+        "&" => "7",
+        "*" => "8",
+        "(" => "9",
+        ")" => "0",
+        "_" => "-",
+        "+" => "=",
+        "{" => "[",
+        "}" => "]",
+        "|" => "\\",
+        ":" => ";",
+        "\"" => "'",
+        "<" => ",",
+        ">" => ".",
+        "?" => "/",
+        "~" => "`",
+        _ => return None,
+    })
+}
+
+/// The Windows virtual key code and the X11 key code, on a US keyboard, for a key name as GPUI
+/// writes it. Chromium derives JavaScript's `event.code` from the latter.
+fn key_codes(key: &str) -> (i32, i32) {
+    const LETTERS: [i32; 26] = [
+        38, 56, 54, 40, 26, 41, 42, 43, 31, 44, 45, 46, 58, 57, 32, 33, 24, 27, 39, 28, 30, 55, 25,
+        53, 29, 52,
+    ];
+    const DIGITS: [i32; 10] = [19, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+    match key {
+        "enter" => (0x0D, 36),
+        "tab" => (0x09, 23),
+        "space" => (0x20, 65),
+        "backspace" => (0x08, 22),
+        "escape" => (0x1B, 9),
+        "delete" => (0x2E, 119),
+        "insert" => (0x2D, 118),
+        "home" => (0x24, 110),
+        "end" => (0x23, 115),
+        "pageup" => (0x21, 112),
+        "pagedown" => (0x22, 117),
+        "left" => (0x25, 113),
+        "right" => (0x27, 114),
+        "down" => (0x28, 116),
+        "up" => (0x26, 111),
+        "f1" => (0x70, 67),
+        "f2" => (0x71, 68),
+        "f3" => (0x72, 69),
+        "f4" => (0x73, 70),
+        "f5" => (0x74, 71),
+        "f6" => (0x75, 72),
+        "f7" => (0x76, 73),
+        "f8" => (0x77, 74),
+        "f9" => (0x78, 75),
+        "f10" => (0x79, 76),
+        "f11" => (0x7A, 95),
+        "f12" => (0x7B, 96),
+        "-" => (0xBD, 20),
+        "=" => (0xBB, 21),
+        "[" => (0xDB, 34),
+        "]" => (0xDD, 35),
+        "\\" => (0xDC, 51),
+        ";" => (0xBA, 47),
+        "'" => (0xDE, 48),
+        "," => (0xBC, 59),
+        "." => (0xBE, 60),
+        "/" => (0xBF, 61),
+        "`" => (0xC0, 49),
+        _ => match key.as_bytes() {
+            [letter @ b'a'..=b'z'] => (
+                i32::from(letter.to_ascii_uppercase()),
+                LETTERS[usize::from(letter - b'a')],
+            ),
+            [digit @ b'0'..=b'9'] => (i32::from(*digit), DIGITS[usize::from(digit - b'0')]),
+            _ => (0, 0),
+        },
+    }
+}
+
+wrap_client! {
+    struct HostClient {
+        tab: u64,
+    }
+
+    impl Client {
+        fn render_handler(&self) -> Option<RenderHandler> {
+            Some(HostRenderHandler::new(self.tab))
+        }
+
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(HostDisplayHandler::new(self.tab))
+        }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(HostLoadHandler::new(self.tab))
+        }
+
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(HostLifeSpanHandler::new())
+        }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(HostRequestHandler::new(self.tab))
+        }
+    }
+}
+
+wrap_render_handler! {
+    struct HostRenderHandler {
+        tab: u64,
+    }
+
+    impl RenderHandler {
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            if let Some(rect) = rect {
+                let (width, height, scale) =
+                    tab(self.tab).map_or((800, 600, 1.), |state| state.size.get());
+                rect.x = 0;
+                rect.y = 0;
+                rect.width = ((width as f32 / scale).round() as i32).max(1);
+                rect.height = ((height as f32 / scale).round() as i32).max(1);
+            }
+        }
+
+        fn screen_info(
+            &self,
+            _browser: Option<&mut Browser>,
+            screen_info: Option<&mut ScreenInfo>,
+        ) -> ::std::os::raw::c_int {
+            let (Some(screen_info), Some(state)) = (screen_info, tab(self.tab)) else {
+                return 0;
+            };
+            screen_info.device_scale_factor = state.size.get().2;
+            1
+        }
+
+        fn on_popup_show(&self, browser: Option<&mut Browser>, show: ::std::os::raw::c_int) {
+            if let Some(state) = tab(self.tab) {
+                *state.popup.borrow_mut() = (show != 0).then(Popup::default);
+                repaint_page(browser);
+            }
+        }
+
+        fn on_popup_size(&self, browser: Option<&mut Browser>, rect: Option<&Rect>) {
+            let (Some(state), Some(rect)) = (tab(self.tab), rect) else {
+                return;
+            };
+            let scale = state.size.get().2;
+            if let Some(popup) = state.popup.borrow_mut().as_mut() {
+                popup.left = (rect.x as f32 * scale).round() as i32;
+                popup.top = (rect.y as f32 * scale).round() as i32;
+            }
+            repaint_page(browser);
+        }
+
+        fn on_paint(
+            &self,
+            browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            dirty_rects: Option<&[Rect]>,
+            buffer: *const u8,
+            width: ::std::os::raw::c_int,
+            height: ::std::os::raw::c_int,
+        ) {
+            if buffer.is_null() {
+                return;
+            }
+            let Some(state) = tab(self.tab).filter(|state| state.visible.get()) else {
+                return;
+            };
+            let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+                return;
+            };
+            if width == 0 || height == 0 || width > MAX_WIDTH || height > MAX_HEIGHT {
+                return;
+            }
+            let (width_pixels, height_pixels) = (width as usize, height as usize);
+            // SAFETY: CEF passes a BGRA buffer of `width * height` pixels that stays valid
+            // for the length of this call.
+            let pixels =
+                unsafe { std::slice::from_raw_parts(buffer, width_pixels * height_pixels * BYTES_PER_PIXEL) };
+            if type_ == PaintElementType::POPUP {
+                if let Some(popup) = state.popup.borrow_mut().as_mut() {
+                    popup.width = width_pixels;
+                    popup.height = height_pixels;
+                    popup.pixels = pixels.to_vec();
+                }
+                repaint_page(browser);
+                return;
+            }
+            let mut damage = Damage::from_rects(dirty_rects, width_pixels, height_pixels);
+            let mut with_popup = Vec::new();
+            if let Some(popup) = state.popup.borrow().as_ref() {
+                with_popup = pixels.to_vec();
+                if let Some(covered) = popup.draw_over(&mut with_popup, width_pixels, height_pixels) {
+                    damage = damage.union(covered);
+                }
+            }
+            let pixels = if with_popup.is_empty() { pixels } else { &with_popup };
+            let written = (|| {
+                let mut surfaces = state.surfaces.borrow_mut();
+                let matches = surfaces.as_ref().is_some_and(|ring| {
+                    (ring.width, ring.height) == (width_pixels, height_pixels)
+                });
+                if !matches {
+                    *surfaces = Some(SurfaceRing::new(width_pixels, height_pixels)?);
+                }
+                surfaces
+                    .as_mut()
+                    .context("no surfaces")?
+                    .write(pixels, damage)
+            })();
+            match written {
+                Ok(surface) => send(
+                    self.tab,
+                    &Event::Frame {
+                        surface,
+                        width,
+                        height,
+                    },
+                ),
+                Err(error) => eprintln!("could not share a frame: {error:#}"),
+            }
+        }
+    }
+}
+
+/// Has CEF paint the whole page again, to draw a drop-down list over it or to remove one.
+fn repaint_page(browser: Option<&mut Browser>) {
+    if let Some(host) = browser.and_then(|browser| browser.host()) {
+        host.invalidate(PaintElementType::VIEW);
+    }
+}
+
+wrap_display_handler! {
+    struct HostDisplayHandler {
+        tab: u64,
+    }
+
+    impl DisplayHandler {
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            send(
+                self.tab,
+                &Event::Title {
+                    title: title.map(CefString::to_string).unwrap_or_default(),
+                },
+            );
+        }
+
+        fn on_address_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            if frame.is_some_and(|frame| frame.is_main() != 0) {
+                send(
+                    self.tab,
+                    &Event::Url {
+                        url: url.map(CefString::to_string).unwrap_or_default(),
+                    },
+                );
+            }
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct HostLoadHandler {
+        tab: u64,
+    }
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            is_loading: ::std::os::raw::c_int,
+            can_go_back: ::std::os::raw::c_int,
+            can_go_forward: ::std::os::raw::c_int,
+        ) {
+            send(
+                self.tab,
+                &Event::Loading {
+                    loading: is_loading != 0,
+                },
+            );
+            send(
+                self.tab,
+                &Event::History {
+                    can_go_back: can_go_back != 0,
+                    can_go_forward: can_go_forward != 0,
+                },
+            );
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct HostLifeSpanHandler;
+
+    impl LifeSpanHandler {
+        /// A tab shows one page: links that would open a window open in place instead.
+        fn on_before_popup(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            _user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if let (Some(browser), Some(url)) = (browser, target_url)
+                && let Some(frame) = browser.main_frame()
+            {
+                frame.load_url(Some(url));
+            }
+            1
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct HostRequestHandler {
+        tab: u64,
+    }
+
+    impl RequestHandler {
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            _status: TerminationStatus,
+            error_code: ::std::os::raw::c_int,
+            error_string: Option<&CefString>,
+        ) {
+            let detail = error_string.map(CefString::to_string).unwrap_or_default();
+            send(
+                self.tab,
+                &Event::Crashed {
+                    reason: format!("The page's process stopped ({error_code}): {detail}"),
+                },
+            );
+        }
+    }
+}
+
+/// Where hosts keep their profiles: the user's cache directory, which other users can't read.
+fn cache_directory() -> Result<PathBuf> {
+    let caches = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")))
+        .context("neither XDG_CACHE_HOME nor HOME is set")?;
+    Ok(caches.join("cheetah").join("browser"))
+}
+
+/// Removes the caches of hosts that are no longer running; a host killed with its last tab
+/// can't remove its own.
+fn remove_stale_caches(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|pid| pid.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        // SAFETY: signal 0 only checks whether the process exists.
+        let running = unsafe { libc::kill(pid, 0) } == 0;
+        if !running {
+            std::fs::remove_dir_all(entry.path()).ok();
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    api_hash(sys::CEF_API_VERSION_LAST, 0);
+
+    let args = Args::new();
+    let mut app = HostApp::new();
+    // CEF starts this executable for its child processes too; that returns their exit code here.
+    let code = execute_process(
+        Some(args.as_main_args()),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
+    if code >= 0 {
+        std::process::exit(code);
+    }
+
+    // Each host has its own profile, because Chromium allows one process per profile.
+    let caches = cache_directory()?;
+    remove_stale_caches(&caches);
+    let cache = caches.join(std::process::id().to_string());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&cache)?;
+    CACHE_PATH
+        .set(cache.clone())
+        .map_err(|_| anyhow!("cache path set twice"))?;
+
+    let settings = Settings {
+        windowless_rendering_enabled: true as _,
+        root_cache_path: cache.to_string_lossy().as_ref().into(),
+        background_color: 0xFFFF_FFFF,
+        ..Default::default()
+    };
+    if initialize(
+        Some(args.as_main_args()),
+        Some(&settings),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    ) != 1
+    {
+        return Err(anyhow!("CEF did not start"));
+    }
+    run_message_loop();
+    quit();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_key_codes() {
+        assert_eq!(key_codes("a"), (0x41, 38));
+        assert_eq!(key_codes("z"), (0x5A, 52));
+        assert_eq!(key_codes("5"), (0x35, 14));
+        assert_eq!(key_codes("enter"), (0x0D, 36));
+        assert_eq!(key_codes("f13"), (0, 0));
+    }
+
+    #[test]
+    fn test_commands_parse() {
+        let incoming: Incoming = serde_json::from_str(
+            r#"{"tab":3,"type":"resize","width":800,"height":600,"scale":2.0}"#,
+        )
+        .unwrap();
+        assert_eq!(incoming.tab, 3);
+        assert!(matches!(
+            incoming.command,
+            Command::Resize { width: 800, .. }
+        ));
+    }
+
+    #[test]
+    fn test_damage_bounds_dirty_rects() {
+        let rects = [
+            Rect {
+                x: 10,
+                y: 20,
+                width: 5,
+                height: 5,
+            },
+            Rect {
+                x: -4,
+                y: 30,
+                width: 10,
+                height: 100,
+            },
+        ];
+        assert_eq!(
+            Damage::from_rects(Some(&rects), 50, 60),
+            Damage {
+                left: 0,
+                top: 20,
+                right: 15,
+                bottom: 60,
+            }
+        );
+        assert_eq!(Damage::from_rects(None, 50, 60), Damage::full(50, 60));
+    }
+
+    #[test]
+    fn test_surfaces_catch_up_with_frames() {
+        fn contents(ring: &SurfaceRing, descriptor: i32) -> Vec<u8> {
+            let surface = ring
+                .surfaces
+                .iter()
+                .find(|surface| surface.file.as_raw_fd() == descriptor)
+                .unwrap();
+            let mut bytes = vec![0; ring.width * ring.height * BYTES_PER_PIXEL];
+            surface.file.read_exact_at(&mut bytes, 0).unwrap();
+            bytes
+        }
+
+        let (width, height) = (4, 3);
+        let mut ring = SurfaceRing::new(width, height).unwrap();
+        let mut pixels = vec![1; width * height * BYTES_PER_PIXEL];
+        let first = ring.write(&pixels, Damage::full(width, height)).unwrap();
+        assert_eq!(contents(&ring, first), pixels);
+
+        // Each change is one pixel, but a surface may have missed the ones before it.
+        for step in 0..6 {
+            let (x, y) = (step % width, step % height);
+            let start = (y * width + x) * BYTES_PER_PIXEL;
+            pixels[start..start + BYTES_PER_PIXEL].fill(10 + step as u8);
+            let damage = Damage {
+                left: x,
+                top: y,
+                right: x + 1,
+                bottom: y + 1,
+            };
+            let written = ring.write(&pixels, damage).unwrap();
+            assert_eq!(contents(&ring, written), pixels, "after step {step}");
+        }
+    }
+
+    #[test]
+    fn test_damage_byte_ranges() {
+        assert!(Damage::full(4, 3).byte_ranges(4).eq(std::iter::once(0..48)));
+        let part = Damage {
+            left: 1,
+            top: 1,
+            right: 3,
+            bottom: 3,
+        };
+        assert_eq!(part.byte_ranges(4).collect::<Vec<_>>(), [20..28, 36..44]);
+        let empty = Damage { bottom: 1, ..part };
+        assert_eq!(empty.byte_ranges(4).count(), 0);
+    }
+
+    #[test]
+    fn test_popup_is_clipped_to_the_page() {
+        let popup = |left, top| Popup {
+            left,
+            top,
+            width: 2,
+            height: 2,
+            pixels: (1..=4).flat_map(|value| [value; BYTES_PER_PIXEL]).collect(),
+        };
+        let draw = |popup: Popup| {
+            let mut frame = vec![0; 3 * 3 * BYTES_PER_PIXEL];
+            let covered = popup.draw_over(&mut frame, 3, 3);
+            let values: Vec<u8> = frame
+                .chunks(BYTES_PER_PIXEL)
+                .map(|pixel| pixel[0])
+                .collect();
+            (values, covered)
+        };
+        assert_eq!(draw(popup(0, 1)).0, [0, 0, 0, 1, 2, 0, 3, 4, 0]);
+        assert_eq!(draw(popup(2, 2)).0, [0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(draw(popup(-1, -1)).0, [4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(draw(popup(3, 0)), (vec![0; 9], None));
+        assert_eq!(draw(Popup::default()), (vec![0; 9], None));
+    }
+
+    #[test]
+    fn test_symbols_have_a_key() {
+        for symbol in "!@#$%^&*()_+{}|:\"<>?~".chars() {
+            let key = unshifted(&symbol.to_string()).unwrap();
+            assert_ne!(key_codes(key), (0, 0), "{symbol}");
+        }
+        assert_eq!(unshifted("a"), None);
+    }
+}

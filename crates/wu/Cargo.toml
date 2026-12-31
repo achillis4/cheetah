@@ -199,6 +199,9 @@ browser_webkit.workspace = true
 cocoa.workspace = true
 objc.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+browser_chromium.workspace = true
+
 [target.'cfg(target_os = "windows")'.dependencies]
 etw_tracing.workspace = true
 windows.workspace = true

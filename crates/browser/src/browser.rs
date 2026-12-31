@@ -129,6 +129,11 @@ pub trait BrowserEngine {
     fn frame(&mut self) -> Option<core_video::pixel_buffer::CVPixelBuffer> {
         None
     }
+    /// The latest frame of a frames-mode engine.
+    #[cfg(not(target_os = "macos"))]
+    fn frame(&mut self) -> Option<gpui::SurfaceFrame> {
+        None
+    }
     fn handle_input(&mut self, _input: BrowserInput) {}
 }
 
@@ -494,7 +499,6 @@ impl Drop for BrowserView {
 
 impl Render for BrowserView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(target_os = "macos")]
         let frame = self.engine.as_mut().and_then(|engine| engine.frame());
         let shows_native_view = self
             .engine
@@ -513,6 +517,10 @@ impl Render for BrowserView {
                 #[cfg(target_os = "macos")]
                 if let Some(frame) = frame {
                     window.paint_surface(bounds, frame);
+                }
+                #[cfg(not(target_os = "macos"))]
+                if let Some(frame) = frame {
+                    window.paint_surface_frame(bounds, frame);
                 }
                 #[cfg(target_os = "macos")]
                 if let Some(hole) = &hole {

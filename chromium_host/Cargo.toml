@@ -1,0 +1,30 @@
+# Chromium, through the Chromium Embedded Framework, for Cheetah's browser item on Linux. It builds
+# apart from Cheetah's workspace and runs as its own process, so that neither Cheetah's build nor
+# its executable depends on CEF. Build it with script/build-chromium-host.
+[package]
+name = "cheetah-chromium-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[[bin]]
+name = "cheetah-chromium-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+cef = { version = "=158.1.1", default-features = false }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+debug = "line-tables-only"
+strip = true
+
+# Stripped proc macros fail to load into the compiler.
+[profile.release.build-override]
+strip = false
+
+[workspace]

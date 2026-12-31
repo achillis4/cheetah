@@ -1265,6 +1265,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser_chromium"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "browser",
+ "futures",
+ "gpui",
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "smol",
+ "tempfile",
+]
+
+[[package]]
 name = "browser_webkit"
 version = "0.1.0"
 dependencies = [
@@ -16739,6 +16755,7 @@ dependencies = [
  "auto_update_ui",
  "breadcrumbs",
  "browser",
+ "browser_chromium",
  "browser_webkit",
  "call_hierarchy",
  "chrono",
