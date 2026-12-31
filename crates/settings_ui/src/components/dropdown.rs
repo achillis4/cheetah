@@ -243,6 +243,7 @@ pub(crate) fn translated_setting_value(label: &str) -> Option<SharedString> {
         "LeftOpen" => tc!("setting value", "Left Open"),
         "Light" => tc!("setting value", "Light"),
         "Line" => tc!("setting value", "Line"),
+        "Local" => tc!("setting value", "Local"),
         "Low" => tc!("setting value", "Low"),
         "Lower" => tc!("setting value", "Lower"),
         "Max" => tc!("setting value", "Max"),

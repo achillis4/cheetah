@@ -305,6 +305,32 @@ fn general_page(cx: &App) -> SettingsPage {
         ]
     }
 
+    fn browser_section() -> [SettingsPageItem; 2] {
+        [
+            SettingsPageItem::SectionHeader(n!("Browser")),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Open Links in Cheetah"),
+                description: n!(
+                    "Which web pages open in Cheetah's browser when you follow a link in a file, a terminal or a preview. Local pages are on this computer, such as http://localhost:3000."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("browser.open_links"),
+                    pick: |settings_content| {
+                        settings_content
+                            .browser
+                            .as_ref()
+                            .and_then(|browser| browser.open_links.as_ref())
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.browser.get_or_insert_default().open_links = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
     fn workspace_restoration_section() -> [SettingsPageItem; 3] {
         [
             SettingsPageItem::SectionHeader(n!("Workspace Restoration")),
@@ -428,6 +454,7 @@ fn general_page(cx: &App) -> SettingsPage {
             @vec,
             general_settings_section(cx),
             security_section(),
+            browser_section(),
             workspace_restoration_section(),
             scoped_settings_section(),
             auto_update_section(),

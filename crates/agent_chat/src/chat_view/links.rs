@@ -239,7 +239,7 @@ impl ChatView {
         match file_target(&url, &cwd) {
             Some(target) if target.path.exists() => self.open_file(target, window, cx),
             Some(_) if url.starts_with(FILE_SCHEME) => {}
-            _ => cx.open_url(&url),
+            _ => workspace::open_link(&url, window, cx),
         }
     }
 

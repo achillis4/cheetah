@@ -158,6 +158,13 @@
       "instructions": null,
     },
   },
+  // Browser settings
+  "browser": {
+    // Which web pages open in Cheetah's browser when you follow a link in a file, a terminal or a
+    // preview: "never", "local" (pages on this computer, such as http://localhost:3000) or "always".
+    // Pages for signing in always open in the system's browser.
+    "open_links": "never",
+  },
   // Image viewer settings
   "image_viewer": {
     // The unit for image file sizes: "binary" (KiB, MiB) or decimal (KB, MB)

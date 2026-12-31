@@ -256,6 +256,9 @@ pub struct SettingsContent {
     /// Common language server settings.
     pub global_lsp_settings: Option<GlobalLspSettingsContent>,
 
+    /// The settings for the browser.
+    pub browser: Option<BrowserSettingsContent>,
+
     /// The settings for the image viewer.
     pub image_viewer: Option<ImageViewerSettingsContent>,
 
@@ -359,7 +362,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         agent_chat, call_hierarchy, file_finder, git_panel, tabs, tab_bar, tab_switcher, status_bar,
         activity_bar,
         preview_tabs,
-        auto_update, base_keymap, debugger, diagnostics,
+        auto_update, base_keymap, browser, debugger, diagnostics,
         git,
         global_lsp_settings, image_viewer, markdown_preview, hide_mouse,
         log, line_indicator_format, outline_panel, project_panel, search_panel,
@@ -1477,6 +1480,42 @@ pub enum AgentChatModelPickerLayout {
     Full,
     /// An effort slider above a short model list.
     Compact,
+}
+
+/// The settings for the browser.
+#[with_fallible_options]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
+pub struct BrowserSettingsContent {
+    /// Which web pages open in Cheetah's browser when you follow a link in a file, a terminal or
+    /// a preview.
+    ///
+    /// Default: "never"
+    pub open_links: Option<BrowserLinks>,
+}
+
+#[with_fallible_options]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserLinks {
+    /// Links open in the system's browser.
+    #[default]
+    Never,
+    /// Pages on this computer, such as `http://localhost:3000`, open in Cheetah.
+    Local,
+    /// All web pages open in Cheetah.
+    Always,
 }
 
 /// The settings for the image viewer.

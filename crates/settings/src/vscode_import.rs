@@ -200,6 +200,7 @@ impl VsCodeSettings {
                 ..GlobalLspSettingsContent::default()
             }),
             hide_mouse: None,
+            browser: self.browser_settings_content(),
             image_viewer: None,
             markdown_preview: None,
             line_indicator_format: None,
@@ -667,6 +668,20 @@ impl VsCodeSettings {
                 .insert(k.clone());
         }
         skip_default(FileTypeMap(associations))
+    }
+
+    fn browser_settings_content(&self) -> Option<BrowserSettingsContent> {
+        skip_default(BrowserSettingsContent {
+            open_links: self
+                .read_bool("workbench.browser.openLocalhostLinks")
+                .map(|opens_here| {
+                    if opens_here {
+                        BrowserLinks::Local
+                    } else {
+                        BrowserLinks::Never
+                    }
+                }),
+        })
     }
 
     fn outline_panel_settings_content(&self) -> Option<OutlinePanelSettingsContent> {

@@ -37,6 +37,7 @@ use page_dialog::OpenDialog;
 use project::DirectoryLister;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use settings::{BrowserLinks, RegisterSetting, Settings};
 use ui::{ContextMenu, IconButton, IconName, Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
@@ -281,7 +282,22 @@ pub fn engine_name(cx: &App) -> Option<&'static str> {
         .map(|provider| provider.0.name())
 }
 
+#[derive(Clone, Copy, Debug, RegisterSetting)]
+struct BrowserSettings {
+    open_links: BrowserLinks,
+}
+
+impl Settings for BrowserSettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        let browser = content.browser.clone().unwrap();
+        Self {
+            open_links: browser.open_links.unwrap(),
+        }
+    }
+}
+
 pub fn init(cx: &mut App) {
+    workspace::set_link_opener(open_link, cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace
             .register_action(|workspace, _: &Open, window, cx| {
@@ -308,6 +324,41 @@ fn open(
             view.focus_address_bar(&FocusAddressBar, window, cx)
         });
     }
+}
+
+fn open_link(url: &str, window: &mut Window, cx: &mut App) -> bool {
+    let opens_here = match BrowserSettings::get_global(cx).open_links {
+        BrowserLinks::Never => false,
+        BrowserLinks::Local => is_local_page(url),
+        BrowserLinks::Always => is_web_page(url),
+    };
+    if !opens_here || engine_name(cx).is_none() {
+        return false;
+    }
+    let Some(workspace) = Workspace::for_window(window, cx) else {
+        return false;
+    };
+    let url = url.to_string();
+    // The link may have been followed while the workspace is being updated.
+    window.defer(cx, move |window, cx| {
+        workspace.update(cx, |workspace, cx| open(workspace, Some(url), window, cx));
+    });
+    true
+}
+
+fn is_web_page(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+fn is_local_page(url: &str) -> bool {
+    is_web_page(url)
+        && url::Url::parse(url).is_ok_and(|url| match url.host() {
+            Some(url::Host::Domain(name)) => name == "localhost" || name.ends_with(".localhost"),
+            // Servers often print the address they listen on, which stands for every one.
+            Some(url::Host::Ipv4(address)) => address.is_loopback() || address.is_unspecified(),
+            Some(url::Host::Ipv6(address)) => address.is_loopback() || address.is_unspecified(),
+            None => false,
+        })
 }
 
 /// Turns what was typed in the address bar into a URL.
@@ -1303,6 +1354,83 @@ mod tests {
             .iter()
             .map(|download| (download.id, download.state))
             .collect()
+    }
+
+    #[gpui::test]
+    async fn test_links_open_in_the_preferred_browser(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            AppState::test(cx);
+            editor::init(cx);
+            crate::init(cx);
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .update(cx, |multi_workspace, _, _| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let opened_here = |links, url: &str, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |content| {
+                        content.browser.get_or_insert_default().open_links = Some(links);
+                    });
+                });
+            });
+            let count = |cx: &mut VisualTestContext| {
+                workspace.read_with(cx, |workspace, cx| {
+                    workspace.items_of_type::<BrowserView>(cx).count()
+                })
+            };
+            let previous = count(cx);
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_url_or_file(url, None, window, cx);
+            });
+            cx.run_until_parked();
+            let opened_here = count(cx) > previous;
+            assert_eq!(cx.opened_url().as_deref() == Some(url), !opened_here);
+            opened_here
+        };
+
+        assert!(
+            !opened_here(BrowserLinks::Always, "https://example.com/", cx),
+            "without an engine"
+        );
+        cx.update(|_, cx| set_engine_provider(FakeProvider(Rc::default()), cx));
+        for (links, url, expected) in [
+            (BrowserLinks::Never, "http://localhost:1/", false),
+            (BrowserLinks::Local, "http://localhost:2/", true),
+            (BrowserLinks::Local, "https://example.com/2", false),
+            (BrowserLinks::Always, "https://example.com/3", true),
+            (BrowserLinks::Always, "mailto:someone@example.com", false),
+        ] {
+            assert_eq!(opened_here(links, url, cx), expected, "{links:?} {url}");
+        }
+    }
+
+    #[test]
+    fn test_local_pages() {
+        for url in [
+            "http://localhost:3000/a?b",
+            "https://app.localhost/",
+            "http://127.0.0.1",
+            "http://0.0.0.0:8000",
+            "http://[::1]:5173/",
+        ] {
+            assert!(is_local_page(url), "{url}");
+        }
+        for url in [
+            "https://localhost.example.com",
+            "http://192.168.1.5",
+            "file:///tmp/a.html",
+            "localhost:3000",
+        ] {
+            assert!(!is_local_page(url), "{url}");
+        }
     }
 
     #[gpui::test]

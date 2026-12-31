@@ -1233,6 +1233,27 @@ pub fn register_serializable_item<I: SerializableItem>(cx: &mut App) {
         .insert(TypeId::of::<I>(), descriptor);
 }
 
+/// Opens a link in Cheetah, or returns false to leave it to the system's browser.
+type LinkOpener = fn(&str, &mut Window, &mut App) -> bool;
+
+struct GlobalLinkOpener(LinkOpener);
+
+impl Global for GlobalLinkOpener {}
+
+pub fn set_link_opener(opener: LinkOpener, cx: &mut App) {
+    cx.set_global(GlobalLinkOpener(opener));
+}
+
+/// Opens a link that the user found in a file, a terminal or a preview, in Cheetah's own browser
+/// if they prefer it. Everything else, like signing in, uses `App::open_url`, because the user's
+/// accounts are in the system's browser.
+pub fn open_link(url: &str, window: &mut Window, cx: &mut App) {
+    let opener = cx.try_global::<GlobalLinkOpener>().map(|opener| opener.0);
+    if !opener.is_some_and(|open| open(url, window, cx)) {
+        cx.open_url(url);
+    }
+}
+
 pub struct AppState {
     pub languages: Arc<LanguageRegistry>,
     pub client: Arc<Client>,
@@ -4940,7 +4961,7 @@ impl Workspace {
 
         if let Ok(url) = Url::parse(url_or_path) {
             match url.scheme() {
-                "http" | "https" => cx.open_url(url_or_path),
+                "http" | "https" => open_link(url_or_path, window, cx),
                 "file" => open_abs_path(self, PathBuf::from(url.path()), cx),
                 _ => cx.open_url(url_or_path),
             }
