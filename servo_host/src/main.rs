@@ -485,7 +485,6 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 fn main() -> Result<()> {
-    env_logger::init();
     let mut arguments = std::env::args().skip(1);
     let frames_path = match (arguments.next().as_deref(), arguments.next()) {
         (Some("--frames"), Some(path)) => PathBuf::from(path),

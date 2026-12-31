@@ -759,7 +759,6 @@ name = "cheetah-servo-host"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "env_logger",
  "euclid",
  "log",
  "memmap2",
