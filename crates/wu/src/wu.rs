@@ -5453,6 +5453,7 @@ mod tests {
                 "auto_update",
                 "branch_picker",
                 "branches",
+                "browser",
                 "buffer_search",
                 "call_hierarchy",
                 "cli",

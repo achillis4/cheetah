@@ -496,7 +496,10 @@ impl Render for BrowserView {
                 shows_native_view
                     .then(|| window.insert_hitbox(bounds, HitboxBehavior::NativeViewHole))
             },
-            move |bounds, hole, window, cx| {
+            move |bounds,
+                  #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] hole,
+                  window,
+                  cx| {
                 #[cfg(target_os = "macos")]
                 if let Some(frame) = frame {
                     window.paint_surface(bounds, frame);
@@ -505,8 +508,6 @@ impl Render for BrowserView {
                 if let Some(hole) = &hole {
                     window.paint_native_view_hole(hole);
                 }
-                #[cfg(not(target_os = "macos"))]
-                drop(hole);
                 this.update(cx, |this, _| this.content_painted(bounds, window))
                     .log_err();
             },
