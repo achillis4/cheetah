@@ -698,6 +698,27 @@ pub struct A11yCallbacks {
     pub deactivation: Box<dyn Fn() + Send + 'static>,
 }
 
+/// An area of a window where a native view below the window's GPUI view shows through, in window
+/// coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeViewHole {
+    /// The visible area of the hole.
+    pub bounds: Bounds<Pixels>,
+    /// Areas of GPUI content painted over the hole, which keep their mouse events.
+    pub occluders: Vec<Bounds<Pixels>>,
+}
+
+impl NativeViewHole {
+    /// Whether mouse events at `position` belong to the native view.
+    pub fn passes_through(&self, position: Point<Pixels>) -> bool {
+        self.bounds.contains(&position)
+            && !self
+                .occluders
+                .iter()
+                .any(|occluder| occluder.contains(&position))
+    }
+}
+
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Default)]
 #[expect(missing_docs)]
 pub struct RequestFrameOptions {
@@ -828,6 +849,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_moved(&self, callback: Box<dyn FnMut()>);
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
     fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
+    /// Where native views below the window's GPUI view show through, after each frame that has
+    /// or had such holes. Platforms without native view holes ignore it.
+    fn set_native_view_holes(&self, _holes: Vec<NativeViewHole>) {}
     fn on_close(&self, callback: Box<dyn FnOnce()>);
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}

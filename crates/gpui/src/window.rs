@@ -12,10 +12,10 @@ use crate::{
     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
     Hsla, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke,
     KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite,
-    MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
-    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
-    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewHole, Path, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams,
+    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
     StrikethroughStyle, Style, SubpixelSprite, SubscriberSet, Subscription, SystemWindowTab,
     SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextInputConfiguration,
@@ -980,6 +980,12 @@ pub enum HitboxBehavior {
     /// inconsistent UI where clicks and moves interact with elements that are not considered to
     /// be hovered.
     BlockMouseExceptScroll,
+
+    /// Normal behavior for GPUI's own mouse handling, and it marks where a native view placed
+    /// below the window's GPUI view shows through a hole painted with
+    /// [`Window::paint_native_view_hole`]. The platform sends mouse events there to the native
+    /// view, unless a hitbox inserted after this one covers the point.
+    NativeViewHole,
 }
 
 /// An identifier for a tooltip.
@@ -1291,6 +1297,7 @@ pub struct Window {
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
     focus_lost_path: SmallVec<[FocusId; 8]>,
+    published_native_view_holes: bool,
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
@@ -2001,6 +2008,7 @@ impl Window {
             focus_listeners: SubscriberSet::new(),
             focus_lost_listeners: SubscriberSet::new(),
             focus_lost_path: SmallVec::new(),
+            published_native_view_holes: false,
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
@@ -3227,6 +3235,7 @@ impl Window {
         self.layout_engine.as_mut().unwrap().clear();
         self.text_system().finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
+        self.publish_native_view_holes();
 
         self.invalidator.set_phase(DrawPhase::Focus);
         let previous_focus_path = self.rendered_frame.focus_path();
@@ -5096,8 +5105,63 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
-            image_buffer,
+            image_buffer: Some(image_buffer),
         });
+    }
+
+    /// Clears the hitbox's area to transparent, so that a native view placed below the window's
+    /// GPUI view (such as a web view) shows through, with anything painted afterwards drawn over
+    /// it. Insert the hitbox with [`HitboxBehavior::NativeViewHole`] so that the platform sends
+    /// mouse events in the hole to the native view.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    #[cfg(target_os = "macos")]
+    pub fn paint_native_view_hole(&mut self, hitbox: &Hitbox) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(hitbox.bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            image_buffer: None,
+        });
+    }
+
+    /// Tells the platform window where native views show through, and which hitboxes inserted
+    /// later cover those areas, so that it can route mouse events without calling back into the
+    /// app.
+    fn publish_native_view_holes(&mut self) {
+        let hitboxes = &self.next_frame.hitboxes;
+        let holes: Vec<NativeViewHole> = hitboxes
+            .iter()
+            .enumerate()
+            .filter(|(_, hitbox)| hitbox.behavior == HitboxBehavior::NativeViewHole)
+            .map(|(index, hole)| {
+                let bounds = hole.bounds.intersect(&hole.content_mask.bounds);
+                // As in GPUI's own hit testing, only hitboxes that block the mouse hide what is
+                // below them: the pane's drop target, for one, covers the item without blocking.
+                let occluders = hitboxes[index + 1..]
+                    .iter()
+                    .filter(|hitbox| {
+                        matches!(
+                            hitbox.behavior,
+                            HitboxBehavior::BlockMouse | HitboxBehavior::BlockMouseExceptScroll
+                        )
+                    })
+                    .map(|hitbox| hitbox.bounds.intersect(&hitbox.content_mask.bounds))
+                    .filter(|occluder| occluder.intersects(&bounds))
+                    .collect();
+                NativeViewHole { bounds, occluders }
+            })
+            .collect();
+        if !holes.is_empty() || self.published_native_view_holes {
+            self.published_native_view_holes = !holes.is_empty();
+            self.platform_window.set_native_view_holes(holes);
+        }
     }
 
     /// Removes an image from the sprite atlas.

@@ -929,6 +929,11 @@ fragment float4 surface_bgra_fragment(SurfaceFragmentInput input [[stage_in]],
   return bgra_texture.sample(texture_sampler, input.texture_position);
 }
 
+// Clears the area so that native views placed below the window's view show through.
+fragment float4 surface_clear_fragment(SurfaceFragmentInput input [[stage_in]]) {
+  return float4(0.0, 0.0, 0.0, 0.0);
+}
+
 float4 hsla_to_rgba(Hsla hsla) {
   float h = hsla.h * 6.0; // Now, it's an angle but scaled in [0, 6) range
   float s = hsla.s;

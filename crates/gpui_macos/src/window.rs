@@ -28,11 +28,11 @@ use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
     ExternalPaths, FileDropEvent, ForegroundExecutor, KeyDownEvent, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, Task,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind,
-    WindowParams, point, px, size,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    NativeViewHole, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size,
+    SystemWindowTab, Task, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowKind, WindowParams, point, px, size,
 };
 #[cfg(any(test, feature = "test-support"))]
 use image::RgbaImage;
@@ -215,6 +215,11 @@ unsafe fn build_classes() {
             decl.add_method(
                 sel!(flagsChanged:),
                 handle_view_event as extern "C" fn(&Object, Sel, id),
+            );
+
+            decl.add_method(
+                sel!(hitTest:),
+                hit_test as extern "C" fn(&Object, Sel, NSPoint) -> id,
             );
 
             decl.add_method(
@@ -686,6 +691,7 @@ struct MacWindowState {
     last_key_equivalent: Option<KeyDownEvent>,
     last_left_mouse_down_event: Option<Retained<Objc2Object>>,
     synthetic_drag_counter: usize,
+    native_view_holes: Vec<NativeViewHole>,
     traffic_light_position: Option<Point<Pixels>>,
     traffic_light_frames: Option<TrafficLightFrames>,
     pre_fullscreen_traffic_light_frames: Option<TrafficLightFrames>,
@@ -1133,6 +1139,7 @@ impl MacWindow {
                 last_key_equivalent: None,
                 last_left_mouse_down_event: None,
                 synthetic_drag_counter: 0,
+                native_view_holes: Vec::new(),
                 traffic_light_position: titlebar
                     .as_ref()
                     .and_then(|titlebar| titlebar.traffic_light_position),
@@ -2164,6 +2171,10 @@ impl PlatformWindow for MacWindow {
     fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
     }
 
+    fn set_native_view_holes(&self, holes: Vec<NativeViewHole>) {
+        self.0.lock().native_view_holes = holes;
+    }
+
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
         self.0.lock().appearance_changed_callback = Some(callback);
     }
@@ -2889,7 +2900,56 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
     }
 }
 
+/// Lets mouse events through to native views placed below this view where GPUI painted a hole
+/// for them and nothing covers it.
+extern "C" fn hit_test(this: &Object, _: Sel, point: NSPoint) -> id {
+    let passes_through = unsafe {
+        let window_state = get_window_state(this);
+        // AppKit can hit-test while GPUI holds the lock; GPUI then keeps the event.
+        window_state.try_lock().is_some_and(|lock| {
+            !lock.native_view_holes.is_empty() && {
+                let superview: id = msg_send![this, superview];
+                let local: NSPoint = msg_send![this, convertPoint: point fromView: superview];
+                let height = NSView::bounds(this as *const Object as id).size.height;
+                let position = gpui::point(px(local.x as f32), px((height - local.y) as f32));
+                lock.native_view_holes
+                    .iter()
+                    .any(|hole| hole.passes_through(position))
+            }
+        })
+    };
+    if passes_through {
+        return nil;
+    }
+    unsafe { msg_send![super(this, class!(NSView)), hitTest: point] }
+}
+
+/// A native view in a hole, such as a web view, becomes first responder when clicked. Clicking
+/// GPUI content takes the keyboard back, since this view doesn't accept first responder on clicks.
+unsafe fn reclaim_first_responder(this: &Object, native_event: id) {
+    unsafe {
+        let is_mouse_down = matches!(
+            native_event.eventType(),
+            NSEventType::NSLeftMouseDown
+                | NSEventType::NSRightMouseDown
+                | NSEventType::NSOtherMouseDown
+        );
+        if !is_mouse_down {
+            return;
+        }
+        let window: id = msg_send![this, window];
+        if window == nil {
+            return;
+        }
+        let first_responder: id = msg_send![window, firstResponder];
+        if first_responder != this as *const Object as id {
+            let _: BOOL = msg_send![window, makeFirstResponder: this];
+        }
+    }
+}
+
 extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
+    unsafe { reclaim_first_responder(this, native_event) };
     let window_state = unsafe { get_window_state(this) };
     let weak_window_state = Arc::downgrade(&window_state);
     let mut lock = window_state.as_ref().lock();

@@ -922,8 +922,18 @@ pub struct PaintSurface {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
+    /// `None` clears the area to transparent, showing the native views placed below the window's
+    /// GPUI view there. See [`crate::Window::paint_native_view_hole`].
     #[cfg(target_os = "macos")]
-    pub image_buffer: core_video::pixel_buffer::CVPixelBuffer,
+    pub image_buffer: Option<core_video::pixel_buffer::CVPixelBuffer>,
+}
+
+impl PaintSurface {
+    /// Whether this surface clears its area instead of drawing an image.
+    #[cfg(target_os = "macos")]
+    pub fn is_hole(&self) -> bool {
+        self.image_buffer.is_none()
+    }
 }
 
 impl From<PaintSurface> for Primitive {

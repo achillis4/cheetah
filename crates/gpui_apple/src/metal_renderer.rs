@@ -172,6 +172,7 @@ pub struct MetalRenderer {
     polychrome_sprites_pipeline_state: metal::RenderPipelineState,
     surfaces_pipeline_state: metal::RenderPipelineState,
     bgra_surfaces_pipeline_state: metal::RenderPipelineState,
+    clear_surfaces_pipeline_state: metal::RenderPipelineState,
     unit_vertices: metal::Buffer,
     #[allow(clippy::arc_with_non_send_sync)]
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
@@ -419,6 +420,14 @@ impl MetalRenderer {
             "surface_bgra_fragment",
             MTLPixelFormat::BGRA8Unorm,
         );
+        let clear_surfaces_pipeline_state = build_pipeline_state_no_blend(
+            &device,
+            &library,
+            "clear_surfaces",
+            "surface_vertex",
+            "surface_clear_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        );
 
         let command_queue = device.new_command_queue();
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), is_apple_gpu));
@@ -449,6 +458,7 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             bgra_surfaces_pipeline_state,
+            clear_surfaces_pipeline_state,
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
@@ -579,6 +589,11 @@ impl MetalRenderer {
             (viewport_size.height.ceil() as i32).into(),
         );
         allow_reading_drawables_for_blur(&layer, scene);
+        // Holes only show what is below the window's view if the layer has an alpha channel.
+        let opaque = self.opaque && !scene.surfaces.iter().any(PaintSurface::is_hole);
+        if layer.is_opaque() != opaque {
+            layer.set_opaque(opaque);
+        }
         let drawable = if let Some(drawable) = layer.next_drawable() {
             drawable
         } else {
@@ -780,7 +795,11 @@ impl MetalRenderer {
     ) -> Result<metal::CommandBuffer> {
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue.new_command_buffer();
-        let alpha = if self.opaque { 1. } else { 0. };
+        let alpha = if self.opaque && !scene.surfaces.iter().any(PaintSurface::is_hole) {
+            1.
+        } else {
+            0.
+        };
 
         self.release_unused_scratch_textures(scene, viewport_size);
 
@@ -1627,9 +1646,20 @@ impl MetalRenderer {
         );
 
         for (index, surface) in surfaces.iter().enumerate() {
+            let Some(image_buffer) = &surface.image_buffer else {
+                command_encoder.set_render_pipeline_state(&self.clear_surfaces_pipeline_state);
+                command_encoder.draw_primitives_instanced_base_instance(
+                    metal::MTLPrimitiveType::Triangle,
+                    0,
+                    6,
+                    1,
+                    (first_surface + index) as u64,
+                );
+                continue;
+            };
             let texture_size = size(
-                DevicePixels::from(surface.image_buffer.get_width() as i32),
-                DevicePixels::from(surface.image_buffer.get_height() as i32),
+                DevicePixels::from(image_buffer.get_width() as i32),
+                DevicePixels::from(image_buffer.get_height() as i32),
             );
 
             command_encoder.set_vertex_bytes(
@@ -1638,28 +1668,28 @@ impl MetalRenderer {
                 &texture_size as *const Size<DevicePixels> as *const _,
             );
 
-            let pixel_format = surface.image_buffer.get_pixel_format();
+            let pixel_format = image_buffer.get_pixel_format();
             // The textures must outlive the draw call that samples them.
             let _textures = if pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
                 let y_texture = self
                     .core_video_texture_cache
                     .create_texture_from_image(
-                        surface.image_buffer.as_concrete_TypeRef(),
+                        image_buffer.as_concrete_TypeRef(),
                         None,
                         MTLPixelFormat::R8Unorm,
-                        surface.image_buffer.get_width_of_plane(0),
-                        surface.image_buffer.get_height_of_plane(0),
+                        image_buffer.get_width_of_plane(0),
+                        image_buffer.get_height_of_plane(0),
                         0,
                     )
                     .unwrap();
                 let cb_cr_texture = self
                     .core_video_texture_cache
                     .create_texture_from_image(
-                        surface.image_buffer.as_concrete_TypeRef(),
+                        image_buffer.as_concrete_TypeRef(),
                         None,
                         MTLPixelFormat::RG8Unorm,
-                        surface.image_buffer.get_width_of_plane(1),
-                        surface.image_buffer.get_height_of_plane(1),
+                        image_buffer.get_width_of_plane(1),
+                        image_buffer.get_height_of_plane(1),
                         1,
                     )
                     .unwrap();
@@ -1678,11 +1708,11 @@ impl MetalRenderer {
                 [Some(y_texture), Some(cb_cr_texture)]
             } else if pixel_format == kCVPixelFormatType_32BGRA {
                 let Ok(bgra_texture) = self.core_video_texture_cache.create_texture_from_image(
-                    surface.image_buffer.as_concrete_TypeRef(),
+                    image_buffer.as_concrete_TypeRef(),
                     None,
                     MTLPixelFormat::BGRA8Unorm,
-                    surface.image_buffer.get_width(),
-                    surface.image_buffer.get_height(),
+                    image_buffer.get_width(),
+                    image_buffer.get_height(),
                     0,
                 ) else {
                     log::error!("could not create a texture for a BGRA surface");
