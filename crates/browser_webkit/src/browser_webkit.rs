@@ -209,6 +209,9 @@ mod macos {
         }
 
         fn set_visible(&mut self, visible: bool) {
+            if !visible {
+                self.give_up_keyboard_focus();
+            }
             self.webview.setHidden(!visible);
         }
 
@@ -219,8 +222,28 @@ mod macos {
         }
     }
 
+    impl WebKitEngine {
+        /// AppKit keeps sending keys to a hidden or removed view that is first responder, so the
+        /// page hands the keyboard back to GPUI's view, which then routes it to the focused item.
+        fn give_up_keyboard_focus(&self) {
+            let (Some(window), Some(superview)) =
+                (self.webview.window(), unsafe { self.webview.superview() })
+            else {
+                return;
+            };
+            let page_has_focus = window
+                .firstResponder()
+                .and_then(|responder| responder.downcast::<NSView>().ok())
+                .is_some_and(|view| view.isDescendantOf(&self.webview));
+            if page_has_focus {
+                window.makeFirstResponder(Some(&superview));
+            }
+        }
+    }
+
     impl Drop for WebKitEngine {
         fn drop(&mut self) {
+            self.give_up_keyboard_focus();
             self.webview.removeFromSuperview();
         }
     }
