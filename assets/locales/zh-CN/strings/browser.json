@@ -1,4 +1,7 @@
 {
+  "Add Console Logs to Chat": "将控制台日志添加到聊天",
+  "Add Element to Chat": "将元素添加到聊天",
+  "Add Screenshot to Chat": "将截图添加到聊天",
   "An agent is using this page, in storage apart from your logins.": "智能体正在使用此页面，其存储与你的登录信息分开。",
   "Reload When Files Change": "文件更改时重新加载",
   "Stop the agent from using this page.": "让智能体停止使用此页面。",

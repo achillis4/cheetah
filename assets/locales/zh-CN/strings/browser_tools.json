@@ -1,6 +1,11 @@
 {
   "Allow": "允许",
+  "Computed style: {styles}": "计算样式：{styles}",
+  "Console messages from {url}:": "来自 {url} 的控制台消息：",
   "Deny": "拒绝",
+  "Element `{selector}` from {url}:": "来自 {url} 的元素 `{selector}`：",
   "It opens in a tab of its own, with storage apart from your logins.": "它会在单独的标签页中打开，其存储与你的登录信息分开。",
-  "Let the agent open {host}?": "允许智能体打开 {host} 吗？"
+  "Let the agent open {host}?": "允许智能体打开 {host} 吗？",
+  "No new console messages from {url}.": "{url} 没有新的控制台消息。",
+  "Open a chat first.": "请先打开一个聊天。"
 }

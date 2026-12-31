@@ -5,6 +5,7 @@
 //! server listens on, in a folder only the user can open. The token names the chat, so that
 //! tool calls act on the window and tabs of that chat.
 
+mod chat_actions;
 pub mod mcp;
 mod tools;
 
@@ -29,6 +30,7 @@ then act on those numbers.";
 
 /// Starts the browser tools, and offers them to agents while the built-in browser is on.
 pub fn init(cx: &mut App) {
+    chat_actions::init(cx);
     if let Err(error) = ToolServer::start(Rc::new(tools::BrowserTools::new()), cx) {
         log::error!("could not start the browser tools: {error:#}");
         return;

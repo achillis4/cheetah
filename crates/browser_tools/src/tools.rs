@@ -15,7 +15,8 @@ use workspace::{Pane, SaveIntent, Workspace};
 
 const PAGE_TOOLS: &str = include_str!("page_tools.js");
 const CONSOLE_RECORDER: &str = include_str!("console.js");
-const CONSOLE_READER: &str = "return window[Symbol.for(\"cheetah.console\")]?.take() ?? null;";
+pub(crate) const CONSOLE_READER: &str =
+    "return window[Symbol.for(\"cheetah.console\")]?.take() ?? null;";
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(40);
 
@@ -366,22 +367,7 @@ async fn run(state: Rc<RefCell<State>>, call: ToolCall, mut cx: AsyncApp) -> Too
                             "This page keeps no console messages: it was open before it was the agent's. Reload it to start.",
                         ));
                     }
-                    let mut lines = value["entries"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(|entry| {
-                            format!(
-                                "[{}] {}",
-                                entry["level"].as_str().unwrap_or("log"),
-                                entry["text"].as_str().unwrap_or_default()
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    if let Some(dropped) = value["dropped"].as_u64().filter(|dropped| *dropped > 0)
-                    {
-                        lines.insert(0, format!("({dropped} older messages were dropped.)"));
-                    }
+                    let lines = console_lines(&value);
                     if lines.is_empty() {
                         Ok(text("No new console messages."))
                     } else {
@@ -692,6 +678,26 @@ async fn run_script(
         return Err(error.to_string());
     }
     Ok(value.get("ok").cloned().unwrap_or(Value::Null))
+}
+
+/// The messages that `CONSOLE_READER` took, one per line.
+pub(crate) fn console_lines(taken: &Value) -> Vec<String> {
+    let mut lines = taken["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            format!(
+                "[{}] {}",
+                entry["level"].as_str().unwrap_or("log"),
+                entry["text"].as_str().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>();
+    if let Some(dropped) = taken["dropped"].as_u64().filter(|dropped| *dropped > 0) {
+        lines.insert(0, format!("({dropped} older messages were dropped.)"));
+    }
+    lines
 }
 
 async fn with_timeout(result: browser::ScriptResult, cx: &mut AsyncApp) -> Result<Value, String> {

@@ -1,4 +1,16 @@
 {
+  "browser::AddConsoleLogsToChat": {
+    "name": "将控制台日志添加到聊天",
+    "description": "将智能体页面记录的控制台消息添加到聊天。"
+  },
+  "browser::AddElementToChat": {
+    "name": "将元素添加到聊天",
+    "description": "让你选择页面中的一个元素，并将其标记添加到聊天。"
+  },
+  "browser::AddScreenshotToChat": {
+    "name": "将截图添加到聊天",
+    "description": "将页面截图附加到聊天。"
+  },
   "browser::ToggleAutoReload": {
     "name": "切换自动重新加载",
     "description": "为此标签页开启或关闭文件更改时重新加载页面。"

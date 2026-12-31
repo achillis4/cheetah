@@ -102,8 +102,25 @@ actions!(
         ResetZoom,
         /// Opens or closes the developer tools for the page.
         ToggleDevTools,
+        /// Attaches a screenshot of the page to the chat.
+        AddScreenshotToChat,
+        /// Lets you pick an element of the page, and adds its markup to the chat.
+        AddElementToChat,
+        /// Adds the console messages an agent's page has logged to the chat.
+        AddConsoleLogsToChat,
     ]
 );
+
+/// Marks that something handles the actions that add a page to a chat, so that the page menu
+/// offers them.
+struct ChatActions;
+
+impl Global for ChatActions {}
+
+/// Offers the actions that add a page to a chat, which the caller handles.
+pub fn enable_chat_actions(cx: &mut App) {
+    cx.set_global(ChatActions);
+}
 
 /// The zoom levels the zoom actions step through, as Chrome's.
 const ZOOM_LEVELS: [f32; 17] = [
@@ -2473,6 +2490,7 @@ impl BrowserView {
     fn render_menu(&self) -> impl IntoElement {
         let focus_handle = self.focus_handle.clone();
         let auto_reload = self.auto_reload.is_some();
+        let agent_page = self.agent.is_some();
         PopoverMenu::new("browser-menu")
             .trigger(
                 IconButton::new("browser-menu-button", IconName::Ellipsis)
@@ -2480,6 +2498,7 @@ impl BrowserView {
             )
             .menu(move |window, cx| {
                 let focus_handle = focus_handle.clone();
+                let chat_actions = cx.has_global::<ChatActions>();
                 Some(ContextMenu::build(window, cx, |menu, _, _| {
                     menu.context(focus_handle)
                         .action(t!("Hard Reload"), Box::new(HardReload))
@@ -2494,6 +2513,17 @@ impl BrowserView {
                             Some(Box::new(ToggleAutoReload)),
                             |window, cx| window.dispatch_action(Box::new(ToggleAutoReload), cx),
                         )
+                        .when(chat_actions, |menu| {
+                            menu.separator()
+                                .action(t!("Add Screenshot to Chat"), Box::new(AddScreenshotToChat))
+                                .action(t!("Add Element to Chat"), Box::new(AddElementToChat))
+                                .when(agent_page, |menu| {
+                                    menu.action(
+                                        t!("Add Console Logs to Chat"),
+                                        Box::new(AddConsoleLogsToChat),
+                                    )
+                                })
+                        })
                         .separator()
                         .action(t!("Zoom In"), Box::new(ZoomIn))
                         .action(t!("Zoom Out"), Box::new(ZoomOut))
