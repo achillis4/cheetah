@@ -1977,8 +1977,14 @@ impl BrowserView {
             }
             BrowserEvent::UrlChanged(url) => {
                 let url = self.shown_address(url);
-                // Comments are on elements of the page that was shown.
-                if url != self.url.as_ref() {
+                // Comments are on elements of the page they were made on. A page that changes
+                // its address without loading, as single-page apps do, counts as another page.
+                if self
+                    .element_comments
+                    .url
+                    .as_ref()
+                    .is_some_and(|commented| *commented != url)
+                {
                     self.clear_element_comments(cx);
                 }
                 if !same_origin(&self.url, &url) {
@@ -1999,6 +2005,8 @@ impl BrowserView {
                 if loading {
                     self.progress = 0.;
                     self.load_error = None;
+                    // A new document has none of the elements that were commented on.
+                    self.clear_element_comments(cx);
                 } else {
                     if self.find_bar.is_some() {
                         self.find(false, true, cx);
@@ -6316,6 +6324,25 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         view.read_with(cx, |view, _| assert!(view.element_comments().is_empty()));
+
+        // A page loading again, at the same address, has new elements too.
+        log.borrow_mut()
+            .script_results
+            .extend([element("#buy", 30.)]);
+        cx.dispatch_action(CommentOnElements);
+        cx.run_until_parked();
+        cx.simulate_input("Gone on reload");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.element_comments().len(), 1));
+        events
+            .unbounded_send(BrowserEvent::LoadingChanged(true))
+            .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.element_comments().is_empty());
+            assert!(!view.is_commenting());
+        });
     }
 
     #[gpui::test]

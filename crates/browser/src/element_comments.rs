@@ -18,6 +18,8 @@ use crate::{BrowserView, CommentOnElements};
 /// where it is in the viewport.
 pub const ELEMENT_PICKER: &str = include_str!("element_picker.js");
 
+const PIN_SIZE: Pixels = px(20.);
+
 const ELEMENT_TRACKER: &str = include_str!("element_tracker.js");
 
 const STOP_PICKING: &str = r#"dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); return null;"#;
@@ -48,6 +50,8 @@ pub(crate) struct ElementComments {
     tracking: Option<Task<()>>,
     hovered: Option<usize>,
     next_number: usize,
+    /// The address of the page the comments are on.
+    pub(crate) url: Option<String>,
 }
 
 impl ElementComments {
@@ -92,6 +96,10 @@ impl BrowserView {
         let Some(picked) = self.evaluate_isolated(ELEMENT_PICKER) else {
             return;
         };
+        let comments = &mut self.element_comments;
+        if comments.comments.is_empty() && comments.draft.is_none() {
+            comments.url = Some(self.url.to_string());
+        }
         self.focus_handle.focus(window, cx);
         self.element_comments.picking = Some(cx.spawn_in(window, async move |this, cx| {
             let picked = picked.await;
@@ -267,6 +275,10 @@ impl BrowserView {
                 if !content.contains(&position) {
                     continue;
                 }
+                // Centered on the element's corner, so that it doesn't hide what the element
+                // starts with.
+                let position =
+                    (position - point(PIN_SIZE / 2., PIN_SIZE / 2.)).max(&content.origin);
                 elements.push(self.render_pin(comment, position, cx));
             }
         }
@@ -315,7 +327,7 @@ impl BrowserView {
                     }))
                     .child(
                         div()
-                            .size(px(20.))
+                            .size(PIN_SIZE)
                             .rounded_full()
                             .bg(accent)
                             .flex()
