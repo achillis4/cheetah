@@ -22,11 +22,15 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow};
 use browser::{
-    BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, Download, DownloadState,
-    EngineChannels, FileRequest, PageEdit, PageMenu, ScriptDialog, ScriptDialogKind, ZoomChange,
+    BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, BrowserRequest, Download,
+    DownloadState, EngineChannels, FileRequest, PageEdit, PageMenu, PermissionKind, ScriptDialog,
+    ScriptDialogKind, ZoomChange,
 };
 use futures::{
-    AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, StreamExt as _, channel::mpsc,
+    AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, FutureExt as _, StreamExt as _,
+    channel::{mpsc, oneshot},
+    select_biased,
+    stream::FuturesUnordered,
 };
 use gpui::{
     App, AppContext as _, Bounds, CursorStyle, MouseButton, NavigationDirection, Pixels, Point,
@@ -116,6 +120,10 @@ enum HostCommand {
         x: i32,
         y: i32,
     },
+    AnswerPermission {
+        id: u64,
+        answer: HostPermissionAnswer,
+    },
     /// The selection is in UTF-16 units.
     ComposeText {
         text: String,
@@ -141,6 +149,35 @@ enum HostCommand {
     AddToDictionary {
         word: String,
     },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HostPermissionAnswer {
+    Allow,
+    Block,
+    Dismiss,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HostPermission {
+    Camera,
+    Microphone,
+    Clipboard,
+}
+
+/// `None` for a combination that Chromium doesn't ask for.
+fn permission_kind(permissions: &[HostPermission]) -> Option<PermissionKind> {
+    match permissions {
+        [HostPermission::Camera] => Some(PermissionKind::Camera),
+        [HostPermission::Microphone] => Some(PermissionKind::Microphone),
+        [HostPermission::Camera, HostPermission::Microphone] => {
+            Some(PermissionKind::CameraAndMicrophone)
+        }
+        [HostPermission::Clipboard] => Some(PermissionKind::Clipboard),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -253,6 +290,11 @@ enum HostEvent {
         percent: u32,
     },
     Closed,
+    Permission {
+        id: u64,
+        url: String,
+        permissions: Vec<HostPermission>,
+    },
     /// Where the text being composed starts, in logical pixels.
     CompositionBounds {
         x: i32,
@@ -294,6 +336,16 @@ struct TabChannel {
     latest_frame: LatestFrame,
 }
 
+/// A page's request, on its way to the main thread.
+struct PermissionQuestion {
+    tab: u64,
+    origin: String,
+    kind: PermissionKind,
+    answer: oneshot::Sender<bool>,
+}
+
+/// Only the main thread can use these.
+type TabRequests = Rc<RefCell<HashMap<u64, mpsc::UnboundedSender<BrowserRequest>>>>;
 type LatestFrame = Arc<Mutex<Option<SurfaceFrame>>>;
 type Tabs = Arc<Mutex<HashMap<u64, TabChannel>>>;
 
@@ -331,7 +383,8 @@ struct Host {
     commands: mpsc::UnboundedSender<Outgoing>,
     tabs: Tabs,
     running: Arc<AtomicBool>,
-    _tasks: [Task<()>; 2],
+    requests: TabRequests,
+    _tasks: [Task<()>; 3],
 }
 
 impl Host {
@@ -367,19 +420,39 @@ impl Host {
 
         let tabs = Tabs::default();
         let running = Arc::new(AtomicBool::new(true));
+        let (questions, mut asked) = mpsc::unbounded::<PermissionQuestion>();
         let read_task = cx.background_spawn(read_events(
             child.id(),
             smol::io::BufReader::new(stdout),
             tabs.clone(),
             running.clone(),
+            commands.clone(),
+            questions,
         ));
+        let requests = TabRequests::default();
+        let ask_task = cx.spawn({
+            let requests = requests.clone();
+            async move |_| {
+                while let Some(question) = asked.next().await {
+                    if let Some(requests) = requests.borrow().get(&question.tab) {
+                        let request = BrowserRequest::Permission {
+                            origin: question.origin,
+                            kind: question.kind,
+                            done: question.answer,
+                        };
+                        requests.unbounded_send(request).ok();
+                    }
+                }
+            }
+        });
 
         Ok(Self {
             _child: child,
             commands,
             tabs,
             running,
-            _tasks: [write_task, read_task],
+            requests,
+            _tasks: [write_task, read_task, ask_task],
         })
     }
 
@@ -447,11 +520,27 @@ async fn read_events(
     stdout: impl AsyncBufRead + Unpin,
     tabs: Tabs,
     running: Arc<AtomicBool>,
+    commands: mpsc::UnboundedSender<Outgoing>,
+    questions: mpsc::UnboundedSender<PermissionQuestion>,
 ) {
     let mut stop_reason = String::from("The Chromium process stopped.");
     let mut lines = stdout.lines();
-    while let Some(line) = lines.next().await {
-        let Ok(line) = line else { break };
+    let mut answers = FuturesUnordered::new();
+    loop {
+        let line = select_biased! {
+            (tab, id, answer) = answers.select_next_some() => {
+                let answer = match answer {
+                    Ok(true) => HostPermissionAnswer::Allow,
+                    Ok(false) => HostPermissionAnswer::Block,
+                    Err(oneshot::Canceled) => HostPermissionAnswer::Dismiss,
+                };
+                let command = HostCommand::AnswerPermission { id, answer };
+                commands.unbounded_send(Outgoing { tab, command }).ok();
+                continue;
+            }
+            line = lines.next().fuse() => line,
+        };
+        let Some(Ok(line)) = line else { break };
         let Incoming { tab, event } = match serde_json::from_str::<Incoming>(&line) {
             Ok(incoming) => incoming,
             Err(error) => {
@@ -492,6 +581,25 @@ async fn read_events(
             }),
             HostEvent::DialogClosed => BrowserEvent::DialogClosed,
             HostEvent::Closed => BrowserEvent::Closed,
+            HostEvent::Permission {
+                id,
+                url,
+                permissions,
+            } => {
+                let (answer, answered) = oneshot::channel();
+                if let Some(kind) = permission_kind(&permissions) {
+                    let question = PermissionQuestion {
+                        tab,
+                        origin: url.trim_end_matches('/').to_string(),
+                        kind,
+                        answer,
+                    };
+                    questions.unbounded_send(question).ok();
+                }
+                // Dropping `answer` answers as well, or the page would wait forever.
+                answers.push(answered.map(move |answer| (tab, id, answer)));
+                continue;
+            }
             HostEvent::CompositionBounds {
                 x,
                 y,
@@ -633,7 +741,7 @@ impl BrowserEngineProvider for ChromiumProvider {
         _: &mut Window,
         cx: &mut App,
     ) -> Result<Box<dyn BrowserEngine>> {
-        let engine = ChromiumEngine::new(self.host(cx)?, channels.events);
+        let engine = ChromiumEngine::new(self.host(cx)?, channels);
         engine.send(HostCommand::Create);
         Ok(Box::new(engine))
     }
@@ -647,15 +755,16 @@ struct ChromiumEngine {
 
 impl ChromiumEngine {
     /// The host has no page for it yet.
-    fn new(host: Rc<Host>, events: mpsc::UnboundedSender<BrowserEvent>) -> Self {
+    fn new(host: Rc<Host>, channels: EngineChannels) -> Self {
         static NEXT_TAB: AtomicU64 = AtomicU64::new(1);
         let tab = NEXT_TAB.fetch_add(1, Ordering::Relaxed);
         let latest_frame = Arc::new(Mutex::new(None));
+        host.requests.borrow_mut().insert(tab, channels.requests);
         if let Ok(mut tabs) = host.tabs.lock() {
             tabs.insert(
                 tab,
                 TabChannel {
-                    events,
+                    events: channels.events,
                     surface_id: SurfaceId::new(),
                     latest_frame: latest_frame.clone(),
                 },
@@ -778,7 +887,7 @@ impl BrowserEngine for ChromiumEngine {
         inspect_at: Option<Point<Pixels>>,
         channels: EngineChannels,
     ) -> Option<Box<dyn BrowserEngine>> {
-        let tools = ChromiumEngine::new(self.host.clone(), channels.events);
+        let tools = ChromiumEngine::new(self.host.clone(), channels);
         self.send(HostCommand::OpenDevTools {
             tools: tools.tab,
             x: inspect_at.map(|position| f32::from(position.x) as i32),
@@ -904,6 +1013,7 @@ impl Drop for ChromiumEngine {
         if let Ok(mut tabs) = self.host.tabs.lock() {
             tabs.remove(&self.tab);
         }
+        self.host.requests.borrow_mut().remove(&self.tab);
         self.send(HostCommand::Close);
     }
 }
@@ -963,6 +1073,8 @@ mod tests {
             output.as_bytes(),
             tabs,
             Arc::new(AtomicBool::new(true)),
+            mpsc::unbounded().0,
+            mpsc::unbounded().0,
         ));
         let mut next = || received.try_recv().unwrap();
         assert_eq!(
@@ -971,6 +1083,75 @@ mod tests {
         );
         assert_eq!(next(), BrowserEvent::CursorChanged(CursorStyle::Arrow));
         assert_eq!(next(), BrowserEvent::TooltipChanged("More".into()));
+    }
+
+    #[test]
+    fn test_pages_ask_for_permissions() {
+        let (events, _) = mpsc::unbounded();
+        let (questions, mut asked) = mpsc::unbounded();
+        let (commands, mut sent) = mpsc::unbounded();
+        let tabs = Tabs::default();
+        tabs.lock().unwrap().insert(
+            1,
+            TabChannel {
+                events,
+                surface_id: SurfaceId::new(),
+                latest_frame: LatestFrame::default(),
+            },
+        );
+        let (mut output, input) = smol::net::unix::UnixStream::pair().unwrap();
+        smol::block_on(async {
+            let reading = read_events(
+                0,
+                smol::io::BufReader::new(input),
+                tabs,
+                Arc::new(AtomicBool::new(true)),
+                commands,
+                questions,
+            );
+            let answering = async {
+                for (id, permissions, expected, answer) in [
+                    (
+                        1,
+                        r#""camera","microphone""#,
+                        PermissionKind::CameraAndMicrophone,
+                        Some(true),
+                    ),
+                    (2, r#""clipboard""#, PermissionKind::Clipboard, Some(false)),
+                    (3, r#""camera""#, PermissionKind::Camera, None),
+                ] {
+                    let request = format!(
+                        r#"{{"tab":1,"type":"permission","id":{id},"url":"https://a.example/","permissions":[{permissions}]}}"#
+                    );
+                    output.write_all(request.as_bytes()).await.unwrap();
+                    output.write_all(b"\n").await.unwrap();
+                    let question = asked.next().await.unwrap();
+                    assert_eq!(
+                        (question.tab, question.origin.as_str()),
+                        (1, "https://a.example")
+                    );
+                    assert!(question.kind == expected);
+                    match answer {
+                        Some(answer) => question.answer.send(answer).unwrap(),
+                        None => drop(question.answer),
+                    }
+                    let command = sent.next().await.unwrap();
+                    let expected = match answer {
+                        Some(true) => "allow",
+                        Some(false) => "block",
+                        None => "dismiss",
+                    };
+                    assert_eq!(
+                        serde_json::to_value(&command).unwrap(),
+                        serde_json::json!({
+                            "tab": 1, "type": "answer_permission", "id": id, "answer": expected
+                        })
+                    );
+                }
+                drop(output);
+            };
+            futures::join!(reading, answering);
+        });
     }
 
     #[test]
@@ -987,7 +1168,14 @@ mod tests {
                 },
             );
             let running = Arc::new(AtomicBool::new(true));
-            smol::block_on(read_events(0, output.as_bytes(), tabs, running.clone()));
+            smol::block_on(read_events(
+                0,
+                output.as_bytes(),
+                tabs,
+                running.clone(),
+                mpsc::unbounded().0,
+                mpsc::unbounded().0,
+            ));
             assert!(!running.load(Ordering::Acquire));
             received.try_recv().unwrap()
         };

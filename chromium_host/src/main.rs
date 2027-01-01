@@ -19,7 +19,7 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::fs::{DirBuilderExt as _, FileExt as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -109,6 +109,10 @@ enum Command {
         forward: bool,
     },
     StopFinding,
+    AnswerPermission {
+        id: u64,
+        answer: PermissionAnswer,
+    },
     /// Shows the developer tools for this tab in a new one, `tools`. They select what is at a
     /// position, in logical pixels.
     OpenDevTools {
@@ -147,6 +151,22 @@ enum Command {
         word: String,
     },
     Quit,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PermissionAnswer {
+    Allow,
+    Block,
+    Dismiss,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Permission {
+    Camera,
+    Microphone,
+    Clipboard,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -240,6 +260,11 @@ enum Event {
     },
     /// The page these developer tools were for is gone.
     Closed,
+    Permission {
+        id: u64,
+        url: String,
+        permissions: Vec<Permission>,
+    },
     /// Where the text being composed starts, in logical pixels.
     CompositionBounds {
         x: i32,
@@ -543,6 +568,7 @@ struct Tab {
     file_dialog: RefCell<Option<FileDialogCallback>>,
     zoom_percent: Cell<u32>,
     dev_tools: RefCell<Option<DevTools>>,
+    permission_requests: RefCell<HashMap<u64, PermissionRequest>>,
     /// What a new search looks for, until its first match is selected.
     new_search: RefCell<Option<CefString>>,
     /// Those in progress.
@@ -563,6 +589,7 @@ impl Default for Tab {
             file_dialog: RefCell::default(),
             zoom_percent: Cell::new(100),
             dev_tools: RefCell::default(),
+            permission_requests: RefCell::default(),
             new_search: RefCell::default(),
             downloads: RefCell::default(),
         }
@@ -983,6 +1010,15 @@ fn handle(id: u64, command: Command) {
         Command::FinishComposing => {
             if let Some(host) = host {
                 host.ime_finish_composing_text(0);
+            }
+        }
+        Command::AnswerPermission {
+            id: request,
+            answer,
+        } => {
+            let request = state.permission_requests.borrow_mut().remove(&request);
+            if let Some(request) = request {
+                request.answer(id, answer);
             }
         }
         Command::OpenDevTools { tools, x, y } => {
@@ -1450,6 +1486,10 @@ wrap_client! {
             Some(HostContextMenuHandler::new(self.tab))
         }
 
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(HostPermissionHandler::new(self.tab))
+        }
+
         fn find_handler(&self) -> Option<FindHandler> {
             Some(HostFindHandler::new(self.tab))
         }
@@ -1844,6 +1884,203 @@ wrap_dialog_handler! {
                 },
             );
             1
+        }
+    }
+}
+
+enum PermissionRequest {
+    /// Chromium asks again each time.
+    Media {
+        requested: u32,
+        callback: MediaAccessCallback,
+    },
+    /// Chromium remembers the answer in its profile, unless it is made to forget it.
+    Prompt {
+        prompt_id: u64,
+        origin: String,
+        callback: PermissionPromptCallback,
+    },
+}
+
+impl PermissionRequest {
+    fn answer(self, tab: u64, answer: PermissionAnswer) {
+        match (self, answer) {
+            (
+                Self::Media {
+                    requested,
+                    callback,
+                },
+                PermissionAnswer::Allow,
+            ) => callback.cont(requested),
+            (Self::Media { callback, .. }, _) => callback.cancel(),
+            (
+                Self::Prompt {
+                    callback, origin, ..
+                },
+                answer,
+            ) => {
+                callback.cont(match answer {
+                    PermissionAnswer::Allow => PermissionRequestResult::ACCEPT,
+                    PermissionAnswer::Block => PermissionRequestResult::DENY,
+                    PermissionAnswer::Dismiss => PermissionRequestResult::DISMISS,
+                });
+                let mut task = ForgetClipboardAnswer::new(tab, origin);
+                post_delayed_task(ThreadId::UI, Some(&mut task), FORGET_ANSWER_DELAY_MS);
+            }
+        }
+    }
+}
+
+/// Chromium saves an answer shortly after it was given.
+const FORGET_ANSWER_DELAY_MS: i64 = 500;
+
+// Cheetah remembers the answers itself, and the user can take them back there.
+wrap_task! {
+    struct ForgetClipboardAnswer {
+        tab: u64,
+        origin: String,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let context = tab(self.tab)
+                .and_then(|state| state.browser.borrow().clone())
+                .and_then(|browser| browser.host())
+                .and_then(|host| host.request_context());
+            if let Some(context) = context {
+                let origin = CefString::from(self.origin.as_str());
+                context.set_content_setting(
+                    Some(&origin),
+                    Some(&origin),
+                    ContentSettingTypes::CLIPBOARD_READ_WRITE,
+                    ContentSettingValues::DEFAULT,
+                );
+            }
+        }
+    }
+}
+
+fn ask_for_permissions(
+    tab_id: u64,
+    origin: Option<&CefString>,
+    permissions: Vec<Permission>,
+    request: PermissionRequest,
+) -> bool {
+    static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
+    let (Some(state), Some(origin)) = (tab(tab_id), origin) else {
+        return false;
+    };
+    let id = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed);
+    state.permission_requests.borrow_mut().insert(id, request);
+    send(
+        tab_id,
+        &Event::Permission {
+            id,
+            url: origin.to_string(),
+            permissions,
+        },
+    );
+    true
+}
+
+/// The permissions a request is for, unless it also asks for something Cheetah doesn't offer.
+fn requested_permissions(requested: u32, known: &[(u32, Permission)]) -> Option<Vec<Permission>> {
+    let offered = known.iter().fold(0, |offered, (bit, _)| offered | bit);
+    (requested != 0 && requested & !offered == 0).then(|| {
+        known
+            .iter()
+            .filter(|(bit, _)| requested & bit != 0)
+            .map(|(_, permission)| *permission)
+            .collect()
+    })
+}
+
+wrap_permission_handler! {
+    struct HostPermissionHandler {
+        tab: u64,
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> ::std::os::raw::c_int {
+            let permissions = requested_permissions(
+                requested,
+                &[
+                    (
+                        MediaAccessPermissionTypes::DEVICE_VIDEO_CAPTURE.get_raw(),
+                        Permission::Camera,
+                    ),
+                    (
+                        MediaAccessPermissionTypes::DEVICE_AUDIO_CAPTURE.get_raw(),
+                        Permission::Microphone,
+                    ),
+                ],
+            );
+            let (Some(permissions), Some(callback)) = (permissions, callback) else {
+                return 0;
+            };
+            let request = PermissionRequest::Media {
+                requested,
+                callback: callback.clone(),
+            };
+            ask_for_permissions(self.tab, requesting_origin, permissions, request) as _
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> ::std::os::raw::c_int {
+            let permissions = requested_permissions(
+                requested,
+                // Chromium would ask Google where the user is, which takes a key that Cheetah
+                // doesn't have, so there is no use in asking about the location.
+                &[(
+                    PermissionRequestTypes::CLIPBOARD.get_raw(),
+                    Permission::Clipboard,
+                )],
+            );
+            let Some(callback) = callback else {
+                return 0;
+            };
+            let Some(permissions) = permissions else {
+                // The page would wait forever for a question that nobody sees.
+                callback.cont(PermissionRequestResult::DISMISS);
+                return 1;
+            };
+            let request = PermissionRequest::Prompt {
+                prompt_id,
+                origin: requesting_origin.map(|origin| origin.to_string()).unwrap_or_default(),
+                callback: callback.clone(),
+            };
+            ask_for_permissions(self.tab, requesting_origin, permissions, request) as _
+        }
+
+        fn on_dismiss_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            dismissed: u64,
+            _result: PermissionRequestResult,
+        ) {
+            let Some(state) = tab(self.tab) else {
+                return;
+            };
+            let id = state.permission_requests.borrow().iter().find_map(|(id, request)| {
+                matches!(request, PermissionRequest::Prompt { prompt_id, .. } if *prompt_id == dismissed)
+                    .then_some(*id)
+            });
+            if let Some(id) = id {
+                state.permission_requests.borrow_mut().remove(&id);
+            }
         }
     }
 }
@@ -2446,6 +2683,21 @@ mod tests {
         assert_eq!(path("LICENSE", &["LICENSE"]), "/d/LICENSE (1)");
         assert_eq!(path("../../etc/passwd", &[]), "/d/passwd");
         assert_eq!(path("", &[]), "/d/download");
+    }
+
+    #[test]
+    fn test_requested_permissions() {
+        let known = [(1, Permission::Microphone), (2, Permission::Camera)];
+        assert_eq!(
+            requested_permissions(3, &known),
+            Some(vec![Permission::Microphone, Permission::Camera])
+        );
+        assert_eq!(
+            requested_permissions(2, &known),
+            Some(vec![Permission::Camera])
+        );
+        assert_eq!(requested_permissions(6, &known), None);
+        assert_eq!(requested_permissions(0, &known), None);
     }
 
     #[test]

@@ -19,6 +19,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Browse the web in a tab: turn on `browser.enabled`, then use `browser: open`. On macOS pages are shown by the system's WebKit (macOS 14 or later). On Linux they are shown by Chromium, which comes with Cheetah and adds about 330 MB. Sign-ins are kept until you delete the `browser` folder in `~/.local/share/cheetah`.
 - Use more of the web in the browser on Linux: pages can ask questions, take uploads and download files to your Downloads folder, and you can find text, zoom, open a menu with the right mouse button, and type with an input method. Links that ask for a new window open in a new tab.
 - Inspect web pages in the browser on Linux: `browser: toggle dev tools` (F12) or "Inspect" in the page's menu opens Chromium's developer tools beside the page.
+- Let pages in the browser on Linux use your camera, microphone and clipboard once you allow it.
 - Open links from files, terminals and previews in Cheetah's own browser: set `browser.open_links` to `"local"` for pages on this computer, or to `"always"`.
 - Keep browser tabs when a workspace reopens, with history (`browser: show history`), favorites (the star in the address bar, `browser: show favorites`) and address bar suggestions from both.
 - Reload pages opened from files when a file in their folder changes (`browser.auto_reload`), hard reload, zoom, and find text in pages, on macOS.

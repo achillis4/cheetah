@@ -393,6 +393,7 @@ pub enum PermissionKind {
     Camera,
     Microphone,
     CameraAndMicrophone,
+    Clipboard,
 }
 
 /// A page an engine created, with the streams of what it reports.
@@ -2388,6 +2389,9 @@ impl BrowserView {
                         "{origin} wants to use your camera and microphone",
                         origin = origin
                     ),
+                    PermissionKind::Clipboard => {
+                        t!("{origin} wants to read your clipboard", origin = origin)
+                    }
                 },
                 message: t!(
                     "Cheetah remembers your answer. “browser: manage site permissions” lists your answers, to forget them."

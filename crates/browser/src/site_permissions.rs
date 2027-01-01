@@ -38,6 +38,7 @@ impl PermissionKind {
             PermissionKind::Camera => "camera",
             PermissionKind::Microphone => "microphone",
             PermissionKind::CameraAndMicrophone => "camera_and_microphone",
+            PermissionKind::Clipboard => "clipboard",
         }
     }
 
@@ -46,6 +47,7 @@ impl PermissionKind {
             "camera" => Some(PermissionKind::Camera),
             "microphone" => Some(PermissionKind::Microphone),
             "camera_and_microphone" => Some(PermissionKind::CameraAndMicrophone),
+            "clipboard" => Some(PermissionKind::Clipboard),
             _ => None,
         }
     }
@@ -55,6 +57,7 @@ impl PermissionKind {
             PermissionKind::Camera => t!("Camera"),
             PermissionKind::Microphone => t!("Microphone"),
             PermissionKind::CameraAndMicrophone => t!("Camera and microphone"),
+            PermissionKind::Clipboard => t!("Clipboard"),
         }
     }
 }
