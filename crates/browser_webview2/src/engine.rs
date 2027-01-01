@@ -326,6 +326,13 @@ impl WebView2Engine {
         self.page.borrow().controller.clone()
     }
 
+    /// Runs `action` once GPUI's current update is over. Moving the keyboard focus sends GPUI's
+    /// window messages at once, whose input events it would drop during an update.
+    fn after_update(&self, action: impl FnOnce() + 'static) {
+        let executor = self.page.borrow().requests.executor.clone();
+        executor.spawn(async move { action() }).detach();
+    }
+
     fn with_webview(&self, action: impl FnOnce(&ICoreWebView2) -> windows_core::Result<()>) {
         if let Some(controller) = self.controller() {
             if let Err(error) = action(&controller.webview) {
@@ -1168,12 +1175,14 @@ impl BrowserEngine for WebView2Engine {
             self.page.borrow_mut().pending_focus = true;
             return;
         };
-        unsafe {
-            controller
-                .controller
-                .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
-        }
-        .log_webview2_error("focusing a page");
+        self.after_update(move || {
+            unsafe {
+                controller
+                    .controller
+                    .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+            }
+            .log_webview2_error("focusing a page");
+        });
     }
 
     fn cancel_download(&mut self, id: u32) {
@@ -1193,9 +1202,11 @@ impl BrowserEngine for WebView2Engine {
             page.window
         };
         // Keyboard focus goes back to GPUI's window, out of WebView2's own.
-        if let Err(error) = unsafe { SetFocus(Some(window)) } {
-            log::error!("WebView2, giving the keyboard back: {error}");
-        }
+        self.after_update(move || {
+            if let Err(error) = unsafe { SetFocus(Some(window)) } {
+                log::error!("WebView2, giving the keyboard back: {error}");
+            }
+        });
     }
 
     fn handle_input(&mut self, input: BrowserInput) {
