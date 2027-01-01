@@ -118,16 +118,22 @@ audio {{ width: min(600px, 90vw) }}
 </style>
 <{element} controls src="{source}" onerror="location.replace('#{UNPLAYABLE}')" onloadedmetadata="if (location.hash) location.replace('#')"></{element}>
 <script>
-// The arrow keys skip 5 seconds, wherever the focus is in the page. Captured, so that the
-// engine's own controls don't also move.
+// Space plays and pauses and the arrow keys skip 5 seconds, wherever the focus is in the page.
+// Captured, so that a focused control of the engine doesn't also act on the key.
 addEventListener("keydown", event => {{
-  const step = {{ ArrowLeft: -5, ArrowRight: 5 }}[event.key];
-  if (step === undefined || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
   const media = document.querySelector("{element}");
+  const step = {{ ArrowLeft: -5, ArrowRight: 5 }}[event.key];
+  if (event.key === " ") {{
+    if (media.paused) media.play(); else media.pause();
+  }} else if (step !== undefined) {{
+    const end = Number.isFinite(media.duration) ? media.duration : Infinity;
+    media.currentTime = Math.min(Math.max(media.currentTime + step, 0), end);
+  }} else {{
+    return;
+  }}
   event.preventDefault();
   event.stopPropagation();
-  const end = Number.isFinite(media.duration) ? media.duration : Infinity;
-  media.currentTime = Math.min(Math.max(media.currentTime + step, 0), end);
 }}, true);
 </script>
 "#

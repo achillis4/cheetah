@@ -821,6 +821,11 @@ mod macos {
             let Some(window) = self.webview.window() else {
                 return;
             };
+            // In WebKit's fullscreen window the page keeps the keyboard: GPUI's window blurs the
+            // view when that window becomes key, and its view isn't in that window to take keys.
+            if Some(&window) != self.parent.window().as_ref() {
+                return;
+            }
             if page_has_focus(&self.webview) {
                 window.makeFirstResponder(Some(&self.parent));
             }

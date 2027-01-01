@@ -6864,6 +6864,10 @@ mod tests {
             page.contains(r#"ArrowRight: 5"#),
             "the arrow keys skip: {page}"
         );
+        assert!(
+            page.contains(r#"event.key === " ""#),
+            "space plays and pauses: {page}"
+        );
 
         let events = log.borrow().events.clone().unwrap();
         let has_warning = |fragment: &str, cx: &mut VisualTestContext| {
