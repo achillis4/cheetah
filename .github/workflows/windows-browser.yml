@@ -1,10 +1,16 @@
 name: windows-browser
 
-# The browser's Windows engine (WebView2) is built on the browser/webview2 branch. This runs
-# its tests on Windows for that branch only, or by hand: it adds nothing to pull requests.
+# Tests the browser's Windows engine (WebView2) and GPUI's Windows platform on Windows, when
+# they change on main, or by hand for any branch. It adds nothing to pull requests.
 on:
   push:
-    branches: [browser/webview2]
+    branches: [main]
+    paths:
+      - crates/browser/**
+      - crates/browser_webview2/**
+      - crates/gpui/**
+      - crates/gpui_windows/**
+      - .github/workflows/windows-browser.yml
   workflow_dispatch:
 
 concurrency:
@@ -34,13 +40,19 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Test the WebView2 engine
-        if: hashFiles('crates/browser_webview2/Cargo.toml') != ''
         shell: pwsh
         run: |
           $runtime = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue
           "WebView2 Runtime $($runtime.pv), session $((Get-Process -Id $PID).SessionId), interactive $([Environment]::UserInteractive)" | Tee-Object -FilePath test-webview2.log
           # One test at a time, so that a crash shows which test it was in.
           cargo test -p browser_webview2 -- --test-threads=1 2>&1 | Tee-Object -Append -FilePath test-webview2.log
+          exit $LASTEXITCODE
+
+      - name: Test GPUI's Windows platform
+        if: success() || failure()
+        shell: pwsh
+        run: |
+          cargo test -p gpui_windows 2>&1 | Tee-Object -FilePath test-gpui-windows.log
           exit $LASTEXITCODE
 
       - name: Check the app
