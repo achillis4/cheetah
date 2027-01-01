@@ -625,6 +625,12 @@ mod macos {
             unsafe { self.webview.setPageZoom(f64::from(zoom)) };
         }
 
+        fn set_user_agent(&mut self, user_agent: Option<&str>) {
+            let user_agent = user_agent.map(NSString::from_str);
+            // SAFETY: main-thread call on a live web view.
+            unsafe { self.webview.setCustomUserAgent(user_agent.as_deref()) };
+        }
+
         fn add_startup_script(&mut self, script: &str) {
             let main_thread = self.webview.mtm();
             // SAFETY: main-thread calls on a live web view's configuration.

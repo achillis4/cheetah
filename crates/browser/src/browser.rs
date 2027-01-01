@@ -9,8 +9,9 @@
 
 mod dev_tools;
 mod downloads;
-mod find_bar;
 #[cfg(target_os = "macos")]
+mod emulation;
+mod find_bar;
 pub mod native_view;
 mod page_dialog;
 mod page_menu;
@@ -110,6 +111,9 @@ actions!(
         AddElementToChat,
         /// Adds the console messages an agent's page has logged to the chat.
         AddConsoleLogsToChat,
+        /// Shows the page as a phone or tablet would: at its viewport size and with its
+        /// browser's user agent.
+        EmulateDevice,
         /// Removes the cookies, caches and site data of this tab's storage, which the tabs
         /// that share it lose too, and reloads the page.
         ClearBrowsingData,
@@ -501,6 +505,9 @@ pub trait BrowserEngine {
     }
     /// Scales the page's content, 1 being its own size.
     fn set_zoom(&mut self, _zoom: f32) {}
+    /// Sends `user_agent` instead of the engine's own from the next request on; `None` goes
+    /// back to the engine's own.
+    fn set_user_agent(&mut self, _user_agent: Option<&str>) {}
     /// Whether pages that have light and dark styles show their dark one; `None` follows the
     /// system.
     fn set_dark_mode(&mut self, _dark: Option<bool>) {}
@@ -1117,6 +1124,10 @@ pub struct BrowserView {
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
     zoom: f32,
+    /// The device whose viewport the page takes, if any.
+    device: Option<&'static emulation::Device>,
+    /// How much the device's viewport is shrunk to fit the tab, on top of `zoom`.
+    device_scale: f32,
     dark_mode: Option<bool>,
     favicon: Option<SharedUri>,
     _favicon_task: Task<()>,
@@ -1552,6 +1563,8 @@ impl BrowserView {
             content_bounds: None,
             shown: false,
             zoom,
+            device: None,
+            device_scale: 1.,
             dark_mode,
             favicon: None,
             _favicon_task: Task::ready(()),
@@ -1658,9 +1671,14 @@ impl BrowserView {
             Ok(engine) => (Some(engine), None),
             Err(error) => (None, Some(error)),
         };
+        let page_zoom = self.page_zoom();
+        let user_agent = self.device.and_then(|device| device.user_agent);
         if let Some(engine) = self.engine.as_mut() {
-            if !engine.can_zoom() && self.zoom != 1. {
-                engine.set_zoom(self.zoom);
+            if !engine.can_zoom() && page_zoom != 1. {
+                engine.set_zoom(page_zoom);
+            }
+            if user_agent.is_some() {
+                engine.set_user_agent(user_agent);
             }
             engine.set_dark_mode(self.dark_mode);
             for script in &self.startup_scripts {
@@ -2481,8 +2499,9 @@ impl BrowserView {
     fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         self.zoom = zoom;
         self.zoom_percent = zoom_percent(zoom);
+        let page_zoom = self.page_zoom();
         if let Some(engine) = self.engine.as_mut() {
-            engine.set_zoom(zoom);
+            engine.set_zoom(page_zoom);
         }
         cx.notify();
     }
@@ -2493,6 +2512,60 @@ impl BrowserView {
             Some(engine) if engine.can_zoom() => 100,
             _ => zoom_percent(BrowserSettings::get_global(cx).default_zoom),
         }
+    }
+
+    /// The engine's zoom: the tab's, times how much an emulated device is shrunk to fit.
+    fn page_zoom(&self) -> f32 {
+        self.zoom * self.device_scale
+    }
+
+    /// The device whose viewport the page takes, if any.
+    pub fn device(&self) -> Option<&'static str> {
+        self.device.map(|device| device.name)
+    }
+
+    /// Shows the page at `device`'s viewport size and with its browser's user agent, or at the
+    /// tab's own size with the engine's user agent. Reloads the page when the user agent
+    /// changes, so that the server sees the new one.
+    pub(crate) fn emulate(
+        &mut self,
+        device: Option<&'static emulation::Device>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.device == device {
+            return;
+        }
+        let user_agent_changed = self.device.and_then(|device| device.user_agent)
+            != device.and_then(|device| device.user_agent);
+        self.device = device;
+        self.device_scale = 1.;
+        // The frame is laid out again at the next paint.
+        self.content_bounds = None;
+        let page_zoom = self.page_zoom();
+        if let Some(engine) = self.engine.as_mut() {
+            engine.set_zoom(page_zoom);
+            if user_agent_changed {
+                engine.set_user_agent(device.and_then(|device| device.user_agent));
+            }
+        }
+        if user_agent_changed && !self.url.is_empty() {
+            self.reload(&Reload, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn emulate_device(&mut self, _: &EmulateDevice, window: &mut Window, cx: &mut Context<Self>) {
+        if self.webview.is_some() {
+            return;
+        }
+        let view = cx.weak_entity();
+        let current = self.device;
+        self.workspace
+            .update(cx, |workspace, cx| {
+                emulation::toggle_modal(view, current, workspace, window, cx)
+            })
+            .log_err();
     }
 
     fn focus_address_bar(&mut self, _: &FocusAddressBar, window: &mut Window, cx: &mut App) {
@@ -2517,15 +2590,21 @@ impl BrowserView {
     fn content_painted(
         &mut self,
         bounds: Bounds<Pixels>,
+        device_scale: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.shown {
             self.restore_webview(window, cx);
         }
+        let page_zoom = self.zoom * device_scale;
         let Some(engine) = self.engine.as_mut() else {
             return;
         };
+        if self.device_scale != device_scale {
+            self.device_scale = device_scale;
+            engine.set_zoom(page_zoom);
+        }
         if self.content_bounds != Some(bounds) {
             self.content_bounds = Some(bounds);
             engine.set_bounds(bounds, window);
@@ -2654,6 +2733,16 @@ impl BrowserView {
                         .on_click(cx.listener(|this, _, _, cx| cx.open_url(&this.url))),
                 )
             })
+            .when_some(self.device, |this, device| {
+                this.child(
+                    Button::new("browser-device", device.name)
+                        .start_icon(Icon::new(IconName::Close).size(IconSize::XSmall))
+                        .tooltip(Tooltip::text(t!("Show at the Tab's Own Size")))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.emulate(None, window, cx)),
+                        ),
+                )
+            })
             .when(self.zoom_percent != self.default_zoom_percent(cx), |this| {
                 this.child(
                     Button::new("browser-zoom", format!("{}%", self.zoom_percent))
@@ -2684,6 +2773,7 @@ impl BrowserView {
                             t!("Open in Default Browser"),
                             Box::new(OpenInDefaultBrowser),
                         )
+                        .action(t!("Emulate Device…"), Box::new(EmulateDevice))
                         .when(!agent_page, |menu| {
                             menu.action(t!("Clear Browsing Data"), Box::new(ClearBrowsingData))
                         })
@@ -2804,8 +2894,10 @@ impl Render for BrowserView {
         let this = cx.weak_entity();
         let view = cx.entity();
         let focus_handle = self.focus_handle.clone();
+        let device = self.device;
         let content = canvas(
             move |bounds, window, _| {
+                let (bounds, _) = emulation::device_frame(bounds, device);
                 shows_native_view
                     .then(|| window.insert_hitbox(bounds, HitboxBehavior::NativeViewHole))
             },
@@ -2813,6 +2905,7 @@ impl Render for BrowserView {
                   #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] hole,
                   window,
                   cx| {
+                let (bounds, device_scale) = emulation::device_frame(bounds, device);
                 #[cfg(target_os = "macos")]
                 if let Some(frame) = frame {
                     window.paint_surface(bounds, frame);
@@ -2828,8 +2921,10 @@ impl Render for BrowserView {
                 if !shows_native_view {
                     window.handle_input(&focus_handle, ElementInputHandler::new(bounds, view), cx);
                 }
-                this.update(cx, |this, cx| this.content_painted(bounds, window, cx))
-                    .log_err();
+                this.update(cx, |this, cx| {
+                    this.content_painted(bounds, device_scale, window, cx)
+                })
+                .log_err();
             },
         )
         .size_full();
@@ -2857,6 +2952,7 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::find_previous))
             .on_action(cx.listener(Self::hard_reload))
             .on_action(cx.listener(Self::clear_browsing_data))
+            .on_action(cx.listener(Self::emulate_device))
             .on_action(cx.listener(Self::toggle_auto_reload))
             .on_action(cx.listener(Self::open_in_default_browser))
             .on_action(
@@ -2905,6 +3001,9 @@ impl Render for BrowserView {
                     // than flashing white.
                     .map(|this| match &self.webview {
                         Some(_) => this.bg(cx.theme().colors().editor_background),
+                        None if self.device.is_some() => {
+                            this.bg(cx.theme().colors().panel_background)
+                        }
                         None => this.bg(gpui::white()),
                     })
                     .cursor(self.cursor)
@@ -3513,6 +3612,7 @@ mod tests {
         script_results: VecDeque<serde_json::Value>,
         native: bool,
         focus_count: usize,
+        bounds: Option<Bounds<Pixels>>,
     }
 
     struct FakeEngine(Rc<RefCell<EngineLog>>);
@@ -3536,8 +3636,10 @@ mod tests {
         fn stop(&mut self) {
             self.0.borrow_mut().calls.push("stop".into());
         }
-        fn set_bounds(&mut self, _: Bounds<Pixels>, _: &mut Window) {
-            self.0.borrow_mut().calls.push("bounds".into());
+        fn set_bounds(&mut self, bounds: Bounds<Pixels>, _: &mut Window) {
+            let mut log = self.0.borrow_mut();
+            log.calls.push("bounds".into());
+            log.bounds = Some(bounds);
         }
         fn set_visible(&mut self, visible: bool) {
             self.0.borrow_mut().calls.push(format!("visible {visible}"));
@@ -3616,6 +3718,19 @@ mod tests {
         }
         fn set_zoom(&mut self, zoom: f32) {
             self.0.borrow_mut().calls.push(format!("zoom {zoom}"));
+        }
+        fn set_user_agent(&mut self, user_agent: Option<&str>) {
+            let user_agent = user_agent.map_or("default", |user_agent| {
+                if user_agent.contains("iPhone") {
+                    "iPhone"
+                } else {
+                    "other"
+                }
+            });
+            self.0
+                .borrow_mut()
+                .calls
+                .push(format!("user agent {user_agent}"));
         }
         fn set_dark_mode(&mut self, dark: Option<bool>) {
             self.0.borrow_mut().calls.push(format!("dark {dark:?}"));
@@ -4551,6 +4666,47 @@ mod tests {
         set_storage(BrowserDataStorage::Workspace, cx);
         let calls = opened(cx);
         assert!(calls[0].starts_with("private workspace:"), "{calls:?}");
+    }
+
+    #[gpui::test]
+    async fn test_device_emulation(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        let full = log.borrow().bounds.unwrap();
+        take_calls(&log);
+
+        let phone = emulation::DEVICES
+            .iter()
+            .find(|device| device.name == "iPhone SE");
+        view.update_in(cx, |view, window, cx| view.emulate(phone, window, cx));
+        cx.run_until_parked();
+        let calls = take_calls(&log);
+        assert!(
+            calls.contains(&"user agent iPhone".to_string()),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&"reload".to_string()), "{calls:?}");
+        let frame = log.borrow().bounds.unwrap();
+        let (expected, scale) = emulation::device_frame(full, phone);
+        assert_eq!(frame, expected);
+        assert!(full.contains(&frame.origin) && frame.size.width < full.size.width);
+        if scale < 1. {
+            assert!(calls.contains(&format!("zoom {scale}")), "{calls:?}");
+        }
+        assert_eq!(
+            view.read_with(cx, |view, _| view.device()),
+            Some("iPhone SE")
+        );
+
+        view.update_in(cx, |view, window, cx| view.emulate(None, window, cx));
+        cx.run_until_parked();
+        let calls = take_calls(&log);
+        assert!(
+            calls.contains(&"user agent default".to_string()),
+            "{calls:?}"
+        );
+        assert_eq!(log.borrow().bounds, Some(full));
     }
 
     #[gpui::test]
