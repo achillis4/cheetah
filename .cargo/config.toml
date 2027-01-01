@@ -35,3 +35,9 @@ rustflags = [
 
 [env]
 MACOSX_DEPLOYMENT_TARGET = "10.15.7"
+# Wasmtime is linked statically, but its wasm.h, which tree-sitter's C code includes, declares
+# every function dllimport on Windows unless this is defined: lld then refuses to link and
+# link.exe warns (LNK4217). These names use the target's dashes because cargo-xwin sets the
+# underscore form for its own flags, and the cc crate reads both.
+"CFLAGS_x86_64-pc-windows-msvc" = "-DLIBWASM_STATIC"
+"CFLAGS_aarch64-pc-windows-msvc" = "-DLIBWASM_STATIC"
