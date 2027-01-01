@@ -4,6 +4,8 @@
 
 #[cfg(target_os = "windows")]
 mod engine;
+#[cfg(target_os = "windows")]
+mod page_requests;
 
 use anyhow::Result;
 use browser::{BrowserEngine, BrowserEngineProvider, EngineChannels, PageStorage};
@@ -53,11 +55,11 @@ impl BrowserEngineProvider for WebView2Provider {
     ) -> Result<Box<dyn BrowserEngine>> {
         #[cfg(target_os = "windows")]
         {
-            let _ = cx;
             Ok(Box::new(engine::WebView2Engine::new(
                 channels,
                 &self.environment,
                 storage,
+                cx.foreground_executor().clone(),
                 window,
             )?))
         }

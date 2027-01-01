@@ -5,12 +5,13 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow};
 use browser::{
-    BrowserEngine, BrowserEvent, BrowserInput, EngineChannels, PageStorage, ScriptResult,
-    ScriptWorld, SnapshotResult,
+    BrowserEngine, BrowserEvent, BrowserInput, BrowserRequest, EngineChannels, EnginePage,
+    PageStorage, ScriptResult, ScriptWorld, SnapshotResult,
 };
 use futures::channel::{mpsc, oneshot};
 use gpui::{
-    Bounds, CursorStyle, DevicePixels, MouseButton, NativeViewVisual, Pixels, Point, Window, point,
+    Bounds, CursorStyle, DevicePixels, ForegroundExecutor, MouseButton, NativeViewVisual, Pixels,
+    Point, Window, point,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use webview2_com::{
@@ -20,17 +21,19 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
     DocumentTitleChangedEventHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
-    take_pwstr,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler, take_pwstr,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
     UI::{
-        Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU},
+        Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MBUTTON, VK_MENU},
         WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_SYSKEYDOWN},
     },
 };
 use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
+
+use crate::page_requests::{self, RequestContext};
 
 type EnvironmentResult = std::result::Result<ICoreWebView2Environment, String>;
 type EnvironmentWaiter = Box<dyn FnOnce(EnvironmentResult)>;
@@ -148,6 +151,73 @@ struct Page {
     /// The engine's own user agent, restored when emulation ends.
     default_user_agent: Option<String>,
     pressed_buttons: COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS,
+    requests: RequestContext,
+    /// Set once the shared environment exists; popups are created in it.
+    environment: Option<ICoreWebView2Environment>,
+    profile: Option<Profile>,
+    /// For a popup, the opener's request, which waits until the popup's page exists.
+    opener: Option<NewWindowRequest>,
+}
+
+struct NewWindowRequest {
+    arguments: ICoreWebView2NewWindowRequestedEventArgs,
+    deferral: ICoreWebView2Deferral,
+}
+
+impl Page {
+    fn new(
+        channels: EngineChannels,
+        window: HWND,
+        visual: Box<dyn NativeViewVisual>,
+        scale_factor: f32,
+        profile: Option<Profile>,
+        executor: ForegroundExecutor,
+    ) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self {
+            events: channels.events.clone(),
+            window,
+            visual,
+            controller: None,
+            running: true,
+            bounds: None,
+            scale_factor,
+            visible: true,
+            pending_url: None,
+            pending_focus: false,
+            pressed_buttons: COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE,
+            settings: PageSettings::default(),
+            default_user_agent: None,
+            requests: RequestContext {
+                events: channels.events,
+                requests: channels.requests,
+                executor,
+                open_dialog: Rc::default(),
+                credentials_host: Rc::default(),
+                downloads: Rc::default(),
+                next_download_id: Rc::default(),
+                logins_waiting: Rc::default(),
+            },
+            environment: None,
+            profile,
+            opener: None,
+        }))
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        // A popup closed before its page existed: the opener gets no window, rather than one
+        // WebView2 would open outside Cheetah.
+        if let Some(opener) = self.opener.take() {
+            unsafe {
+                opener
+                    .arguments
+                    .SetHandled(true)
+                    .and_then(|()| opener.deferral.Complete())
+            }
+            .log_webview2_error("refusing a popup");
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -162,26 +232,20 @@ impl WebView2Engine {
         channels: EngineChannels,
         environment: &SharedEnvironment,
         storage: &PageStorage,
+        executor: ForegroundExecutor,
         window: &mut Window,
     ) -> Result<Self> {
         let profile = Profile::for_storage(storage);
         let hwnd = window_handle(window)?;
         let visual = window.create_native_view_visual()?;
-        let page = Rc::new(RefCell::new(Page {
-            events: channels.events,
-            window: hwnd,
+        let page = Page::new(
+            channels,
+            hwnd,
             visual,
-            controller: None,
-            running: true,
-            bounds: None,
-            scale_factor: window.scale_factor(),
-            visible: true,
-            pending_url: None,
-            pending_focus: false,
-            pressed_buttons: COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE,
-            settings: PageSettings::default(),
-            default_user_agent: None,
-        }));
+            window.scale_factor(),
+            profile.clone(),
+            executor,
+        );
         let weak_page = Rc::downgrade(&page);
         environment.with(Box::new(move |environment| {
             let result = environment
@@ -263,6 +327,7 @@ fn fail(page: &Weak<RefCell<Page>>, error: anyhow::Error) {
 }
 
 /// A WebView2 profile: its own cookies, caches and site data.
+#[derive(Clone)]
 struct Profile {
     name: String,
     in_private: bool,
@@ -308,6 +373,9 @@ fn create_controller(
 ) -> Result<()> {
     let too_old = "this WebView2 Runtime is too old to host pages in a composition visual";
     let environment3: ICoreWebView2Environment3 = environment.cast().context(too_old)?;
+    if let Some(page) = page.upgrade() {
+        page.borrow_mut().environment = Some(environment.clone());
+    }
     let handler = CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
         move |result, composition| {
             let attached = result
@@ -340,6 +408,64 @@ fn create_controller(
     Ok(())
 }
 
+/// Opens a page's popup as a new page next to it, in the same profile.
+fn open_popup(
+    page: &Weak<RefCell<Page>>,
+    arguments: ICoreWebView2NewWindowRequestedEventArgs,
+) -> Result<()> {
+    let Some(page) = page.upgrade() else {
+        return Ok(());
+    };
+    let (environment, profile, window, visual, scale_factor, executor, requests) = {
+        let page = page.borrow();
+        let Some(environment) = page.environment.clone() else {
+            return Ok(());
+        };
+        (
+            environment,
+            page.profile.clone(),
+            page.window,
+            page.visual.create_sibling()?,
+            page.scale_factor,
+            page.requests.executor.clone(),
+            page.requests.requests.clone(),
+        )
+    };
+    // Ctrl+click and middle clicks open links behind the current tab, as in browsers.
+    let background = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
+        || unsafe { GetKeyState(VK_MBUTTON.0 as i32) } < 0;
+    let deferral = unsafe { arguments.GetDeferral() }?;
+    let (channels, streams) = browser::engine_channels();
+    let popup = Page::new(
+        channels,
+        window,
+        visual,
+        scale_factor,
+        profile.clone(),
+        executor,
+    );
+    popup.borrow_mut().opener = Some(NewWindowRequest {
+        arguments,
+        deferral,
+    });
+    create_controller(
+        &environment,
+        window,
+        profile.as_ref(),
+        Rc::downgrade(&popup),
+    )?;
+    requests
+        .unbounded_send(BrowserRequest::NewPage {
+            page: EnginePage {
+                engine: Box::new(WebView2Engine { page: popup }),
+                streams,
+            },
+            background,
+        })
+        .ok();
+    Ok(())
+}
+
 /// Puts a new controller in the page's visual and applies what was asked before it existed.
 fn attach(
     page: &Weak<RefCell<Page>>,
@@ -356,13 +482,27 @@ fn attach(
         controller,
         webview,
     };
-    let (visual, events) = {
+    let (visual, events, requests) = {
         let page = page_rc.borrow();
-        (page.visual.visual(), page.events.clone())
+        (
+            page.visual.visual(),
+            page.events.clone(),
+            page.requests.clone(),
+        )
     };
     unsafe { controller.composition.SetRootVisualTarget(&visual) }?;
     page_rc.borrow().visual.commit()?;
     add_event_handlers(&controller, page, events)?;
+    page_requests::add_request_handlers(&controller.webview, requests)?;
+    // A popup's page must be handed to its opener before it loads anything.
+    let opener = page_rc.borrow_mut().opener.take();
+    if let Some(opener) = opener {
+        unsafe {
+            opener.arguments.SetNewWindow(&controller.webview)?;
+            opener.arguments.SetHandled(true)?;
+            opener.deferral.Complete()?;
+        }
+    }
 
     let default_user_agent = unsafe {
         let settings: ICoreWebView2Settings2 = controller.webview.Settings()?.cast()?;
@@ -444,14 +584,24 @@ fn add_event_handlers(
         webview.add_NavigationCompleted(
             &NavigationCompletedEventHandler::create(Box::new({
                 let events = events.clone();
+                let logins_waiting = page
+                    .upgrade()
+                    .map(|page| page.borrow().requests.logins_waiting.clone())
+                    .unwrap_or_default();
                 move |webview, arguments| {
                     if let (Some(webview), Some(arguments)) = (webview, arguments) {
                         let mut success = BOOL::default();
                         arguments.IsSuccess(&mut success)?;
                         let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
                         arguments.WebErrorStatus(&mut status)?;
+                        // WebView2 fails the navigation while the user is still asked to sign in,
+                        // and goes on once they have answered.
+                        let waits_for_login = status
+                            == COREWEBVIEW2_WEB_ERROR_STATUS_VALID_AUTHENTICATION_CREDENTIALS_REQUIRED
+                            && logins_waiting.get() > 0;
                         if !success.as_bool()
                             && status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED
+                            && !waits_for_login
                         {
                             events
                                 .unbounded_send(BrowserEvent::LoadFailed {
@@ -498,6 +648,20 @@ fn add_event_handlers(
                                 can_go_forward: can_go_forward.as_bool(),
                             })
                             .ok();
+                    }
+                    Ok(())
+                }
+            })),
+            &mut token,
+        )?;
+        webview.add_NewWindowRequested(
+            &NewWindowRequestedEventHandler::create(Box::new({
+                let page = page.clone();
+                move |_, arguments| {
+                    if let Some(arguments) = arguments
+                        && let Err(error) = open_popup(&page, arguments)
+                    {
+                        log::error!("WebView2, opening a popup: {error:#}");
                     }
                     Ok(())
                 }
@@ -743,7 +907,7 @@ fn screenshot_png(response: serde_json::Value) -> Result<Vec<u8>> {
     Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
 }
 
-fn read_string(
+pub(crate) fn read_string(
     read: impl FnOnce(*mut PWSTR) -> windows_core::Result<()>,
 ) -> windows_core::Result<String> {
     let mut value = PWSTR::null();
@@ -776,7 +940,7 @@ fn cursor_style(cursor: u32) -> CursorStyle {
     }
 }
 
-fn describe_web_error(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> String {
+pub(crate) fn describe_web_error(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> String {
     match status {
         COREWEBVIEW2_WEB_ERROR_STATUS_HOST_NAME_NOT_RESOLVED => {
             "The server's address couldn't be found.".into()
@@ -899,6 +1063,16 @@ impl BrowserEngine for WebView2Engine {
                 .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
         }
         .log_webview2_error("focusing a page");
+    }
+
+    fn cancel_download(&mut self, id: u32) {
+        let requests = self.page.borrow().requests.clone();
+        page_requests::cancel_download(&requests, id);
+    }
+
+    fn answer_dialog(&mut self, accept: bool, text: Option<String>) {
+        let requests = self.page.borrow().requests.clone();
+        page_requests::answer_dialog(&requests, accept, text);
     }
 
     fn blur(&mut self) {
