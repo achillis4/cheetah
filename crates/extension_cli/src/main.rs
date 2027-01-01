@@ -95,7 +95,12 @@ async fn main() -> Result<()> {
 
     validate_extension_manifest(&manifest)?;
     let extension_provides = manifest.provides();
-    validate_extension_features(&extension_provides)?;
+    // Cheetah's commands and web view panels aren't among the registry's features, but an
+    // extension may provide only those.
+    let provides_cheetah_ui = !manifest.commands.is_empty() || !manifest.webview_panels.is_empty();
+    if !(extension_provides.is_empty() && provides_cheetah_ui) {
+        validate_extension_features(&extension_provides)?;
+    }
 
     let grammars = test_grammars(&manifest, &extension_path, &mut wasm_store)?;
     test_languages(&manifest, &extension_path, &grammars)?;
@@ -336,6 +341,22 @@ async fn copy_extension_resources(
             },
         ))
         .await?;
+    }
+
+    // Pages for Cheetah's web views, served from the installed extension's `webview` folder.
+    let webview_dir = extension_path.join("webview");
+    if fs.is_dir(&webview_dir).await {
+        copy_recursive(
+            fs.as_ref(),
+            &webview_dir,
+            &output_dir.join("webview"),
+            CopyOptions {
+                overwrite: true,
+                ignore_if_exists: false,
+            },
+        )
+        .await
+        .context("failed to copy the webview folder")?;
     }
 
     if let Some(snippets) = manifest.snippets.as_ref() {
