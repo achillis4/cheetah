@@ -18,7 +18,7 @@ mod history;
 pub mod native_view;
 mod page_dialog;
 mod page_menu;
-mod pdf;
+mod previewed_file;
 mod remote_ports;
 mod site_permissions;
 mod tabs_picker;
@@ -60,7 +60,7 @@ use gpui::{
 use i18n::t;
 use notifications::status_toast::StatusToast;
 use page_dialog::OpenDialog;
-use pdf::PdfFile;
+use previewed_file::PreviewedFile;
 use project::DirectoryLister;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -696,8 +696,8 @@ pub trait BrowserEngineProvider {
             ),
         }
     }
-    /// Whether the engine shows a PDF when it is sent to its `file://` URL.
-    fn shows_pdf_files(&self) -> bool {
+    /// Whether the engine shows PDF files and plays media from `file://` URLs.
+    fn shows_files(&self) -> bool {
         false
     }
     /// Whether `clear_storage` is used in place of [`BrowserEngine::clear_storage`].
@@ -1398,7 +1398,7 @@ pub struct BrowserView {
     /// tabs doesn't start a page process for each.
     deferred_url: Option<String>,
     /// The file this tab is for, in place of a page.
-    pdf: Option<(Entity<PdfFile>, Subscription)>,
+    file: Option<(Entity<PreviewedFile>, Subscription)>,
     /// Shared, so that a view in another window can go on with the same page.
     streams: Rc<RefCell<EngineStreams>>,
     _event_task: Task<()>,
@@ -1877,7 +1877,7 @@ impl BrowserView {
             pending_forward: Task::ready(()),
             startup_scripts: Vec::new(),
             deferred_url: None,
-            pdf: None,
+            file: None,
             streams,
             _event_task: event_task,
             _request_task: request_task,
@@ -2829,7 +2829,7 @@ impl BrowserView {
 
     /// What makes the page reload, if it should reload when files change.
     fn reload_trigger(&self, cx: &App) -> Option<ReloadTrigger> {
-        if self.shows_pdf(cx) {
+        if self.shows_file(cx) {
             return None;
         }
         let url = url::Url::parse(&self.url).ok()?;
@@ -2966,7 +2966,7 @@ impl BrowserView {
     }
 
     fn records_history(&self) -> bool {
-        self.keeps_history() && self.is_browsing_tab() && self.pdf.is_none()
+        self.keeps_history() && self.is_browsing_tab() && self.file.is_none()
     }
 
     /// Lets the user drag a rectangle over the page. Answers with the rectangle in the page's
@@ -3473,7 +3473,7 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<Self> {
-        let pdf = self.pdf.take().map(|(file, _)| file);
+        let file = self.file.take().map(|(file, _)| file);
         // The engine put its view in this window, so there the page has to load again.
         if self.shows_native_view() {
             let url = self.url.to_string();
@@ -3487,8 +3487,8 @@ impl BrowserView {
                 if !url.is_empty() {
                     moved.navigate(&url, window, cx);
                 }
-                if let Some(file) = pdf {
-                    moved.show_pdf_file(file, cx);
+                if let Some(file) = file {
+                    moved.show_file(file, cx);
                 }
                 moved
             });
@@ -3541,8 +3541,8 @@ impl BrowserView {
             moved.address_bar.update(cx, |editor, cx| {
                 editor.set_text(self.url.clone(), window, cx)
             });
-            if let Some(file) = pdf {
-                moved.show_pdf_file(file, cx);
+            if let Some(file) = file {
+                moved.show_file(file, cx);
             }
             cx.defer_in(window, |moved, _, cx| moved.update_auto_reload(cx));
             moved
@@ -4021,10 +4021,11 @@ impl Render for BrowserView {
                 }
             }))
             .when(
-                !self.is_dev_tools && self.webview.is_none() && !self.shows_pdf(cx),
+                !self.is_dev_tools && self.webview.is_none() && !self.shows_file(cx),
                 |this| this.child(self.render_toolbar(cx)),
             )
             .children(self.render_find_bar(cx))
+            .children(self.render_unplayable_file(cx))
             .when(self.webview.is_none(), |this| {
                 this.child(div().h(px(2.)).w_full().children(progress))
             })
@@ -4399,7 +4400,10 @@ impl SerializableItem for BrowserView {
     ) -> Option<Task<Result<()>>> {
         // Developer tools belong to their page and close with it, a web view's owner recreates
         // it, and an agent's tab belongs to a run that is over.
-        if self.is_dev_tools || self.webview.is_some() || self.agent.is_some() || self.pdf.is_some()
+        if self.is_dev_tools
+            || self.webview.is_some()
+            || self.agent.is_some()
+            || self.file.is_some()
         {
             return None;
         }
@@ -4610,8 +4614,8 @@ impl Item for BrowserView {
             t!("Developer Tools")
         } else if let Some(webview) = &self.webview {
             webview.title.clone()
-        } else if let Some((pdf, _)) = &self.pdf {
-            pdf.read(cx).file_name()
+        } else if let Some((file, _)) = &self.file {
+            file.read(cx).file_name()
         } else if !self.title.is_empty() {
             self.title.clone()
         } else if !self.url.is_empty() {
@@ -4626,13 +4630,13 @@ impl Item for BrowserView {
         cx: &App,
         f: &mut dyn FnMut(EntityId, &dyn project::ProjectItem),
     ) {
-        if let Some((pdf, _)) = &self.pdf {
-            f(pdf.entity_id(), pdf.read(cx))
+        if let Some((file, _)) = &self.file {
+            f(file.entity_id(), file.read(cx))
         }
     }
 
     fn buffer_kind(&self, _: &App) -> ItemBufferKind {
-        if self.pdf.is_some() {
+        if self.file.is_some() {
             ItemBufferKind::Singleton
         } else {
             ItemBufferKind::None
@@ -4640,20 +4644,20 @@ impl Item for BrowserView {
     }
 
     fn has_deleted_file(&self, cx: &App) -> bool {
-        self.pdf
+        self.file
             .as_ref()
-            .is_some_and(|(pdf, _)| pdf.read(cx).is_deleted())
+            .is_some_and(|(file, _)| file.read(cx).is_deleted())
     }
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
-        if let Some((pdf, _)) = &self.pdf {
-            return pdf.read(cx).tooltip(cx);
+        if let Some((file, _)) = &self.file {
+            return file.read(cx).tooltip(cx);
         }
         (!self.url.is_empty()).then(|| self.url.clone())
     }
 
     fn tab_content(&self, params: TabContentParams, _: &Window, cx: &App) -> AnyElement {
-        if self.pdf.is_some() {
+        if self.file.is_some() {
             let title = self.tab_content_text(params.detail.unwrap_or_default(), cx);
             return file_tab_title(&title, params.text_color(), &params);
         }
@@ -4709,8 +4713,8 @@ impl Item for BrowserView {
     }
 
     fn tab_icon(&self, _: &Window, cx: &App) -> Option<Icon> {
-        if let Some((pdf, _)) = &self.pdf {
-            return pdf.read(cx).icon(cx);
+        if let Some((file, _)) = &self.file {
+            return file.read(cx).icon(cx);
         }
         if self.is_dev_tools {
             return Some(Icon::new(IconName::Code));
@@ -4959,7 +4963,7 @@ mod tests {
             Ok(Box::new(FakeEngine(self.0.clone())))
         }
 
-        fn shows_pdf_files(&self) -> bool {
+        fn shows_files(&self) -> bool {
             true
         }
 
@@ -6802,6 +6806,84 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_media_files(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        let fs = fs.as_fake();
+        fs.insert_tree(
+            util::path!("/files"),
+            serde_json::json!({ "a & b.MP4": "" }),
+        )
+        .await;
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(util::path!("/files"), true, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let path = (
+            worktree.read_with(cx, |worktree, _| worktree.id()),
+            util::rel_path::rel_path("a & b.MP4"),
+        );
+        let item = workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(path, None, true, window, cx)
+            })
+            .await
+            .unwrap();
+        let view = item.downcast::<BrowserView>().unwrap();
+        cx.run_until_parked();
+
+        let calls = take_calls(&log);
+        let player = calls
+            .iter()
+            .find_map(|call| call.strip_prefix("navigate "))
+            .unwrap()
+            .to_string();
+        let player_path = url::Url::parse(&player).unwrap().to_file_path().unwrap();
+        let page = std::fs::read_to_string(&player_path).unwrap();
+        assert!(
+            page.contains(r#"<video controls src="file:///files/a%20&amp;%20b.MP4""#),
+            "{page}"
+        );
+
+        let events = log.borrow().events.clone().unwrap();
+        let has_warning = |fragment: &str, cx: &mut VisualTestContext| {
+            events
+                .unbounded_send(BrowserEvent::UrlChanged(format!("{player}{fragment}")))
+                .unwrap();
+            cx.run_until_parked();
+            view.update(cx, |view, cx| {
+                assert_eq!(view.tab_content_text(0, cx), "a & b.MP4");
+                assert!(view.shows_file(cx));
+                view.render_unplayable_file(cx).is_some()
+            })
+        };
+        assert!(!has_warning("", cx));
+        assert!(has_warning("#unplayable", cx));
+        assert!(!has_warning("#", cx));
+        take_calls(&log);
+
+        fs.rename(
+            util::path!("/files/a & b.MP4").as_ref(),
+            util::path!("/files/c.mp4").as_ref(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(take_calls(&log), ["reload"]);
+        let page = std::fs::read_to_string(&player_path).unwrap();
+        assert!(page.contains(r#"src="file:///files/c.mp4""#), "{page}");
+    }
+
+    #[gpui::test]
     async fn test_pdf_files(cx: &mut TestAppContext) {
         let (log, workspace, mut cx) = browser_workspace(cx).await;
         let cx = &mut cx;
@@ -6837,7 +6919,7 @@ mod tests {
             view.read_with(cx, |view, cx| {
                 (
                     view.tab_content_text(0, cx).to_string(),
-                    view.shows_pdf(cx),
+                    view.shows_file(cx),
                     view.has_deleted_file(cx),
                 )
             })

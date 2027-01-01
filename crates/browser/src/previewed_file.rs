@@ -3,11 +3,13 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
 use file_icons::FileIcons;
-use gpui::{App, Context, Entity, EventEmitter, Subscription, Task, WeakEntity, Window};
+use gpui::{App, Context, Entity, EventEmitter, Rgba, Subscription, Task, WeakEntity, Window};
+use i18n::t;
 use project::{Project, ProjectEntryId, ProjectPath, WorktreeId};
 use settings::Settings as _;
+use theme::Appearance;
 use ui::prelude::*;
 use util::{ResultExt as _, paths::PathExt as _};
 use workspace::{ItemSettings, Pane, ProjectItem, invalid_item_view::InvalidItemView};
@@ -18,29 +20,106 @@ use crate::{BrowserView, GlobalEngineProvider, PageStorage, is_enabled};
 /// Programs write a PDF in several steps, each of which the file system reports.
 const RELOAD_DELAY: Duration = Duration::from_millis(300);
 
-/// A PDF file of the project, which the browser's engine shows.
-pub struct PdfFile {
+/// A PDF, audio or video file of the project, which the browser's engine shows.
+pub struct PreviewedFile {
     project: WeakEntity<Project>,
     project_path: ProjectPath,
     entry_id: Option<ProjectEntryId>,
     is_deleted: bool,
     /// The file itself, or the copy of one on another machine.
     local_path: PathBuf,
-    copies: Option<tempfile::TempDir>,
+    /// The page that plays the file. A PDF is shown without one.
+    player: Option<Player>,
+    /// Holds the player and the copy.
+    directory: Option<tempfile::TempDir>,
     reload: Task<()>,
     _subscription: Subscription,
 }
 
-pub enum PdfFileEvent {
+pub enum PreviewedFileEvent {
     /// The contents or the name.
     Changed,
 }
 
-impl EventEmitter<PdfFileEvent> for PdfFile {}
+impl EventEmitter<PreviewedFileEvent> for PreviewedFile {}
 
-fn is_pdf(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("pdf"))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileKind {
+    Pdf,
+    Audio,
+    Video,
+}
+
+impl FileKind {
+    fn for_path(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        match extension.as_str() {
+            "pdf" => Some(Self::Pdf),
+            "mp3" | "wav" | "ogg" | "oga" | "opus" | "flac" | "m4a" | "weba" => Some(Self::Audio),
+            "mp4" | "m4v" | "mov" | "webm" | "ogv" | "mkv" => Some(Self::Video),
+            _ => None,
+        }
+    }
+}
+
+/// What the player adds to its address when the engine can't play the file.
+const UNPLAYABLE: &str = "unplayable";
+
+#[derive(Clone)]
+struct Player {
+    path: PathBuf,
+    element: &'static str,
+    color_scheme: &'static str,
+    background: String,
+}
+
+impl Player {
+    fn new(kind: FileKind, directory: &Path, cx: &App) -> Option<Self> {
+        let element = match kind {
+            FileKind::Pdf => return None,
+            FileKind::Audio => "audio",
+            FileKind::Video => "video",
+        };
+        let background = Rgba::from(cx.theme().colors().editor_background.alpha(1.));
+        let [red, green, blue] =
+            [background.r, background.g, background.b].map(|color| (color * 255.).round() as u8);
+        Some(Self {
+            path: directory.join("player.html"),
+            element,
+            color_scheme: match cx.theme().appearance() {
+                Appearance::Light => "light",
+                Appearance::Dark => "dark",
+            },
+            background: format!("rgb({red} {green} {blue})"),
+        })
+    }
+
+    fn write(self, file: &Path) -> Result<()> {
+        let Self {
+            path,
+            element,
+            color_scheme,
+            background,
+        } = self;
+        let source = file_url(file).replace('&', "&amp;");
+        let page = format!(
+            r#"<!DOCTYPE html>
+<meta charset="utf-8">
+<style>
+html {{ color-scheme: {color_scheme}; background: {background} }}
+body {{ margin: 0; height: 100vh; display: grid; place-items: center }}
+video {{ max-width: 100vw; max-height: 100vh }}
+audio {{ width: min(600px, 90vw) }}
+</style>
+<{element} controls src="{source}" onerror="location.replace('#{UNPLAYABLE}')" onloadedmetadata="if (location.hash) location.replace('#')"></{element}>
+"#
+        );
+        std::fs::write(&path, page).context("writing the page that plays the file")
+    }
+}
+
+fn file_url(path: &Path) -> String {
+    url::Url::from_file_path(path).map_or_else(|()| String::new(), String::from)
 }
 
 /// Downloads a file of a remote project.
@@ -50,7 +129,7 @@ fn copy_file(
     directory: &Path,
     cx: &mut App,
 ) -> Task<Result<PathBuf>> {
-    let name = path.path.file_name().unwrap_or("file.pdf");
+    let name = path.path.file_name().unwrap_or("file");
     let copy = directory.join(name);
     let download = project.update(cx, |project, cx| {
         project.download_file(path.worktree_id, path.path.clone(), copy.clone(), cx)
@@ -74,12 +153,13 @@ fn path_on_this_machine(
     worktree.is_local().then(|| worktree.absolutize(&path.path))
 }
 
-impl PdfFile {
+impl PreviewedFile {
     fn new(
         project: &Entity<Project>,
         project_path: ProjectPath,
         local_path: PathBuf,
-        copies: Option<tempfile::TempDir>,
+        player: Option<Player>,
+        directory: Option<tempfile::TempDir>,
         cx: &mut Context<Self>,
     ) -> Self {
         let entry_id = project
@@ -92,7 +172,8 @@ impl PdfFile {
             entry_id,
             is_deleted: false,
             local_path,
-            copies,
+            player,
+            directory,
             reload: Task::ready(()),
             _subscription: cx.subscribe(project, |this, project, event, cx| {
                 if let project::Event::WorktreeUpdatedEntries(worktree_id, changes) = event {
@@ -137,22 +218,35 @@ impl PdfFile {
     fn reload(&mut self, project: Entity<Project>, cx: &mut Context<Self>) {
         self.reload = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RELOAD_DELAY).await;
-            let local_path = this.update(cx, |this, cx| match &this.copies {
-                Some(copies) => copy_file(&project, &this.project_path, copies.path(), cx),
-                None => Task::ready(
-                    path_on_this_machine(&project, &this.project_path, cx)
-                        .context("the folder is no longer in the project"),
-                ),
-            });
-            let Ok(local_path) = local_path else {
+            let Ok((local_path, player)) = this.update(cx, |this, cx| {
+                let on_this_machine = path_on_this_machine(&project, &this.project_path, cx);
+                let local_path = match (on_this_machine, &this.directory) {
+                    (Some(path), _) => Task::ready(Ok(path)),
+                    (None, Some(directory)) => {
+                        copy_file(&project, &this.project_path, directory.path(), cx)
+                    }
+                    (None, None) => {
+                        Task::ready(Err(anyhow!("the folder is no longer in the project")))
+                    }
+                };
+                (local_path, this.player.clone())
+            }) else {
                 return;
             };
             let Some(local_path) = local_path.await.log_err() else {
                 return;
             };
+            if let Some(player) = player {
+                cx.background_spawn({
+                    let local_path = local_path.clone();
+                    async move { player.write(&local_path) }
+                })
+                .await
+                .log_err();
+            }
             this.update(cx, |this, cx| {
                 this.local_path = local_path;
-                cx.emit(PdfFileEvent::Changed);
+                cx.emit(PreviewedFileEvent::Changed);
             })
             .log_err();
         });
@@ -186,11 +280,15 @@ impl PdfFile {
     }
 
     fn url(&self) -> String {
-        url::Url::from_file_path(&self.local_path).map_or_else(|()| String::new(), String::from)
+        file_url(
+            self.player
+                .as_ref()
+                .map_or(&self.local_path, |player| &player.path),
+        )
     }
 }
 
-impl project::ProjectItem for PdfFile {
+impl project::ProjectItem for PreviewedFile {
     fn try_open(
         project: &Entity<Project>,
         path: &ProjectPath,
@@ -198,24 +296,40 @@ impl project::ProjectItem for PdfFile {
     ) -> Option<Task<Result<Entity<Self>>>> {
         // A worktree can be a single file, whose path in it is empty.
         let absolute_path = project.read(cx).absolute_path(path, cx)?;
+        let kind = FileKind::for_path(&absolute_path)?;
         let has_viewer = cx
             .try_global::<GlobalEngineProvider>()
-            .is_some_and(|provider| provider.0.shows_pdf_files());
-        if !has_viewer || !is_enabled(cx) || !is_pdf(&absolute_path) {
+            .is_some_and(|provider| provider.0.shows_files());
+        if !has_viewer || !is_enabled(cx) {
             return None;
         }
         let project = project.clone();
         let path = path.clone();
-        if let Some(local_path) = path_on_this_machine(&project, &path, cx) {
-            let file = cx.new(|cx| Self::new(&project, path, local_path, None, cx));
+        let on_this_machine = path_on_this_machine(&project, &path, cx);
+        if kind == FileKind::Pdf
+            && let Some(local_path) = on_this_machine
+        {
+            let file = cx.new(|cx| Self::new(&project, path, local_path, None, None, cx));
             return Some(Task::ready(Ok(file)));
         }
         Some(cx.spawn(async move |cx| {
-            let copies = tempfile::Builder::new().prefix("cheetah-pdf-").tempdir()?;
-            let copy = cx
-                .update(|cx| copy_file(&project, &path, copies.path(), cx))
+            let directory = tempfile::Builder::new().prefix("cheetah-file-").tempdir()?;
+            let local_path = match on_this_machine {
+                Some(local_path) => local_path,
+                None => {
+                    cx.update(|cx| copy_file(&project, &path, directory.path(), cx))
+                        .await?
+                }
+            };
+            let player = cx.update(|cx| Player::new(kind, directory.path(), cx));
+            if let Some(player) = player.clone() {
+                cx.background_spawn({
+                    let local_path = local_path.clone();
+                    async move { player.write(&local_path) }
+                })
                 .await?;
-            Ok(cx.new(|cx| Self::new(&project, path, copy, Some(copies), cx)))
+            }
+            Ok(cx.new(|cx| Self::new(&project, path, local_path, player, Some(directory), cx)))
         }))
     }
 
@@ -233,12 +347,12 @@ impl project::ProjectItem for PdfFile {
 }
 
 impl ProjectItem for BrowserView {
-    type Item = PdfFile;
+    type Item = PreviewedFile;
 
     fn for_project_item(
         _: Entity<Project>,
         _: Option<&Pane>,
-        file: Entity<PdfFile>,
+        file: Entity<PreviewedFile>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -246,7 +360,7 @@ impl ProjectItem for BrowserView {
         // The tab gets its workspace once it is added to one.
         let workspace = WeakEntity::new_invalid();
         let mut this = Self::new(url, PageStorage::Shared, workspace, window, cx);
-        this.show_pdf_file(file, cx);
+        this.show_file(file, cx);
         this
     }
 
@@ -268,8 +382,8 @@ fn is_same_page(url: &str, other: &str) -> bool {
 
 impl BrowserView {
     /// Follows the file, whose page is already open.
-    pub(crate) fn show_pdf_file(&mut self, file: Entity<PdfFile>, cx: &mut Context<Self>) {
-        let subscription = cx.subscribe(&file, |this, file, _: &PdfFileEvent, cx| {
+    pub(crate) fn show_file(&mut self, file: Entity<PreviewedFile>, cx: &mut Context<Self>) {
+        let subscription = cx.subscribe(&file, |this, file, _: &PreviewedFileEvent, cx| {
             let url = file.read(cx).url();
             let was_shown = is_same_page(&this.url, &url);
             if let Some(engine) = this.engine.as_mut() {
@@ -285,12 +399,39 @@ impl BrowserView {
             cx.emit(crate::BrowserViewEvent::TitleChanged);
             cx.notify();
         });
-        self.pdf = Some((file, subscription));
+        self.file = Some((file, subscription));
+    }
+
+    pub(crate) fn render_unplayable_file(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let (file, _) = self.file.as_ref()?;
+        let (_, fragment) = self.url.split_once('#')?;
+        if fragment != UNPLAYABLE || !self.shows_file(cx) {
+            return None;
+        }
+        let path = file.read(cx).local_path.clone();
+        Some(
+            h_flex()
+                .p_2()
+                .gap_2()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(Icon::new(IconName::Warning).color(Color::Warning))
+                .child(div().flex_1().child(Label::new(t!(
+                    "Cheetah can't play the format of this file."
+                ))))
+                .child(
+                    Button::new("open-in-default-app", t!("Open in Default App"))
+                        .on_click(move |_, _, cx| cx.open_with_system(&path)),
+                ),
+        )
     }
 
     /// The viewer has a toolbar of its own, but a link in the file may lead elsewhere.
-    pub(crate) fn shows_pdf(&self, cx: &App) -> bool {
-        self.pdf
+    pub(crate) fn shows_file(&self, cx: &App) -> bool {
+        self.file
             .as_ref()
             .is_some_and(|(file, _)| is_same_page(&self.url, &file.read(cx).url()))
     }

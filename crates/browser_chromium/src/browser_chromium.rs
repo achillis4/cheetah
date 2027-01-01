@@ -765,7 +765,7 @@ impl BrowserEngineProvider for ChromiumProvider {
         Ok(Box::new(engine))
     }
 
-    fn shows_pdf_files(&self) -> bool {
+    fn shows_files(&self) -> bool {
         true
     }
 
