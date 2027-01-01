@@ -75,6 +75,13 @@ pub enum Commands {
         identifier: String,
     },
     Version,
+    /// Connects to a port on this machine's `localhost` and copies standard input and output
+    /// to and from it, so that the app can reach a container's `localhost` through
+    /// `docker exec`.
+    #[command(hide = true)]
+    RelayPort {
+        port: u16,
+    },
 }
 
 pub fn run(command: Commands) -> anyhow::Result<()> {
@@ -99,6 +106,11 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             identifier,
             reconnect,
         } => execute_proxy(identifier, reconnect).context("running proxy on the remote server"),
+        Commands::RelayPort { port } => {
+            let stream = std::net::TcpStream::connect(("localhost", port))
+                .with_context(|| format!("connecting to localhost:{port}"))?;
+            relay(stream, std::io::stdin(), std::io::stdout())
+        }
         Commands::Version => {
             let release_channel = *RELEASE_CHANNEL;
             match release_channel {
@@ -119,6 +131,24 @@ pub fn run(command: Commands) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// Copies `input` to `stream` and `stream` to `output` until the connection closes.
+fn relay(
+    stream: std::net::TcpStream,
+    mut input: impl std::io::Read + Send + 'static,
+    mut output: impl std::io::Write,
+) -> anyhow::Result<()> {
+    let mut upload = stream.try_clone()?;
+    // Not joined: standard input may stay open after the connection closes.
+    std::thread::spawn(move || {
+        std::io::copy(&mut input, &mut upload).log_err();
+        upload.shutdown(std::net::Shutdown::Write).log_err();
+    });
+    let mut download = stream;
+    std::io::copy(&mut download, &mut output)?;
+    output.flush()?;
+    Ok(())
 }
 
 pub static VERSION: LazyLock<String> = LazyLock::new(|| match *RELEASE_CHANNEL {
@@ -1238,6 +1268,23 @@ fn is_file_in_use(file_name: &OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_relay_copies_both_ways() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let echo = std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            let mut reader = connection.try_clone().unwrap();
+            std::io::copy(&mut reader, &mut connection).unwrap();
+        });
+        let stream = std::net::TcpStream::connect(address).unwrap();
+        let mut output = Vec::new();
+        let request = b"GET / HTTP/1.1\r\n".to_vec();
+        relay(stream, std::io::Cursor::new(request), &mut output).unwrap();
+        echo.join().unwrap();
+        assert_eq!(output, b"GET / HTTP/1.1\r\n");
+    }
 
     #[cfg(unix)]
     mod unix {

@@ -883,6 +883,34 @@ impl RemoteConnection for DockerExecConnection {
         Err(anyhow::anyhow!("Not currently supported for docker_exec"))
     }
 
+    /// Docker can't publish a port of a running container, so connections go through the
+    /// remote server's `relay-port`, one `docker exec` each.
+    fn build_port_relay_command(&self, port: u16) -> Option<CommandTemplate> {
+        let binary = self
+            .remote_binary_relpath
+            .as_ref()?
+            .display(self.path_style())
+            .into_owned();
+        let (program, mut args) = self.connection_options.container_program();
+        args.extend([
+            "exec".to_string(),
+            "-u".to_string(),
+            self.connection_options.remote_user.clone(),
+            "-w".to_string(),
+            self.remote_dir_for_server.clone(),
+            "-i".to_string(),
+            self.connection_options.container_id.to_string(),
+            binary,
+            "relay-port".to_string(),
+            port.to_string(),
+        ]);
+        Some(CommandTemplate {
+            program,
+            args,
+            env: Default::default(),
+        })
+    }
+
     fn connection_options(&self) -> RemoteConnectionOptions {
         RemoteConnectionOptions::Docker(self.connection_options.clone())
     }

@@ -992,6 +992,10 @@ impl RemoteClient {
         connection.build_forward_ports_command(forwards)
     }
 
+    pub fn build_port_relay_command(&self, port: u16) -> Option<CommandTemplate> {
+        self.remote_connection()?.build_port_relay_command(port)
+    }
+
     pub fn upload_directory(
         &self,
         src_path: PathBuf,
@@ -1458,6 +1462,11 @@ pub trait RemoteConnection: Send + Sync {
         &self,
         forwards: Vec<(u16, String, u16)>,
     ) -> Result<CommandTemplate>;
+    /// A command whose standard input and output are a connection to `port` on the remote
+    /// machine's `localhost`, for connections that can't forward ports.
+    fn build_port_relay_command(&self, _port: u16) -> Option<CommandTemplate> {
+        None
+    }
     fn connection_options(&self) -> RemoteConnectionOptions;
     fn path_style(&self) -> PathStyle;
     /// The remote platform (OS and architecture), detected during connection setup.
