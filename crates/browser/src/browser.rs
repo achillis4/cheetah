@@ -1205,6 +1205,12 @@ pub fn url_from_input(input: &str, search_url: &str) -> String {
     if input.starts_with('/') {
         return format!("file://{input}");
     }
+    // Such as `C:\site\index.html` on Windows.
+    if Path::new(input).is_absolute()
+        && let Ok(url) = url::Url::from_file_path(input)
+    {
+        return url.into();
+    }
     let host = input.split(['/', '?', '#']).next().unwrap_or_default();
     let host_name = host.split(':').next().unwrap_or_default();
     if host_name == "localhost" || host_name.parse::<std::net::Ipv4Addr>().is_ok() {
@@ -4505,6 +4511,7 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
     use project::{FakeFs, Project};
     use std::cell::RefCell;
+    use util::path;
     use workspace::{AppState, MultiWorkspace};
 
     #[derive(Default)]
@@ -6622,17 +6629,17 @@ mod tests {
             workspace.project().read(cx).fs().as_fake()
         });
         fs.insert_tree(
-            "/site",
+            path!("/site"),
             serde_json::json!({"index.html": "<p>hi</p>", "style.css": ""}),
         )
         .await;
-        let view = open_page("/site/index.html", &workspace, cx);
+        let view = open_page(path!("/site/index.html"), &workspace, cx);
         cx.run_until_parked();
         take_calls(&log);
 
-        fs.insert_file("/site/style.css", b"p { color: red }".to_vec())
+        fs.insert_file(path!("/site/style.css"), b"p { color: red }".to_vec())
             .await;
-        fs.insert_file("/site/index.html", b"<p>hello</p>".to_vec())
+        fs.insert_file(path!("/site/index.html"), b"<p>hello</p>".to_vec())
             .await;
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
@@ -6641,7 +6648,7 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             view.toggle_auto_reload(&ToggleAutoReload, window, cx)
         });
-        fs.insert_file("/site/style.css", b"".to_vec()).await;
+        fs.insert_file(path!("/site/style.css"), b"".to_vec()).await;
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(take_calls(&log), Vec::<String>::new());
@@ -6955,6 +6962,11 @@ mod tests {
             "http://127.0.0.1:8080/x"
         );
         assert_eq!(url_from_input("/tmp/page.html"), "file:///tmp/page.html");
+        #[cfg(windows)]
+        assert_eq!(
+            url_from_input(r"C:\site\index.html"),
+            "file:///C:/site/index.html"
+        );
         assert_eq!(url_from_input("about:blank"), "about:blank");
         assert_eq!(
             url_from_input("rust borrow checker"),
