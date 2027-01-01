@@ -1,5 +1,7 @@
 //! What extensions show through Cheetah's API: their commands in the command palette, and web
-//! views in tabs.
+//! views in tabs and docked panels.
+
+mod panels;
 
 use std::{path::Path, sync::Arc};
 
@@ -33,13 +35,34 @@ pub struct RunCommand {
     pub args: Option<serde_json::Value>,
 }
 
+/// Shows a panel that an extension declares.
+#[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = extension_ui)]
+#[serde(deny_unknown_fields)]
+pub struct ShowPanel {
+    /// The extension's id.
+    pub extension: String,
+    /// The panel's id in the extension's manifest.
+    pub panel: String,
+}
+
 pub fn init(cx: &mut App) {
     ExtensionHostProxy::default_global(cx).register_ui_proxy(UiProxy);
     cx.set_global(ExtensionUi::default());
-    cx.observe_new(|workspace: &mut Workspace, _, _| {
+    cx.observe_new(|workspace: &mut Workspace, window, cx| {
         workspace.register_action(|_, action: &RunCommand, _, cx| {
             run_command(action.clone(), cx);
         });
+        workspace.register_action(|workspace, action: &ShowPanel, window, cx| {
+            let extension: Arc<str> = action.extension.as_str().into();
+            if let Err(error) = panels::show_panel(workspace, &extension, &action.panel, window, cx)
+            {
+                show_error(format!("{error:#}"), cx);
+            }
+        });
+        if let Some(window) = window {
+            panels::add_panels(workspace, window, cx);
+        }
     })
     .detach();
 }
@@ -92,6 +115,7 @@ struct LoadedExtension {
 #[derive(Default)]
 struct ExtensionUi {
     extensions: HashMap<Arc<str>, LoadedExtension>,
+    panels: Vec<panels::PanelDeclaration>,
     webviews: HashMap<u32, OpenWebview>,
     next_webview: u32,
 }
@@ -102,6 +126,29 @@ struct OpenWebview {
     extension: Arc<str>,
     id: String,
     view: WeakEntity<BrowserView>,
+    /// Whether it is shown in a panel rather than a tab.
+    panel: bool,
+}
+
+fn workspaces(cx: &App) -> Vec<Entity<Workspace>> {
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>())
+        .filter_map(|window| window.read(cx).ok())
+        .flat_map(|multi_workspace| multi_workspace.workspaces().cloned().collect::<Vec<_>>())
+        .collect()
+}
+
+/// Closes a web view's tab or drops it from its panel.
+fn close_webview_handle(handle: u32, cx: &mut App) {
+    let Some(webview) = cx.global::<ExtensionUi>().webviews.get(&handle) else {
+        return;
+    };
+    if webview.panel {
+        panels::close_panel_view(handle, cx);
+    } else if let Some(view) = webview.view.upgrade() {
+        close_view(&view, cx);
+    }
 }
 
 fn palette_owner(extension_id: &str) -> String {
@@ -196,20 +243,37 @@ fn close_view(view: &Entity<BrowserView>, cx: &mut App) {
 }
 
 fn register(manifest: &ExtensionManifest, calls: Arc<dyn ExtensionCalls>, cx: &mut App) {
-    let commands = manifest
-        .commands
-        .iter()
-        .map(|(id, command)| ExtraCommand {
-            name: format!("{}: {}", manifest.name, command.title).into(),
-            action: Box::new(RunCommand {
-                extension: manifest.id.to_string(),
-                command: id.to_string(),
-                args: None,
-            }),
-        })
+    let commands = manifest.commands.iter().map(|(id, command)| ExtraCommand {
+        name: format!("{}: {}", manifest.name, command.title).into(),
+        action: Box::new(RunCommand {
+            extension: manifest.id.to_string(),
+            command: id.to_string(),
+            args: None,
+        }),
+    });
+    let declarations = panels::declarations(manifest);
+    let commands = commands
+        .chain(declarations.iter().map(|panel| {
+            ExtraCommand {
+                name: t!(
+                    "{extension}: Show {panel}",
+                    extension = manifest.name,
+                    panel = panel.title
+                )
+                .to_string()
+                .into(),
+                action: Box::new(ShowPanel {
+                    extension: manifest.id.to_string(),
+                    panel: panel.id.to_string(),
+                }),
+            }
+        }))
         .collect();
     CommandPaletteExtraCommands::set(palette_owner(&manifest.id), commands, cx);
-    cx.global_mut::<ExtensionUi>().extensions.insert(
+    let ui = cx.global_mut::<ExtensionUi>();
+    ui.panels.retain(|panel| panel.extension != manifest.id);
+    ui.panels.extend(declarations);
+    ui.extensions.insert(
         manifest.id.clone(),
         LoadedExtension {
             name: manifest.name.clone(),
@@ -229,13 +293,15 @@ impl ExtensionUiProxy for UiProxy {
         CommandPaletteExtraCommands::remove(&palette_owner(&extension_id), cx);
         let ui = cx.global_mut::<ExtensionUi>();
         ui.extensions.remove(&extension_id);
-        let views = ui
+        // Panels drop their pages when their declarations go.
+        ui.panels.retain(|panel| panel.extension != extension_id);
+        let tabs = ui
             .webviews
             .values()
-            .filter(|webview| webview.extension == extension_id)
+            .filter(|webview| webview.extension == extension_id && !webview.panel)
             .filter_map(|webview| webview.view.upgrade())
             .collect::<Vec<_>>();
-        for view in views {
+        for view in tabs {
             close_view(&view, cx);
         }
     }
@@ -246,7 +312,15 @@ impl ExtensionUiProxy for UiProxy {
         request: WebviewRequest,
         cx: &mut App,
     ) -> Result<u32> {
-        anyhow::ensure!(!request.panel, "web view panels aren't available yet");
+        if request.panel {
+            let (window, workspace) =
+                active_workspace(cx).context("there is no window to show the panel in")?;
+            return window.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    panels::show_panel(workspace, &extension_id, &request.id, window, cx)
+                })
+            })?;
+        }
         let ui = cx.global::<ExtensionUi>();
         let extension = ui
             .extensions
@@ -254,7 +328,7 @@ impl ExtensionUiProxy for UiProxy {
             .map(|extension| extension.calls.clone())
             .context("the extension isn't loaded")?;
         let open = ui.webviews.iter().find_map(|(handle, webview)| {
-            (webview.extension == extension_id && webview.id == request.id)
+            (webview.extension == extension_id && webview.id == request.id && !webview.panel)
                 .then(|| Some((*handle, webview.view.upgrade()?)))
                 .flatten()
         });
@@ -311,6 +385,7 @@ impl ExtensionUiProxy for UiProxy {
                 extension: extension_id,
                 id: request.id,
                 view: view.downgrade(),
+                panel: false,
             },
         );
         Ok(handle)
@@ -340,9 +415,7 @@ impl ExtensionUiProxy for UiProxy {
     }
 
     fn close_webview(&self, _: Arc<str>, webview: u32, cx: &mut App) {
-        if let Ok(view) = open_view(webview, cx) {
-            close_view(&view, cx);
-        }
+        close_webview_handle(webview, cx);
     }
 }
 
@@ -398,7 +471,7 @@ mod tests {
     use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, Window};
     use parking_lot::Mutex;
     use project::{FakeFs, Project};
-    use workspace::AppState;
+    use workspace::{AppState, dock::Panel as _};
 
     #[derive(Default)]
     struct Log {
@@ -498,8 +571,9 @@ mod tests {
         std::mem::take(&mut log.lock().calls)
     }
 
-    #[gpui::test]
-    async fn test_commands_and_webview_tabs(cx: &mut TestAppContext) {
+    async fn setup(
+        cx: &mut TestAppContext,
+    ) -> (SharedLog, SharedLog, Entity<Workspace>, VisualTestContext) {
         let engine_log = SharedLog::default();
         let extension_log = SharedLog::default();
         cx.update(|cx| {
@@ -518,7 +592,96 @@ mod tests {
                 multi_workspace.workspace().clone()
             })
             .unwrap();
-        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let cx = VisualTestContext::from_window(window.into(), cx);
+        (engine_log, extension_log, workspace, cx)
+    }
+
+    #[gpui::test]
+    async fn test_webview_panels(cx: &mut TestAppContext) {
+        let (engine_log, extension_log, workspace, mut cx) = setup(cx).await;
+        let cx = &mut cx;
+        let manifest: ExtensionManifest = toml::from_str(
+            r#"
+            id = "test"
+            name = "Test"
+            version = "0.1.0"
+            schema_version = 1
+
+            [webview_panels.notes]
+            title = "Notes"
+            dock = "left"
+            entry = "notes.html"
+            icon = "file_text"
+            "#,
+        )
+        .unwrap();
+        let panel_enabled = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .panel::<panels::ExtensionPanel<panels::Left>>(cx)
+                    .is_some_and(|panel| panel.read(cx).enabled(cx))
+            })
+        };
+        assert!(!panel_enabled(cx));
+        cx.update(|_, cx| register(&manifest, Arc::new(FakeCalls(extension_log.clone())), cx));
+        assert!(panel_enabled(cx));
+        let commands = cx.update(|_, cx| CommandPaletteExtraCommands::commands(cx));
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].0.as_ref(), "Test: Show Notes");
+
+        let handle = cx
+            .cx
+            .update(|cx| {
+                UiProxy.open_webview(
+                    "test".into(),
+                    WebviewRequest {
+                        id: "notes".into(),
+                        title: String::new(),
+                        panel: true,
+                        entry: None,
+                        enable_scripts: true,
+                        retain_when_hidden: true,
+                    },
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            take(&engine_log),
+            [
+                "webview test notes.html scripts=true",
+                "navigate cheetah-webview://test/notes.html",
+            ]
+        );
+        assert!(workspace.read_with(cx, |workspace, cx| workspace.left_dock().read(cx).is_open()));
+
+        let events = engine_log.lock().events.clone().unwrap();
+        events
+            .unbounded_send(BrowserEvent::WebviewMessage(serde_json::json!({ "n": 1 })))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            take(&extension_log),
+            [format!(r#"message {handle} notes {{"n":1}}"#)]
+        );
+
+        cx.cx
+            .update(|cx| UiProxy.close_webview("test".into(), handle, cx));
+        cx.update(|_, _| {});
+        cx.run_until_parked();
+        assert_eq!(take(&extension_log), [format!("closed {handle} notes")]);
+
+        cx.cx
+            .update(|cx| UiProxy.unregister_extension_ui("test".into(), cx));
+        cx.run_until_parked();
+        assert!(!panel_enabled(cx));
+    }
+
+    #[gpui::test]
+    async fn test_commands_and_webview_tabs(cx: &mut TestAppContext) {
+        let (engine_log, extension_log, workspace, mut cx) = setup(cx).await;
+        let cx = &mut cx;
 
         let manifest: ExtensionManifest = toml::from_str(
             r#"

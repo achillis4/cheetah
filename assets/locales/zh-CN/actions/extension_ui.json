@@ -2,5 +2,21 @@
   "extension_ui::RunCommand": {
     "name": "运行命令",
     "description": "运行扩展声明的命令。"
+  },
+  "extension_ui::ShowPanel": {
+    "name": "显示面板",
+    "description": "显示扩展声明的面板。"
+  },
+  "extension_ui::ToggleBottomPanel": {
+    "name": "切换底部面板",
+    "description": "显示或隐藏底部停靠栏中的扩展面板。"
+  },
+  "extension_ui::ToggleLeftPanel": {
+    "name": "切换左侧面板",
+    "description": "显示或隐藏左侧停靠栏中的扩展面板。"
+  },
+  "extension_ui::ToggleRightPanel": {
+    "name": "切换右侧面板",
+    "description": "显示或隐藏右侧停靠栏中的扩展面板。"
   }
 }
