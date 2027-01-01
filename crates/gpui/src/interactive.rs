@@ -798,6 +798,74 @@ pub enum PlatformInput {
 }
 
 impl PlatformInput {
+    /// Multiplies every position in the event, and pixel scroll distances, by `factor`. The
+    /// window uses this to convert platform points into its zoomed logical pixels.
+    pub(crate) fn scale_positions(self, factor: f32) -> Self {
+        if factor == 1. {
+            return self;
+        }
+        let scale = |position: Point<Pixels>| position.map(|value| value * factor);
+        match self {
+            PlatformInput::MouseDown(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::MouseDown(event)
+            }
+            PlatformInput::MouseUp(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::MouseUp(event)
+            }
+            PlatformInput::MouseMove(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::MouseMove(event)
+            }
+            PlatformInput::MousePressure(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::MousePressure(event)
+            }
+            PlatformInput::MouseExited(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::MouseExited(event)
+            }
+            PlatformInput::ScrollWheel(mut event) => {
+                event.position = scale(event.position);
+                if let ScrollDelta::Pixels(delta) = event.delta {
+                    event.delta = ScrollDelta::Pixels(scale(delta));
+                }
+                PlatformInput::ScrollWheel(event)
+            }
+            PlatformInput::Pinch(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::Pinch(event)
+            }
+            PlatformInput::LongPress(mut event) => {
+                event.start_position = scale(event.start_position);
+                event.position = scale(event.position);
+                PlatformInput::LongPress(event)
+            }
+            PlatformInput::FileDrop(event) => PlatformInput::FileDrop(match event {
+                FileDropEvent::Entered { position, paths } => FileDropEvent::Entered {
+                    position: scale(position),
+                    paths,
+                },
+                FileDropEvent::Pending { position } => FileDropEvent::Pending {
+                    position: scale(position),
+                },
+                FileDropEvent::Submit { position } => FileDropEvent::Submit {
+                    position: scale(position),
+                },
+                event @ (FileDropEvent::Exited | FileDropEvent::Ended) => event,
+            }),
+            PlatformInput::Touch(mut event) => {
+                event.position = scale(event.position);
+                event.predicted_position = event.predicted_position.map(scale);
+                PlatformInput::Touch(event)
+            }
+            event @ (PlatformInput::KeyDown(_)
+            | PlatformInput::KeyUp(_)
+            | PlatformInput::ModifiersChanged(_)) => event,
+        }
+    }
+
     pub(crate) fn mouse_event(&self) -> Option<&dyn Any> {
         match self {
             PlatformInput::KeyDown { .. } => None,

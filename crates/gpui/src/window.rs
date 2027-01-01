@@ -1304,6 +1304,7 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    zoom: f32,
     pub(crate) bounds_observers: SubscriberSet<(), AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SubscriberSet<(), AnyObserver>,
@@ -1550,11 +1551,16 @@ impl Window {
 
         let display_id = platform_window.display().map(|display| display.id());
         let sprite_atlas = platform_window.sprite_atlas();
-        let mouse_position = platform_window.mouse_position();
+        let mouse_position = platform_window
+            .mouse_position()
+            .map(|value| value * (1. / cx.window_zoom));
         let modifiers = platform_window.modifiers();
         let capslock = platform_window.capslock();
-        let content_size = platform_window.content_size();
-        let scale_factor = platform_window.scale_factor();
+        let zoom = cx.window_zoom;
+        let content_size = platform_window
+            .content_size()
+            .map(|value| value * (1. / zoom));
+        let scale_factor = platform_window.scale_factor() * zoom;
         let appearance = platform_window.appearance();
         let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
         let invalidator = WindowInvalidator::new(handle.window_id());
@@ -1893,7 +1899,10 @@ impl Window {
             let mut cx = cx.to_async();
             Box::new(move |event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        let event = event.scale_positions(1. / window.zoom);
+                        window.dispatch_event(event, cx)
+                    })
                     .log_err()
                     .unwrap_or(DispatchEventResult::default())
             })
@@ -2015,6 +2024,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            zoom,
             bounds_observers: SubscriberSet::new(),
             appearance,
             appearance_observers: SubscriberSet::new(),
@@ -2319,7 +2329,16 @@ impl Window {
     /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.
     /// - `None` resets the region to the default, so the whole window receives input again.
     pub fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
-        self.platform_window.set_input_region(region);
+        match region {
+            Some(region) if self.zoom != 1. => {
+                let region = region
+                    .iter()
+                    .map(|bounds| bounds.map(|value| value * self.zoom))
+                    .collect::<Vec<_>>();
+                self.platform_window.set_input_region(Some(&region));
+            }
+            region => self.platform_window.set_input_region(region),
+        }
     }
 
     /// Return the `WindowBounds` to indicate that how a window should be opened
@@ -2632,10 +2651,16 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
+        self.scale_factor = self.platform_window.scale_factor() * self.zoom;
+        self.viewport_size = self
+            .platform_window
+            .content_size()
+            .map(|value| value * (1. / self.zoom));
         self.display_id = self.platform_window.display().map(|display| display.id());
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = self
+            .platform_window
+            .mouse_position()
+            .map(|value| value * (1. / self.zoom));
 
         self.refresh();
 
@@ -2644,7 +2669,30 @@ impl Window {
             .retain(&(), |callback| callback(self, cx));
     }
 
+    /// The factor by which everything in the window is zoomed. One of the window's logical
+    /// pixels, the unit elements lay out in, covers this many of the platform's points.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Zooms everything in the window. The viewport, input positions and everything handed to
+    /// the platform are converted, so elements keep working in logical pixels, and text is
+    /// rasterized at the zoomed size rather than stretched.
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut App) {
+        if !zoom.is_finite() || zoom <= 0. || zoom == self.zoom {
+            return;
+        }
+        self.zoom = zoom;
+        if let Some(inset) = self.client_inset {
+            self.platform_window.set_client_inset(inset * zoom);
+        }
+        self.bounds_changed(cx);
+        self.invalidate_character_coordinates();
+    }
+
     /// Returns the bounds of the current window in the global coordinate space, which could span across multiple displays.
+    ///
+    /// These are screen coordinates in platform points, so the window's zoom doesn't apply.
     pub fn bounds(&self) -> Bounds<Pixels> {
         self.platform_window.bounds()
     }
@@ -2675,7 +2723,8 @@ impl Window {
 
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
-        self.platform_window.resize(size);
+        self.platform_window
+            .resize(size.map(|value| value * self.zoom));
     }
 
     /// Returns whether or not the window is currently fullscreen
@@ -2741,7 +2790,8 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window
+            .show_window_menu(position.map(|value| value * self.zoom))
     }
 
     /// Handle window movement for Linux and macOS.
@@ -2755,7 +2805,7 @@ impl Window {
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
-        self.platform_window.set_client_inset(inset);
+        self.platform_window.set_client_inset(inset * self.zoom);
     }
 
     /// Returns the client_inset value by [`Self::set_client_inset`].
@@ -5172,8 +5222,12 @@ impl Window {
                     })
                     .map(|hitbox| hitbox.bounds.intersect(&hitbox.content_mask.bounds))
                     .filter(|occluder| occluder.intersects(&bounds))
+                    .map(|occluder| occluder.map(|value| value * self.zoom))
                     .collect();
-                NativeViewHole { bounds, occluders }
+                NativeViewHole {
+                    bounds: bounds.map(|value| value * self.zoom),
+                    occluders,
+                }
             })
             .collect();
         if !holes.is_empty() || self.published_native_view_holes {
@@ -6523,7 +6577,9 @@ impl Window {
         self.on_next_frame(|window, cx| {
             if let Some(mut input_handler) = window.platform_window.take_input_handler() {
                 if let Some(bounds) = input_handler.selected_bounds(window, cx) {
-                    window.platform_window.update_ime_position(bounds);
+                    window
+                        .platform_window
+                        .update_ime_position(bounds.map(|value| value * window.zoom));
                 }
                 window.platform_window.set_input_handler(input_handler);
             }
@@ -8716,6 +8772,129 @@ mod tests {
             "failed to drop the file: {update_result:?}"
         );
         assert_eq!(drop_count.get(), 1);
+    }
+
+    struct ZoomTarget {
+        mouse_downs: Rc<RefCell<Vec<Point<Pixels>>>>,
+    }
+
+    impl Render for ZoomTarget {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mouse_downs = self.mouse_downs.clone();
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .id("target")
+                        .absolute()
+                        .left(px(100.))
+                        .top(px(100.))
+                        .size(px(20.))
+                        .on_mouse_down(MouseButton::Left, move |event, _, _| {
+                            mouse_downs.borrow_mut().push(event.position);
+                        }),
+                )
+                .child(
+                    canvas(
+                        |_, window, _| {
+                            window.insert_hitbox(
+                                Bounds::new(point(px(10.), px(10.)), size(px(50.), px(40.))),
+                                crate::HitboxBehavior::NativeViewHole,
+                            )
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn zoom_converts_geometry_at_the_window_edges(cx: &mut TestAppContext) {
+        let mouse_downs = Rc::new(RefCell::new(Vec::new()));
+        let window: AnyWindowHandle = cx
+            .add_window({
+                let mouse_downs = mouse_downs.clone();
+                move |_, _| ZoomTarget { mouse_downs }
+            })
+            .into();
+        let test_window = cx.test_window(window);
+        let (content_size, platform_scale) = cx
+            .update_window(window, |_, window, _| {
+                (window.viewport_size(), window.scale_factor())
+            })
+            .expect("window is open");
+
+        cx.update(|cx| cx.set_window_zoom(1.5));
+        let (viewport_size, scale_factor) = cx
+            .update_window(window, |_, window, cx| {
+                window.draw(cx).clear(cx);
+                (window.viewport_size(), window.scale_factor())
+            })
+            .expect("window is open");
+        assert_eq!(viewport_size, content_size.map(|value| value * (1. / 1.5)));
+        assert_eq!(scale_factor, platform_scale * 1.5);
+
+        // The platform's points are 1.5 logical pixels each.
+        let mut test_window_for_input = test_window.clone();
+        test_window_for_input.simulate_input(PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(165.), px(165.)),
+            ..Default::default()
+        }));
+        assert_eq!(*mouse_downs.borrow(), [point(px(110.), px(110.))]);
+
+        let holes = test_window.native_view_holes();
+        assert_eq!(holes.len(), 1);
+        assert_eq!(
+            holes[0].bounds,
+            Bounds::new(point(px(15.), px(15.)), size(px(75.), px(60.)))
+        );
+
+        // Windows opened later start at the app's zoom.
+        let later: AnyWindowHandle = cx
+            .add_window(|_, _| ZoomTarget {
+                mouse_downs: Rc::default(),
+            })
+            .into();
+        let zoom = cx
+            .update_window(later, |_, window, _| window.zoom())
+            .expect("window is open");
+        assert_eq!(zoom, 1.5);
+    }
+
+    #[test]
+    fn zoom_scales_event_positions_and_pixel_scrolls() {
+        let event = PlatformInput::ScrollWheel(crate::ScrollWheelEvent {
+            position: point(px(30.), px(60.)),
+            delta: crate::ScrollDelta::Pixels(point(px(3.), px(-9.))),
+            ..Default::default()
+        })
+        .scale_positions(1. / 3.);
+        let PlatformInput::ScrollWheel(event) = event else {
+            panic!("expected a scroll event");
+        };
+        assert_eq!(event.position, point(px(10.), px(20.)));
+        assert!(
+            matches!(event.delta, crate::ScrollDelta::Pixels(delta) if delta == point(px(1.), px(-3.))),
+            "pixel scrolls are scaled: {:?}",
+            event.delta
+        );
+
+        let event = PlatformInput::ScrollWheel(crate::ScrollWheelEvent {
+            delta: crate::ScrollDelta::Lines(point(3., 1.)),
+            ..Default::default()
+        })
+        .scale_positions(0.5);
+        let PlatformInput::ScrollWheel(event) = event else {
+            panic!("expected a scroll event");
+        };
+        assert!(
+            matches!(event.delta, crate::ScrollDelta::Lines(delta) if delta == point(3., 1.)),
+            "line scrolls are not scaled: {:?}",
+            event.delta
+        );
     }
 
     #[gpui::test]

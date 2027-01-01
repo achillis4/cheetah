@@ -1,6 +1,6 @@
 use crate::{
     AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTile, Bounds, DevicePixels,
-    DispatchEventResult, GpuSpecs, Pixels, PlatformAtlas, PlatformDisplay,
+    DispatchEventResult, GpuSpecs, NativeViewHole, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
     PromptButton, RequestFrameOptions, Scene, Size, TestPlatform, TextInputConfiguration, TileId,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams,
@@ -49,6 +49,8 @@ pub(crate) struct TestWindowState {
     appearance: WindowAppearance,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    native_view_holes: Vec<NativeViewHole>,
+    ime_position: Option<Bounds<Pixels>>,
 }
 
 #[derive(Clone)]
@@ -114,6 +116,8 @@ impl TestWindow {
             appearance: WindowAppearance::Light,
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            native_view_holes: Vec::new(),
+            ime_position: None,
         })))
     }
     pub fn simulate_scheduled_frame(&self) -> bool {
@@ -233,6 +237,16 @@ impl TestWindow {
 
     pub fn external_drag_files(&self) -> Vec<(PathBuf, bool)> {
         self.0.lock().external_drag_files.clone()
+    }
+
+    /// The native view holes the window last published.
+    pub fn native_view_holes(&self) -> Vec<NativeViewHole> {
+        self.0.lock().native_view_holes.clone()
+    }
+
+    /// Where the window last put the input method's candidate window.
+    pub fn ime_position(&self) -> Option<Bounds<Pixels>> {
+        self.0.lock().ime_position
     }
 
     pub fn set_start_external_drag_result(&self, result: bool) {
@@ -495,7 +509,13 @@ impl PlatformWindow for TestWindow {
         state.start_external_drag_result
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        self.0.lock().ime_position = Some(bounds);
+    }
+
+    fn set_native_view_holes(&self, holes: Vec<NativeViewHole>) {
+        self.0.lock().native_view_holes = holes;
+    }
 
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None

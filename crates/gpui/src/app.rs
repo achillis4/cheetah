@@ -763,6 +763,7 @@ pub struct App {
     /// Whether the app was created by [`Application::new_inaccessible`]. No
     /// accesskit APIs will be called when this flag is set.
     pub(crate) accessibility_force_disabled: bool,
+    pub(crate) window_zoom: f32,
     flushing_effects: bool,
     pending_updates: usize,
     quit_mode: QuitMode,
@@ -863,6 +864,7 @@ impl App {
                 reduce_motion: false,
                 synced_animation_epoch,
                 accessibility_force_disabled: false,
+                window_zoom: 1.,
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,
@@ -1246,6 +1248,32 @@ impl App {
             .keys()
             .flat_map(|window_id| self.window_handles.get(&window_id).copied())
             .collect()
+    }
+
+    /// The zoom that windows open with. See [`Window::zoom`].
+    pub fn window_zoom(&self) -> f32 {
+        self.window_zoom
+    }
+
+    /// Zooms every open window, and the windows opened later. See [`Window::set_zoom`].
+    pub fn set_window_zoom(&mut self, zoom: f32) {
+        if !zoom.is_finite() || zoom <= 0. {
+            return;
+        }
+        self.window_zoom = zoom;
+        for window in self.windows() {
+            // A window that is being updated right now can't be reached until it is done.
+            if window
+                .update(self, |_, window, cx| window.set_zoom(zoom, cx))
+                .is_err()
+            {
+                self.defer(move |cx| {
+                    window
+                        .update(cx, |_, window, cx| window.set_zoom(cx.window_zoom, cx))
+                        .ok();
+                });
+            }
+        }
     }
 
     /// Returns the window handles ordered by their appearance on screen, front to back.
