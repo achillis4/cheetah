@@ -180,9 +180,16 @@ define_class!(
                 dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential),
             >,
         ) {
-            let space = challenge.protectionSpace();
-            let method = space.authenticationMethod();
             let completion_handler = completion_handler.copy();
+            let Some(space) = protection_space(challenge) else {
+                completion_handler.call((
+                    NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
+                    std::ptr::null_mut(),
+                ));
+                return;
+            };
+            let previous_failure_count = previous_failure_count(challenge);
+            let method = space.authenticationMethod();
             // SAFETY: Foundation's constant strings.
             let (server_trust, login_methods) = unsafe {
                 (
@@ -199,13 +206,9 @@ define_class!(
             } else if login_methods
                 .iter()
                 .any(|login_method| method.isEqualToString(login_method))
-                && challenge.previousFailureCount() <= MAX_CREDENTIAL_RETRIES
+                && previous_failure_count <= MAX_CREDENTIAL_RETRIES
             {
-                self.ask_for_credentials(
-                    &space,
-                    challenge.previousFailureCount() > 0,
-                    completion_handler,
-                );
+                self.ask_for_credentials(&space, previous_failure_count > 0, completion_handler);
             } else {
                 completion_handler.call((
                     NSURLSessionAuthChallengeDisposition::PerformDefaultHandling,
@@ -793,4 +796,36 @@ fn failing_url(error: &NSError) -> Option<String> {
     let url = user_info.objectForKey(&NSString::from_str("NSErrorFailingURLStringKey"))?;
     let url = url.downcast::<NSString>().ok()?;
     Some(url.to_string())
+}
+
+// WebKit's challenge (`WKNSURLAuthenticationChallenge`) forwards these messages to the challenge
+// it wraps rather than implementing them. objc2's checks in debug builds look the method up on
+// the class, find nothing and panic, so the two messages are sent without those checks.
+fn protection_space(
+    challenge: &NSURLAuthenticationChallenge,
+) -> Option<Retained<NSURLProtectionSpace>> {
+    // SAFETY: `protectionSpace` takes no arguments and returns an object, which is what the
+    // function type says. `objc_msgSend` must be called through a function pointer of the
+    // method's actual type.
+    let space = unsafe {
+        let send: unsafe extern "C-unwind" fn(
+            &NSURLAuthenticationChallenge,
+            objc2::runtime::Sel,
+        ) -> *mut NSURLProtectionSpace =
+            std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn());
+        send(challenge, objc2::sel!(protectionSpace))
+    };
+    // SAFETY: the protection space is returned autoreleased, and retaining it keeps it alive.
+    unsafe { Retained::retain(space) }
+}
+
+fn previous_failure_count(challenge: &NSURLAuthenticationChallenge) -> isize {
+    // SAFETY: as in `protection_space`; `previousFailureCount` returns an `NSInteger`.
+    unsafe {
+        let send: unsafe extern "C-unwind" fn(
+            &NSURLAuthenticationChallenge,
+            objc2::runtime::Sel,
+        ) -> isize = std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn());
+        send(challenge, objc2::sel!(previousFailureCount))
+    }
 }
