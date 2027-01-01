@@ -720,6 +720,8 @@ pub trait NativeViewVisual {
     fn set_origin(&self, origin: Point<DevicePixels>) -> anyhow::Result<()>;
     /// Commits what the native view changed in the visual.
     fn commit(&self) -> anyhow::Result<()>;
+    /// Another visual in the same window, for a page the native view opens, such as a popup.
+    fn create_sibling(&self) -> anyhow::Result<Box<dyn NativeViewVisual>>;
 }
 
 impl NativeViewHole {

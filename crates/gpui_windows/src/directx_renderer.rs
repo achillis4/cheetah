@@ -156,6 +156,26 @@ impl NativeViewVisual for CompositionNativeView {
         unsafe { self.device.Commit() }?;
         Ok(())
     }
+
+    fn create_sibling(&self) -> Result<Box<dyn NativeViewVisual>> {
+        add_native_view(&self.device, &self.container)
+    }
+}
+
+fn add_native_view(
+    device: &IDCompositionDevice,
+    container: &IDCompositionVisual,
+) -> Result<Box<dyn NativeViewVisual>> {
+    let visual = unsafe { device.CreateVisual() }?;
+    unsafe {
+        container.AddVisual(&visual, true, None::<&IDCompositionVisual>)?;
+        device.Commit()?;
+    }
+    Ok(Box::new(CompositionNativeView {
+        device: device.clone(),
+        container: container.clone(),
+        visual,
+    }))
 }
 
 impl Drop for CompositionNativeView {
@@ -1156,17 +1176,7 @@ impl DirectComposition {
     }
 
     fn create_native_view_visual(&self) -> Result<Box<dyn NativeViewVisual>> {
-        let visual = unsafe { self.comp_device.CreateVisual() }?;
-        unsafe {
-            self.native_views
-                .AddVisual(&visual, true, None::<&IDCompositionVisual>)?;
-            self.comp_device.Commit()?;
-        }
-        Ok(Box::new(CompositionNativeView {
-            device: self.comp_device.clone(),
-            container: self.native_views.clone(),
-            visual,
-        }))
+        add_native_view(&self.comp_device, &self.native_views)
     }
 }
 
