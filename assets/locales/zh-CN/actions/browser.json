@@ -1,4 +1,8 @@
 {
+  "browser::AddAreaScreenshotToChat": {
+    "name": "将区域截图添加到聊天",
+    "description": "让你在页面上拖出一个矩形，并将其截图附加到聊天。"
+  },
   "browser::AddConsoleLogsToChat": {
     "name": "将控制台日志添加到聊天",
     "description": "将智能体页面记录的控制台消息添加到聊天。"

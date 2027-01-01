@@ -1,4 +1,5 @@
 {
+  "Add Area Screenshot to Chat": "将区域截图添加到聊天",
   "Add Console Logs to Chat": "将控制台日志添加到聊天",
   "Add Element to Chat": "将元素添加到聊天",
   "Add Screenshot to Chat": "将截图添加到聊天",
@@ -33,6 +34,7 @@
   "Download failed": "下载失败",
   "Downloaded {name}": "已下载 {name}",
   "Downloading {name}…": "正在下载 {name}…",
+  "Drag to select an area of the page. Press Escape to cancel.": "拖动以选择页面的一个区域。按 Escape 取消。",
   "Duplicate Tab": "复制标签页",
   "Emulate Device…": "模拟设备…",
   "Enter a URL above to get started.": "在上方输入网址即可开始。",

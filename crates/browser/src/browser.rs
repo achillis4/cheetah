@@ -112,6 +112,8 @@ actions!(
         ToggleDevTools,
         /// Attaches a screenshot of the page to the chat.
         AddScreenshotToChat,
+        /// Lets you drag a rectangle over the page, and attaches a screenshot of it to the chat.
+        AddAreaScreenshotToChat,
         /// Lets you pick an element of the page, and adds its markup to the chat.
         AddElementToChat,
         /// Adds the console messages an agent's page has logged to the chat.
@@ -1284,6 +1286,7 @@ pub struct BrowserView {
     content_bounds: Option<Bounds<Pixels>>,
     /// The window's zoom when the content bounds were last given to the engine.
     window_zoom: f32,
+    area_selection: Option<AreaSelection>,
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
     zoom: f32,
@@ -1768,6 +1771,7 @@ impl BrowserView {
             dialog_focus_handle: cx.focus_handle(),
             content_bounds: None,
             window_zoom: 1.,
+            area_selection: None,
             shown: false,
             zoom,
             device: None,
@@ -2823,6 +2827,177 @@ impl BrowserView {
         self.keeps_history() && self.is_browsing_tab()
     }
 
+    /// Lets the user drag a rectangle over the page. Answers with the rectangle in the page's
+    /// CSS pixels, from the top left of the viewport, or `None` when the user cancels with
+    /// Escape or the tab goes away.
+    pub fn select_area(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Option<Bounds<f32>>> {
+        let (done, selected) = oneshot::channel();
+        // A selection already under way ends, as cancelled.
+        self.finish_area_selection(None, cx);
+        if self.engine.is_some() && self.content_bounds.is_some() {
+            self.area_selection = Some(AreaSelection {
+                start: None,
+                end: None,
+                done,
+            });
+            self.focus_handle.focus(window, cx);
+        } else {
+            done.send(None).ok();
+        }
+        cx.notify();
+        selected
+    }
+
+    fn finish_area_selection(&mut self, area: Option<Bounds<f32>>, cx: &mut Context<Self>) {
+        if let Some(selection) = self.area_selection.take() {
+            selection.done.send(area).ok();
+            cx.notify();
+        }
+    }
+
+    /// The rectangle between two points in the window, within the page, in the page's CSS
+    /// pixels. `None` when it's too small to be meant as an area rather than a click.
+    fn page_area(&self, start: Point<Pixels>, end: Point<Pixels>) -> Option<Bounds<f32>> {
+        let content = self.content_bounds?;
+        let clamp = |point: Point<Pixels>| point.max(&content.origin).min(&content.bottom_right());
+        let (start, end) = (clamp(start), clamp(end));
+        let top_left = start.min(&end) - content.origin;
+        let bottom_right = start.max(&end) - content.origin;
+        let extent = bottom_right - top_left;
+        if extent.x < px(4.) || extent.y < px(4.) {
+            return None;
+        }
+        let page_zoom = self.page_zoom();
+        let to_page = |value: Pixels| f32::from(value) / page_zoom;
+        Some(Bounds::new(
+            gpui::point(to_page(top_left.x), to_page(top_left.y)),
+            size(to_page(extent.x), to_page(extent.y)),
+        ))
+    }
+
+    fn render_area_selection(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let selection = self.area_selection.as_ref()?;
+        let content = self.content_bounds?;
+        let rectangle = selection.start.zip(selection.end).map(|(start, end)| {
+            let top_left = start.min(&end).max(&content.origin);
+            let bottom_right = start.max(&end).min(&content.bottom_right());
+            Bounds::from_corners(top_left, bottom_right.max(&top_left))
+        });
+        let accent = cx.theme().colors().text_accent;
+        Some(
+            div()
+                .id("browser-area-selection")
+                .absolute()
+                .inset_0()
+                .cursor(CursorStyle::Crosshair)
+                // Keeps the page drawn below the window from getting the mouse.
+                .occlude()
+                .when(rectangle.is_none(), |this| this.bg(gpui::black().opacity(0.15)))
+                .child(
+                    div()
+                        .absolute()
+                        .top_2()
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .bg(cx.theme().colors().elevated_surface_background)
+                                .border_1()
+                                .border_color(cx.theme().colors().border)
+                                .child(
+                                    Label::new(t!(
+                                        "Drag to select an area of the page. Press Escape to cancel."
+                                    ))
+                                    .size(LabelSize::Small),
+                                ),
+                        ),
+                )
+                .children(rectangle.map(|rectangle| {
+                    // The rectangle is in window coordinates, which painting uses.
+                    canvas(
+                        |_, _, _| {},
+                        move |_, _, window, _| {
+                            window.paint_quad(gpui::quad(
+                                rectangle,
+                                px(0.),
+                                accent.opacity(0.1),
+                                px(1.),
+                                accent,
+                                gpui::BorderStyle::Solid,
+                            ));
+                        },
+                    )
+                    .absolute()
+                    .size_full()
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        if let Some(selection) = this.area_selection.as_mut() {
+                            selection.start = Some(event.position);
+                            selection.end = Some(event.position);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                    if let Some(selection) = this.area_selection.as_mut()
+                        && selection.start.is_some()
+                    {
+                        selection.end = Some(event.position);
+                        cx.notify();
+                    }
+                    cx.stop_propagation();
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                        this.end_area_drag(event.position, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                // The drag can end past the page, outside this layer.
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                        this.end_area_drag(event.position, cx)
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn end_area_drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(start) = self
+            .area_selection
+            .as_ref()
+            .and_then(|selection| selection.start)
+        else {
+            return;
+        };
+        match self.page_area(start, position) {
+            Some(area) => self.finish_area_selection(Some(area), cx),
+            // A click rather than a drag starts over.
+            None => {
+                if let Some(selection) = self.area_selection.as_mut() {
+                    selection.start = None;
+                    selection.end = None;
+                }
+                cx.notify();
+            }
+        }
+    }
+
     /// The engine's zoom: the tab's, times how much an emulated device is shrunk to fit.
     fn page_zoom(&self) -> f32 {
         self.zoom * self.device_scale
@@ -3346,6 +3521,10 @@ impl BrowserView {
                         .when(chat_actions, |menu| {
                             menu.separator()
                                 .action(t!("Add Screenshot to Chat"), Box::new(AddScreenshotToChat))
+                                .action(
+                                    t!("Add Area Screenshot to Chat"),
+                                    Box::new(AddAreaScreenshotToChat),
+                                )
                                 .action(t!("Add Element to Chat"), Box::new(AddElementToChat))
                                 .when(agent_page, |menu| {
                                     menu.action(
@@ -3485,6 +3664,13 @@ impl BrowserView {
     }
 }
 
+/// A rectangle the user is dragging over the page, for an area screenshot.
+struct AreaSelection {
+    start: Option<Point<Pixels>>,
+    end: Option<Point<Pixels>>,
+    done: oneshot::Sender<Option<Bounds<f32>>>,
+}
+
 impl Drop for BrowserView {
     fn drop(&mut self) {
         self.hide();
@@ -3567,6 +3753,13 @@ impl Render for BrowserView {
             )
             // Keys go to the focused element and those around it, which includes the address bar's.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.area_selection.is_some() {
+                    if event.keystroke.key == "escape" {
+                        this.finish_area_selection(None, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 // A key that ends a composition, such as the one after a dead key, comes as
                 // committed text too.
                 let commits =
@@ -3657,6 +3850,7 @@ impl Render for BrowserView {
                     .when_some(self.dialogs.front(), |this, dialog| {
                         this.child(self.render_dialog(dialog, cx))
                     })
+                    .children(self.render_area_selection(cx))
                     .when_some(self.overlay(cx), |this, overlay| {
                         this.child(
                             div()
@@ -5901,6 +6095,105 @@ mod tests {
             "{calls:?}"
         );
         assert_eq!(log.borrow().bounds, Some(full));
+    }
+
+    fn drag(from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {
+        cx.simulate_mouse_down(from, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, gpui::Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, gpui::Modifiers::none());
+    }
+
+    #[gpui::test]
+    async fn test_area_selection_in_page_pixels(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        view.update(cx, |view, cx| view.set_zoom(2., cx));
+        cx.run_until_parked();
+        let content = log.borrow().bounds.unwrap();
+        let origin = content.origin;
+
+        let mut selected = view.update_in(cx, |view, window, cx| view.select_area(window, cx));
+        take_calls(&log);
+        // A click isn't an area: the selection goes on.
+        let click = origin + gpui::point(px(30.), px(30.));
+        drag(click, click, cx);
+        assert_eq!(selected.try_recv(), Ok(None));
+        drag(
+            origin + gpui::point(px(120.), px(60.)),
+            origin + gpui::point(px(20.), px(160.)),
+            cx,
+        );
+        assert_eq!(
+            selected.try_recv(),
+            Ok(Some(Some(Bounds::new(
+                gpui::point(10., 30.),
+                size(50., 50.)
+            )))),
+            "in CSS pixels at zoom 2, whichever way the drag went"
+        );
+        let calls = take_calls(&log);
+        assert!(
+            !calls.iter().any(|call| call.starts_with("mouse")),
+            "the page didn't get the drag: {calls:?}"
+        );
+
+        // A drag past the page stops at its edge.
+        let mut selected = view.update_in(cx, |view, window, cx| view.select_area(window, cx));
+        drag(
+            origin + gpui::point(px(20.), px(20.)),
+            content.bottom_right() + gpui::point(px(50.), px(50.)),
+            cx,
+        );
+        let page_size = content.size.map(|value| f32::from(value) / 2.);
+        assert_eq!(
+            selected.try_recv(),
+            Ok(Some(Some(Bounds::new(
+                gpui::point(10., 10.),
+                size(page_size.width - 10., page_size.height - 10.)
+            ))))
+        );
+
+        // Escape cancels, and the keys don't reach the page.
+        let mut selected = view.update_in(cx, |view, window, cx| view.select_area(window, cx));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(selected.try_recv(), Ok(Some(None)));
+        view.read_with(cx, |view, _| assert!(view.area_selection.is_none()));
+    }
+
+    #[gpui::test]
+    async fn test_area_selection_with_an_emulated_device(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        let full = log.borrow().bounds.unwrap();
+        let phone = emulation::DEVICES
+            .iter()
+            .find(|device| device.name == "iPad Pro 12.9\"")
+            .or_else(|| emulation::DEVICES.last());
+        view.update_in(cx, |view, window, cx| view.emulate(phone, window, cx));
+        cx.run_until_parked();
+        let frame = log.borrow().bounds.unwrap();
+        let (_, scale) = emulation::device_frame(full, phone);
+
+        let mut selected = view.update_in(cx, |view, window, cx| view.select_area(window, cx));
+        drag(
+            frame.origin + gpui::point(px(10.), px(10.)),
+            frame.origin + gpui::point(px(50.), px(90.)),
+            cx,
+        );
+        let Ok(Some(Some(area))) = selected.try_recv() else {
+            panic!("no area was selected");
+        };
+        let expected = Bounds::new(
+            gpui::point(10. / scale, 10. / scale),
+            size(40. / scale, 80. / scale),
+        );
+        assert!(
+            (area.origin.x - expected.origin.x).abs() < 0.01
+                && (area.size.height - expected.size.height).abs() < 0.01,
+            "{area:?} at scale {scale}"
+        );
     }
 
     #[gpui::test]

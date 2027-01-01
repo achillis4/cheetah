@@ -1,6 +1,9 @@
 //! The browser's page menu actions that add a page to a chat.
 
-use browser::{AddConsoleLogsToChat, AddElementToChat, AddScreenshotToChat, BrowserView};
+use browser::{
+    AddAreaScreenshotToChat, AddConsoleLogsToChat, AddElementToChat, AddScreenshotToChat,
+    BrowserView,
+};
 use gpui::{App, AsyncWindowContext, Entity, Focusable as _, WeakEntity};
 use i18n::t;
 use serde_json::Value;
@@ -26,6 +29,26 @@ pub(crate) fn init(cx: &mut App) {
                     show_problem(&workspace, message, cx);
                 }
                 Err(_) => {}
+            })
+            .detach();
+        });
+        workspace.register_action(|workspace, _: &AddAreaScreenshotToChat, window, cx| {
+            let Some(view) = workspace.active_item_as::<BrowserView>(cx) else {
+                return;
+            };
+            let selected = view.update(cx, |view, cx| view.select_area(window, cx));
+            cx.spawn_in(window, async move |workspace, cx| {
+                let Ok(Some(area)) = selected.await else {
+                    return;
+                };
+                let Some(snapshot) = view.update(cx, |view, _| view.snapshot(Some(area))) else {
+                    return;
+                };
+                match snapshot.await {
+                    Ok(Ok(png)) => add(&workspace, vec![png], None, cx),
+                    Ok(Err(error)) => show_problem(&workspace, format!("{error:#}"), cx),
+                    Err(_) => {}
+                }
             })
             .detach();
         });
