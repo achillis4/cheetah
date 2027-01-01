@@ -2,7 +2,7 @@
 
 All notable user-facing changes to Cheetah are listed here, newest first. Versions up to 1.8.1 were released as Wu.
 
-## Unreleased
+## 1.9.2 - 2026-12-31
 
 - Draw every type of Mermaid diagram correctly, including symbols and labels that were missing.
 - Show lists, tables and headings in the Markdown preview with the spacing and lines that VS Code uses.
@@ -16,10 +16,19 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Compare two branches with "Compare Branches…" in the Git panel, or any commit with a branch or another commit from its menu in the Graph.
 - Show the check results of a pull request, check it out, and comment on several lines at once, in a pull request review.
 - Show changed images before and after the change, from the Git panel and in commits, comparisons and pull requests.
-- Open web pages in a tab with `browser: open` on Linux. Pages are shown by Chromium, which comes with Cheetah and adds about 330 MB. Sign-ins are kept until you delete the `browser` folder in `~/.local/share/cheetah`.
+- Browse the web in a tab: turn on `browser.enabled`, then use `browser: open`. On macOS pages are shown by the system's WebKit (macOS 14 or later). On Linux they are shown by Chromium, which comes with Cheetah and adds about 330 MB. Sign-ins are kept until you delete the `browser` folder in `~/.local/share/cheetah`.
 - Use more of the web in the browser on Linux: pages can ask questions, take uploads and download files to your Downloads folder, and you can find text, zoom, open a menu with the right mouse button, and type with an input method. Links that ask for a new window open in a new tab.
 - Inspect web pages in the browser on Linux: `browser: toggle dev tools` (F12) or "Inspect" in the page's menu opens Chromium's developer tools beside the page.
 - Open links from files, terminals and previews in Cheetah's own browser: set `browser.open_links` to `"local"` for pages on this computer, or to `"always"`.
+- Keep browser tabs when a workspace reopens, with history (`browser: show history`), favorites (the star in the address bar, `browser: show favorites`) and address bar suggestions from both.
+- Reload pages opened from files when a file in their folder changes (`browser.auto_reload`), hard reload, zoom, and find text in pages, on macOS.
+- Show pages as a phone or tablet would with "Emulate Device…" in the page's menu, on macOS.
+- Keep each site's answers to permission requests and certificate exceptions, manage them with `browser: manage site permissions`, keep each workspace's cookies apart with `browser.data_storage`, and clear them with "Clear Browsing Data".
+- Open `localhost` pages of a project on an SSH server in the browser: the port is forwarded over the connection and the address stays the server's.
+- Let agents use the browser: Claude Code, Codex, OpenCode and Antigravity can open, read, click, type in and take screenshots of pages in their own tabs (`agent_chat.browser_tools`), and pages, elements and console logs can be added to a chat from the page's menu.
+- Preview Markdown as a web page beside the file with `markdown: open web preview`, scrolling with the editor.
+- Switch from the Markdown preview back to the file with the pencil button in its toolbar, and open Markdown files in the editor from the project panel's "Open in Editor" while they open in the preview.
+- Let extensions add commands to the palette, web page tabs and panels, and editors for their own file types.
 
 ## 1.9.1 - 2026-12-30
 
