@@ -326,7 +326,12 @@ mod macos {
         /// The web view holds its delegate weakly.
         _delegate: Retained<PageDelegate>,
         observed_window: Option<Retained<NSWindow>>,
+        /// In GPUI's logical pixels, which are `window_zoom` of the view's points.
         bounds: Option<Bounds<Pixels>>,
+        window_zoom: f32,
+        /// The zoom the tab asked for. WebKit's page zoom is this times the window's zoom, so
+        /// that the page scales with the window.
+        zoom: f32,
         foreground_executor: ForegroundExecutor,
         background_executor: BackgroundExecutor,
         detach_task: Option<Task<()>>,
@@ -504,6 +509,8 @@ mod macos {
                 _delegate: delegate,
                 observed_window,
                 bounds: None,
+                window_zoom: 1.,
+                zoom: 1.,
                 foreground_executor,
                 background_executor,
                 detach_task: None,
@@ -576,9 +583,13 @@ mod macos {
             unsafe { self.webview.stopLoading() };
         }
 
-        fn set_bounds(&mut self, bounds: Bounds<Pixels>, _: &mut Window) {
+        fn set_bounds(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
             self.bounds = Some(bounds);
-            native_view::place_native_view(&self.webview, &self.parent, bounds);
+            if self.window_zoom != window.zoom() {
+                self.window_zoom = window.zoom();
+                self.apply_page_zoom();
+            }
+            self.place();
         }
 
         fn shows_native_view(&self) -> bool {
@@ -589,9 +600,7 @@ mod macos {
             if visible {
                 self.detach_task = None;
                 // The item only places the view again when its bounds change.
-                if let Some(bounds) = self.bounds {
-                    native_view::place_native_view(&self.webview, &self.parent, bounds);
-                }
+                self.place();
             } else if self.detach_task.is_none() {
                 self.give_up_keyboard_focus();
                 // A hidden view is still in the window as far as WebKit is concerned, so it
@@ -621,8 +630,8 @@ mod macos {
         }
 
         fn set_zoom(&mut self, zoom: f32) {
-            // SAFETY: main-thread call on a live web view.
-            unsafe { self.webview.setPageZoom(f64::from(zoom)) };
+            self.zoom = zoom;
+            self.apply_page_zoom();
         }
 
         fn set_user_agent(&mut self, user_agent: Option<&str>) {
@@ -758,6 +767,20 @@ mod macos {
     }
 
     impl WebKitEngine {
+        fn place(&self) {
+            if let Some(bounds) = self.bounds {
+                let window_zoom = self.window_zoom;
+                let bounds = bounds.map(|value| value * window_zoom);
+                native_view::place_native_view(&self.webview, &self.parent, bounds);
+            }
+        }
+
+        fn apply_page_zoom(&self) {
+            let page_zoom = f64::from(self.zoom) * f64::from(self.window_zoom);
+            // SAFETY: main-thread call on a live web view.
+            unsafe { self.webview.setPageZoom(page_zoom) };
+        }
+
         /// AppKit keeps sending keys to a hidden or removed view that is first responder, so the
         /// page hands the keyboard back to GPUI's view, which then routes it to the focused item.
         fn give_up_keyboard_focus(&self) {

@@ -1160,6 +1160,8 @@ pub struct BrowserView {
     dialogs: VecDeque<PageDialog>,
     dialog_focus_handle: FocusHandle,
     content_bounds: Option<Bounds<Pixels>>,
+    /// The window's zoom when the content bounds were last given to the engine.
+    window_zoom: f32,
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
     zoom: f32,
@@ -1643,6 +1645,7 @@ impl BrowserView {
             dialogs: VecDeque::new(),
             dialog_focus_handle: cx.focus_handle(),
             content_bounds: None,
+            window_zoom: 1.,
             shown: false,
             zoom,
             device: None,
@@ -2948,8 +2951,10 @@ impl BrowserView {
             self.device_scale = device_scale;
             engine.set_zoom(page_zoom);
         }
-        if self.content_bounds != Some(bounds) {
+        // A window zoom changes where the engine's view goes even if the logical bounds stay.
+        if self.content_bounds != Some(bounds) || self.window_zoom != window.zoom() {
             self.content_bounds = Some(bounds);
+            self.window_zoom = window.zoom();
             engine.set_bounds(bounds, window);
         }
         if !self.shown {
@@ -5327,6 +5332,28 @@ mod tests {
         assert_eq!(
             view.read_with(cx, |view, _| view.url.to_string()),
             "http://localhost:30011/"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_window_zoom_places_the_page_again(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let _view = open_page("example.com", &workspace, cx);
+        let before = log.borrow().bounds.unwrap();
+        take_calls(&log);
+
+        cx.update(|window, cx| {
+            window.set_zoom(2., cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        let calls = take_calls(&log);
+        assert!(calls.contains(&"bounds".to_string()), "{calls:?}");
+        let after = log.borrow().bounds.unwrap();
+        assert!(
+            after.size.width < before.size.width,
+            "the page's logical width shrinks as the window zooms in: {before:?} {after:?}"
         );
     }
 
