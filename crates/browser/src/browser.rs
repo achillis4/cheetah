@@ -728,6 +728,10 @@ struct WebviewMode {
     state: Option<serde_json::Value>,
     /// The theme last sent to the page.
     theme: serde_json::Value,
+    /// Whether the page has loaded, and so has its listeners for messages.
+    page_loaded: bool,
+    /// Messages for the page sent before it loaded, which it would miss.
+    pending_messages: Vec<serde_json::Value>,
 }
 
 /// How long file changes have to stop for before an automatic reload.
@@ -1376,17 +1380,38 @@ impl BrowserView {
             icon,
             state,
             theme: bootstrap.theme,
+            page_loaded: false,
+            pending_messages: Vec::new(),
         });
         this
     }
 
     /// Sends a web view's page a message, which it receives as a `message` event on `window`.
+    /// Until the page has loaded, messages wait for it.
     pub fn post_message(&mut self, message: &serde_json::Value) {
-        if self.webview.is_some()
-            && let Some(engine) = self.engine.as_mut()
-        {
+        let Some(webview) = self.webview.as_mut() else {
+            return;
+        };
+        if !webview.page_loaded {
+            webview.pending_messages.push(message.clone());
+            return;
+        }
+        if let Some(engine) = self.engine.as_mut() {
             let result = engine.evaluate(&webview::receive_script(message), ScriptWorld::Page);
             drop(result);
+        }
+    }
+
+    fn set_webview_page_loaded(&mut self, loaded: bool) {
+        let Some(webview) = self.webview.as_mut() else {
+            return;
+        };
+        webview.page_loaded = loaded;
+        if !loaded {
+            return;
+        }
+        for message in std::mem::take(&mut webview.pending_messages) {
+            self.post_message(&message);
         }
     }
 
@@ -1438,6 +1463,7 @@ impl BrowserView {
                 }
                 if let Some(webview) = this.webview.as_mut() {
                     webview.released = true;
+                    webview.page_loaded = false;
                     this.engine = None;
                     this.content_bounds = None;
                     this.loading = false;
@@ -1822,6 +1848,7 @@ impl BrowserView {
             BrowserEvent::LoadProgress(progress) => self.progress = progress.clamp(0., 1.),
             BrowserEvent::LoadingChanged(loading) => {
                 self.loading = loading;
+                self.set_webview_page_loaded(!loading);
                 if loading {
                     self.progress = 0.;
                     self.load_error = None;
@@ -5663,9 +5690,24 @@ mod tests {
         view.update(cx, |view, _| {
             view.post_message(&serde_json::json!({"html": "<p>hi</p>"}))
         });
+        assert_eq!(take_calls(&log), Vec::<String>::new());
+        events
+            .unbounded_send(BrowserEvent::LoadingChanged(true))
+            .unwrap();
+        events
+            .unbounded_send(BrowserEvent::LoadingChanged(false))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            take_calls(&log).first().map(String::as_str),
+            Some(r#"evaluate Page window.__cheetahWebview?.receive({"html":"<p>hi</p>"});"#)
+        );
+        view.update(cx, |view, _| {
+            view.post_message(&serde_json::json!({"html": "<p>again</p>"}))
+        });
         assert_eq!(
             take_calls(&log),
-            [r#"evaluate Page window.__cheetahWebview?.receive({"html":"<p>hi</p>"});"#]
+            [r#"evaluate Page window.__cheetahWebview?.receive({"html":"<p>again</p>"});"#]
         );
 
         open_page("example.com", &workspace, cx);

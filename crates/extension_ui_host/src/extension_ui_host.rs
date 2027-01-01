@@ -1356,6 +1356,12 @@ mod tests {
                 UiProxy.post_webview_message("test".into(), handle, r#"{"a":1}"#.into(), cx)
             })
             .unwrap();
+        assert!(take(&engine_log).is_empty());
+        let events = engine_log.lock().events.clone().unwrap();
+        events
+            .unbounded_send(BrowserEvent::LoadingChanged(false))
+            .unwrap();
+        cx.run_until_parked();
         assert!(
             take(&engine_log)
                 .iter()
