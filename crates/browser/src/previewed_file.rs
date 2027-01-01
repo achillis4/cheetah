@@ -1,10 +1,12 @@
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use anyhow::{Context as _, Result, anyhow};
 use file_icons::FileIcons;
+use fs::{CopyOptions, Fs};
 use gpui::{App, Context, Entity, EventEmitter, Rgba, Subscription, Task, WeakEntity, Window};
 use i18n::t;
 use project::{Project, ProjectEntryId, ProjectPath, WorktreeId};
@@ -32,6 +34,9 @@ pub struct PreviewedFile {
     player: Option<Player>,
     /// Holds the player and the copy.
     directory: Option<tempfile::TempDir>,
+    /// Whether a file on this machine is copied beside the player, for an engine whose pages
+    /// can't read other folders.
+    copies_local_file: bool,
     reload: Task<()>,
     _subscription: Subscription,
 }
@@ -140,6 +145,25 @@ fn copy_file(
     })
 }
 
+/// Copies a file of this machine beside the player. On APFS the copy is a clone, which takes
+/// no time or space.
+async fn copy_beside_player(fs: Arc<dyn Fs>, file: PathBuf, directory: PathBuf) -> Result<PathBuf> {
+    let name = file.file_name().context("the file has no name")?;
+    let copy = directory.join(name);
+    fs.create_dir(&directory).await?;
+    fs.copy_file(
+        &file,
+        &copy,
+        CopyOptions {
+            overwrite: true,
+            ignore_if_exists: false,
+        },
+    )
+    .await
+    .with_context(|| format!("copying {}", file.display()))?;
+    Ok(copy)
+}
+
 /// Where a file is on this machine, unless it is on another one.
 fn path_on_this_machine(
     project: &Entity<Project>,
@@ -160,6 +184,7 @@ impl PreviewedFile {
         local_path: PathBuf,
         player: Option<Player>,
         directory: Option<tempfile::TempDir>,
+        copies_local_file: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let entry_id = project
@@ -174,6 +199,7 @@ impl PreviewedFile {
             local_path,
             player,
             directory,
+            copies_local_file,
             reload: Task::ready(()),
             _subscription: cx.subscribe(project, |this, project, event, cx| {
                 if let project::Event::WorktreeUpdatedEntries(worktree_id, changes) = event {
@@ -221,6 +247,11 @@ impl PreviewedFile {
             let Ok((local_path, player)) = this.update(cx, |this, cx| {
                 let on_this_machine = path_on_this_machine(&project, &this.project_path, cx);
                 let local_path = match (on_this_machine, &this.directory) {
+                    (Some(path), Some(directory)) if this.copies_local_file => {
+                        let fs = project.read(cx).fs().clone();
+                        let directory = directory.path().to_path_buf();
+                        cx.background_spawn(copy_beside_player(fs, path, directory))
+                    }
                     (Some(path), _) => Task::ready(Ok(path)),
                     (None, Some(directory)) => {
                         copy_file(&project, &this.project_path, directory.path(), cx)
@@ -297,24 +328,29 @@ impl project::ProjectItem for PreviewedFile {
         // A worktree can be a single file, whose path in it is empty.
         let absolute_path = project.read(cx).absolute_path(path, cx)?;
         let kind = FileKind::for_path(&absolute_path)?;
-        let has_viewer = cx
-            .try_global::<GlobalEngineProvider>()
-            .is_some_and(|provider| provider.0.shows_files());
-        if !has_viewer || !is_enabled(cx) {
+        let provider = cx.try_global::<GlobalEngineProvider>()?;
+        if !provider.0.shows_files() || !is_enabled(cx) {
             return None;
         }
+        let copies_local_file = kind != FileKind::Pdf && provider.0.reads_only_the_page_folder();
         let project = project.clone();
         let path = path.clone();
         let on_this_machine = path_on_this_machine(&project, &path, cx);
         if kind == FileKind::Pdf
             && let Some(local_path) = on_this_machine
         {
-            let file = cx.new(|cx| Self::new(&project, path, local_path, None, None, cx));
+            let file = cx.new(|cx| Self::new(&project, path, local_path, None, None, false, cx));
             return Some(Task::ready(Ok(file)));
         }
         Some(cx.spawn(async move |cx| {
             let directory = tempfile::Builder::new().prefix("cheetah-file-").tempdir()?;
             let local_path = match on_this_machine {
+                Some(local_path) if copies_local_file => {
+                    let fs = cx.update(|cx| project.read(cx).fs().clone());
+                    let directory = directory.path().to_path_buf();
+                    cx.background_spawn(copy_beside_player(fs, local_path, directory))
+                        .await?
+                }
                 Some(local_path) => local_path,
                 None => {
                     cx.update(|cx| copy_file(&project, &path, directory.path(), cx))
@@ -329,7 +365,17 @@ impl project::ProjectItem for PreviewedFile {
                 })
                 .await?;
             }
-            Ok(cx.new(|cx| Self::new(&project, path, local_path, player, Some(directory), cx)))
+            Ok(cx.new(|cx| {
+                Self::new(
+                    &project,
+                    path,
+                    local_path,
+                    player,
+                    Some(directory),
+                    copies_local_file,
+                    cx,
+                )
+            }))
         }))
     }
 

@@ -33,6 +33,10 @@ impl BrowserEngineProvider for WebView2Provider {
         "WebView2"
     }
 
+    fn shows_files(&self) -> bool {
+        true
+    }
+
     fn create(
         &self,
         channels: EngineChannels,

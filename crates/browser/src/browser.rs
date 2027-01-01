@@ -700,6 +700,11 @@ pub trait BrowserEngineProvider {
     fn shows_files(&self) -> bool {
         false
     }
+    /// Whether a `file://` page may read only the files in its own folder, so that a file it
+    /// plays must be copied beside it.
+    fn reads_only_the_page_folder(&self) -> bool {
+        false
+    }
     /// Whether `clear_storage` is used in place of [`BrowserEngine::clear_storage`].
     fn stops_to_clear_storage(&self) -> bool {
         false
@@ -4788,6 +4793,8 @@ mod tests {
         /// Makes the engine leave finding to the pane's search bar, as WebKit does.
         cannot_find: bool,
         stops_to_clear_storage: bool,
+        /// Makes file pages read only their own folder, as WebKit does.
+        reads_only_the_page_folder: bool,
         tools_events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         requests: Option<mpsc::UnboundedSender<BrowserRequest>>,
@@ -4965,6 +4972,10 @@ mod tests {
 
         fn shows_files(&self) -> bool {
             true
+        }
+
+        fn reads_only_the_page_folder(&self) -> bool {
+            self.0.borrow().reads_only_the_page_folder
         }
 
         fn stops_to_clear_storage(&self) -> bool {
@@ -6881,6 +6892,74 @@ mod tests {
         assert_eq!(take_calls(&log), ["reload"]);
         let page = std::fs::read_to_string(&player_path).unwrap();
         assert!(page.contains(r#"src="file:///files/c.mp4""#), "{page}");
+    }
+
+    #[gpui::test]
+    async fn test_media_files_are_copied_beside_the_player(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        log.borrow_mut().reads_only_the_page_folder = true;
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
+        let fs = fs.as_fake();
+        fs.insert_tree(
+            util::path!("/files"),
+            serde_json::json!({ "clip.mp4": "first", "paper.pdf": "%PDF" }),
+        )
+        .await;
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(util::path!("/files"), true, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+        let open = |name: &'static str, cx: &mut VisualTestContext| {
+            let task = workspace.update_in(cx, |workspace, window, cx| {
+                let path = (worktree_id, util::rel_path::rel_path(name));
+                workspace.open_path(path, None, true, window, cx)
+            });
+            cx.background_executor.run_until_parked();
+            task
+        };
+
+        open("clip.mp4", cx).await.unwrap();
+        cx.run_until_parked();
+        let player = take_calls(&log)
+            .iter()
+            .find_map(|call| call.strip_prefix("navigate ").map(str::to_string))
+            .unwrap();
+        let player_path = url::Url::parse(&player).unwrap().to_file_path().unwrap();
+        let folder = player_path.parent().unwrap();
+        let copy = folder.join("clip.mp4");
+        let page = std::fs::read_to_string(&player_path).unwrap();
+        let source = url::Url::from_file_path(&copy).unwrap().to_string();
+        assert!(page.contains(&format!(r#"src="{source}""#)), "{page}");
+        assert_eq!(fs.load(&copy).await.unwrap(), "first");
+
+        fs.save(
+            util::path!("/files/clip.mp4").as_ref(),
+            &"second".into(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(take_calls(&log), ["reload"]);
+        assert_eq!(fs.load(&copy).await.unwrap(), "second");
+
+        // A PDF is shown by the engine itself, from where it is.
+        open("paper.pdf", cx).await.unwrap();
+        cx.run_until_parked();
+        let pdf = url::Url::from_file_path(util::path!("/files/paper.pdf")).unwrap();
+        assert!(
+            take_calls(&log).contains(&format!("navigate {pdf}")),
+            "the PDF opens in place"
+        );
     }
 
     #[gpui::test]

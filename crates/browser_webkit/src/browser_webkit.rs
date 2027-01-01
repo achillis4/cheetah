@@ -35,6 +35,15 @@ impl BrowserEngineProvider for WebKitProvider {
         "WebKit"
     }
 
+    fn shows_files(&self) -> bool {
+        true
+    }
+
+    fn reads_only_the_page_folder(&self) -> bool {
+        // `navigate` lets a file page read the folder it is in, and no more.
+        true
+    }
+
     fn create(
         &self,
         channels: EngineChannels,
