@@ -259,6 +259,10 @@ enum HostEvent {
     Loading {
         loading: bool,
     },
+    LoadFailed {
+        url: String,
+        reason: String,
+    },
     History {
         can_go_back: bool,
         can_go_forward: bool,
@@ -581,6 +585,10 @@ async fn read_events(
             }),
             HostEvent::DialogClosed => BrowserEvent::DialogClosed,
             HostEvent::Closed => BrowserEvent::Closed,
+            HostEvent::LoadFailed { url, reason } => BrowserEvent::LoadFailed {
+                url,
+                description: reason,
+            },
             HostEvent::Permission {
                 id,
                 url,

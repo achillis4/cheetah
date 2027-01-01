@@ -209,6 +209,11 @@ enum Event {
     Loading {
         loading: bool,
     },
+    /// The page couldn't be opened.
+    LoadFailed {
+        url: String,
+        reason: String,
+    },
     History {
         can_go_back: bool,
         can_go_forward: bool,
@@ -2328,6 +2333,26 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
+        fn on_load_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            error_text: Option<&CefString>,
+            failed_url: Option<&CefString>,
+        ) {
+            if frame.is_some_and(|frame| frame.is_main() != 0) && error_code != Errorcode::ABORTED {
+                let text = |text: Option<&CefString>| text.map(CefString::to_string).unwrap_or_default();
+                send(
+                    self.tab,
+                    &Event::LoadFailed {
+                        url: text(failed_url),
+                        reason: text(error_text),
+                    },
+                );
+            }
+        }
+
         fn on_loading_state_change(
             &self,
             browser: Option<&mut Browser>,

@@ -1347,6 +1347,7 @@
       "ctrl--": "browser::ZoomOut",
       "ctrl-0": "browser::ResetZoom",
       "ctrl-l": "browser::FocusAddressBar",
+      "ctrl-d": "browser::ToggleFavorite",
       "ctrl-r": "browser::Reload",
       "ctrl-shift-r": "browser::HardReload",
       "f5": "browser::Reload",
