@@ -939,6 +939,7 @@ impl VsCodeSettings {
                 .map(FontSize::from),
             font_weight: None,
             keep_selection_on_copy: None,
+            shell_integration: self.read_bool("terminal.integrated.shellIntegration.enabled"),
             open_links_in_mouse_mode: None,
             line_height: self
                 .read_f32("terminal.integrated.lineHeight")

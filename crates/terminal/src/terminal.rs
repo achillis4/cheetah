@@ -2,6 +2,7 @@ mod mappings;
 
 mod alacritty;
 mod pty_info;
+pub mod shell_integration;
 pub mod terminal_settings;
 
 #[cfg(not(windows))]
@@ -28,6 +29,9 @@ use collections::{HashMap, VecDeque};
 use futures::StreamExt;
 use pty_info::{ProcessIdGetter, PtyProcessInfo};
 use serde::{Deserialize, Serialize};
+use shell_integration::{
+    CommandResults, FinishedCommand, NearbyCommand, Prompt, TitleMeaning, arguments_to_show,
+};
 use settings::Settings;
 use task::{HideStrategy, Shell, ShellKind, SpawnInTerminal};
 use terminal_settings::{AlternateScroll, CursorShape as SettingsCursorShape, TerminalSettings};
@@ -67,7 +71,7 @@ use crate::alacritty::{
     AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, PtySender, RegexSearches,
     append_text_to_term, apply_config, clear_saved_screen, content_text, display_offset,
     display_only_term_config, find_from_terminal_point, full_content_range, last_non_empty_lines,
-    make_content, new_term, open_pty, pty_options, pty_term_config, resize, screen_lines,
+    all_prompts, make_content, new_term, open_pty, pty_options, pty_term_config, resize, screen_lines,
     scroll_display, scroll_to_point, search_matches, selection_text, set_default_cursor_style,
     set_selection as set_term_selection, shrink_to_used, spawn_event_loop,
     toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
@@ -506,6 +510,8 @@ pub struct Content {
     pub scrolled_to_top: bool,
     pub scrolled_to_bottom: bool,
     pub bottom_row_occupied: bool,
+    /// The prompts that start in the visible rows.
+    pub prompts: Vec<Prompt>,
 }
 
 #[derive(Debug, Default, Clone, Eq, PartialEq)]
@@ -544,6 +550,7 @@ impl Default for Content {
             scrolled_to_top: false,
             scrolled_to_bottom: false,
             bottom_row_occupied: false,
+            prompts: Vec::new(),
         }
     }
 }
@@ -640,6 +647,10 @@ actions!(
         ScrollToTop,
         /// Scrolls to the bottom of the terminal buffer.
         ScrollToBottom,
+        /// Scrolls up to the previous command.
+        ScrollToPreviousCommand,
+        /// Scrolls down to the next command.
+        ScrollToNextCommand,
         /// Toggles vi mode in the terminal.
         ToggleViMode,
         /// Selects all text in the terminal.
@@ -1033,6 +1044,7 @@ impl TerminalBuilder {
 
             selection_head: None,
             breadcrumb_text: String::new(),
+            command_results: CommandResults::default(),
             scroll_px: px(0.),
             next_link_id: 0,
             selection_phase: SelectionPhase::Ended,
@@ -1317,6 +1329,7 @@ impl TerminalBuilder {
 
                 selection_head: None,
                 breadcrumb_text: String::new(),
+                command_results: CommandResults::default(),
                 scroll_px: px(0.),
                 next_link_id: 0,
                 selection_phase: SelectionPhase::Ended,
@@ -1519,6 +1532,7 @@ pub struct Terminal {
     pub selection_head: Option<Point>,
 
     pub breadcrumb_text: String,
+    command_results: CommandResults,
     title_override: Option<String>,
     scroll_px: Pixels,
     next_link_id: usize,
@@ -1636,7 +1650,11 @@ impl Terminal {
                     return;
                 }
 
-                self.breadcrumb_text = title;
+                self.breadcrumb_text = match self.command_results.read_title(&title) {
+                    TitleMeaning::Title => title,
+                    TitleMeaning::NoTitle => String::new(),
+                    TitleMeaning::Result => return,
+                };
                 cx.emit(Event::BreadcrumbsChanged);
             }
             TerminalBackendEvent::ResetTitle => {
@@ -2045,6 +2063,32 @@ impl Terminal {
     pub fn scroll_line_up(&mut self) {
         self.events
             .push_back(InternalEvent::Scroll(Scroll::Delta(1)));
+    }
+
+    /// The commands on screen that have ended, for shells that our script runs in.
+    pub fn finished_commands(&self) -> Vec<FinishedCommand> {
+        self.command_results.finished(&self.last_content.prompts)
+    }
+
+    /// Scrolls so that the prompt before or after the first visible row comes to the top.
+    /// Returns false if the shell doesn't mark its prompts.
+    pub fn scroll_to_command(&mut self, command: NearbyCommand) -> bool {
+        let prompts = all_prompts(&self.term.lock_unfair());
+        if prompts.is_empty() {
+            return false;
+        }
+        let top = -(self.last_content.display_offset as i32);
+        let target = match command {
+            NearbyCommand::Previous => prompts.iter().rev().find(|prompt| prompt.line < top),
+            NearbyCommand::Next => prompts.iter().find(|prompt| prompt.line > top),
+        };
+        let scroll = match (target, command) {
+            (Some(prompt), _) => Scroll::Delta(top - prompt.line),
+            (None, NearbyCommand::Previous) => return true,
+            (None, NearbyCommand::Next) => Scroll::Bottom,
+        };
+        self.events.push_back(InternalEvent::Scroll(scroll));
+        true
     }
 
     pub fn scroll_up_by(&mut self, lines: usize) {
@@ -3000,16 +3044,11 @@ impl Terminal {
                                 .map(|name| name.to_string_lossy().into_owned())
                                 .unwrap_or_default();
 
-                            let argv = fpi.argv.as_slice();
-                            let process_name = format!(
-                                "{}{}",
-                                fpi.name,
-                                if !argv.is_empty() {
-                                    format!(" {}", (argv[1..]).join(" "))
-                                } else {
-                                    "".to_string()
-                                }
-                            );
+                            let process_name = if fpi.argv.is_empty() {
+                                fpi.name.clone()
+                            } else {
+                                format!("{} {}", fpi.name, arguments_to_show(&fpi.argv).join(" "))
+                            };
                             let (process_file, process_name) = if truncate {
                                 (
                                     truncate_and_trailoff(&process_file, MAX_CHARS),

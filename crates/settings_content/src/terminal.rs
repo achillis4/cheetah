@@ -167,6 +167,11 @@ pub struct TerminalSettingsContent {
     ///
     /// Default: true
     pub keep_selection_on_copy: Option<bool>,
+    /// Whether to mark commands that succeeded and failed next to the prompt. Bash, zsh and fish
+    /// run a small script for this in new local terminals.
+    ///
+    /// Default: true
+    pub shell_integration: Option<bool>,
     /// Whether cmd-click (ctrl-click on Linux and Windows) opens hyperlinks even
     /// when the terminal application has enabled mouse reporting (e.g. vim with
     /// mouse=a, htop). When false, these clicks are forwarded to the application
@@ -243,7 +248,7 @@ crate::fallible_options::flattened_deserialize!(TerminalSettingsContent {
     options: {
         font_size, font_family, font_fallbacks, line_height, font_features, font_weight,
         cursor_shape, blinking, alternate_scroll, option_as_meta, copy_on_select,
-        keep_selection_on_copy, open_links_in_mouse_mode, button, dock, starts_open, flexible,
+        keep_selection_on_copy, shell_integration, open_links_in_mouse_mode, button, dock, starts_open, flexible,
         default_width, default_height, max_scroll_history_lines, scroll_multiplier, toolbar,
         scrollbar, minimum_contrast, show_count_badge, bell,
     },

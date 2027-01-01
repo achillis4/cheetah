@@ -30,6 +30,7 @@ use alacritty_terminal::{
 };
 use anyhow::{Context as _, Result};
 use futures::channel::mpsc::UnboundedSender;
+use itertools::Itertools as _;
 use util::paths::PathStyle;
 use vte::ansi::Handler;
 #[cfg(target_os = "windows")]
@@ -41,6 +42,7 @@ use crate::{
     Selection, SelectionRange, SelectionSide, SelectionType, TerminalBackendEvent, TerminalBounds,
     ViMotion,
     pty_info::ProcessIdGetter,
+    shell_integration::{Prompt, is_prompt_link, prompt_number},
     terminal_settings::{AlternateScroll, CursorShape as SettingsCursorShape},
 };
 
@@ -495,7 +497,10 @@ impl Cell {
 
     #[inline]
     pub fn hyperlink(&self) -> Option<Hyperlink> {
-        self.cell.hyperlink().map(terminal_hyperlink_from_alacritty)
+        self.cell
+            .hyperlink()
+            .filter(|hyperlink| !is_prompt_link(hyperlink.uri()))
+            .map(terminal_hyperlink_from_alacritty)
     }
 
     #[inline]
@@ -893,6 +898,12 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &Content) -> 
         cell: terminal_cell_from_alacritty(ic.cell),
     }));
 
+    let prompts = prompts_in_rows(
+        term,
+        -(content.display_offset as i32)
+            ..term.screen_lines() as i32 - content.display_offset as i32,
+    );
+
     let selection_text = if content.selection.is_some() {
         term.selection_to_string()
     } else {
@@ -929,7 +940,36 @@ pub(super) fn make_content(term: &Term<ZedListener>, last_content: &Content) -> 
         scrolled_to_top: content.display_offset == term.history_size(),
         scrolled_to_bottom: content.display_offset == 0,
         bottom_row_occupied,
+        prompts,
     }
+}
+
+/// The prompts that start in these rows.
+fn prompts_in_rows(term: &Term<ZedListener>, rows: std::ops::Range<i32>) -> Vec<Prompt> {
+    let grid = term.grid();
+    let numbers_in_row = |line: i32| {
+        grid[Line(line)][..]
+            .iter()
+            .filter_map(|cell| prompt_number(cell.hyperlink()?.uri()))
+            .dedup()
+    };
+    let mut previous = Some(rows.start - 1)
+        .filter(|line| *line >= term.topmost_line().0)
+        .and_then(|line| numbers_in_row(line).last());
+    let mut prompts = Vec::new();
+    for line in rows {
+        for number in numbers_in_row(line) {
+            if previous != Some(number) {
+                prompts.push(Prompt { line, number });
+                previous = Some(number);
+            }
+        }
+    }
+    prompts
+}
+
+pub(super) fn all_prompts(term: &Term<ZedListener>) -> Vec<Prompt> {
+    prompts_in_rows(term, term.topmost_line().0..term.bottommost_line().0 + 1)
 }
 
 pub(super) fn content_text(term: &Term<ZedListener>) -> String {

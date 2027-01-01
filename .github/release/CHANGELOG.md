@@ -30,6 +30,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Click the square in front of a color to change it with a color picker, as rgb, hex or hsl
 - Press `Ctrl+Enter` (`Cmd+Enter` on macOS) in the rename box to see every change first and leave some of them out
 - Errors and warnings that a task prints now show in the editor and in the Problems list. Add `"problem_matcher": "$gcc"` (or `$rustc`, `$tsc`, `$eslint-stylish`, `$go`, or your own pattern) to the task. Tasks from `.vscode/tasks.json` keep the matcher they have.
+- The terminal marks commands that succeeded in green and those that failed in red, next to the prompt. `Ctrl+Up` and `Ctrl+Down` (`Cmd` on macOS) scroll from command to command. It works in local terminals with bash, zsh and fish; `terminal.shell_integration` turns it off.
 - Fetch from the remote every few minutes with `git.auto_fetch`, which is off by default.
 - Finish a rebase that stops on conflicts in the Git panel, which shows "Rebasing 2 of 5" with buttons to continue, skip the commit or abort. It works for a rebase started in a terminal too.
 - Open links from files, terminals and previews in Cheetah's own browser: set `browser.open_links` to `"local"` for pages on this computer, or to `"always"`.

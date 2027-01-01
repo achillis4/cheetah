@@ -1,6 +1,8 @@
 {
   "Clear": "清除",
   "Close Terminal Tab": "关闭终端标签页",
+  "Command failed with exit code {code}": "命令执行失败，退出代码 {code}",
+  "Command succeeded": "命令执行成功",
   "Copy": "复制",
   "Do you want to terminate running processes in this window?": "是否终止此窗口中正在运行的进程？",
   "Edit Settings": "编辑设置",

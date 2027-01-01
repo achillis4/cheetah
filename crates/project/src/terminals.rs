@@ -20,6 +20,7 @@ use terminal::{
     Terminal, TerminalBuilder, TerminalMode, insert_zed_terminal_env,
     terminal_settings::TerminalSettings,
 };
+use util::ResultExt as _;
 use util::{
     command::new_std_command, get_default_system_shell, get_system_shell, maybe, rel_path::RelPath,
 };
@@ -465,6 +466,19 @@ impl Project {
                                     }
                                 };
                                 create_remote_shell(spawn_command, env, path, remote_client, cx)?
+                            }
+                            None if settings.shell_integration
+                                && !cfg!(any(test, feature = "test-support")) =>
+                            {
+                                let shell = terminal::shell_integration::integrate(
+                                    settings.shell.clone(),
+                                    &mut env,
+                                    &paths::data_dir().join("shell_integration"),
+                                )
+                                .context("marking commands in the terminal")
+                                .log_err()
+                                .unwrap_or(settings.shell);
+                                (shell, env)
                             }
                             None => (settings.shell, env),
                         }

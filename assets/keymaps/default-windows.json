@@ -1013,6 +1013,8 @@
       "enter": ["terminal::SendKeystroke", "enter"],
       "shift-pageup": "terminal::ScrollPageUp",
       "shift-pagedown": "terminal::ScrollPageDown",
+      "ctrl-up": "terminal::ScrollToPreviousCommand",
+      "ctrl-down": "terminal::ScrollToNextCommand",
       "shift-up": "terminal::ScrollLineUp",
       "shift-down": "terminal::ScrollLineDown",
       "shift-home": "terminal::ScrollToTop",

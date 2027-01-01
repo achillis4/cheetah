@@ -7,6 +7,7 @@ use gpui::{
     Point as GpuiPoint, StatefulInteractiveElement, StrikethroughStyle, Styled, TextRun, TextStyle,
     UTF16Selection, UnderlineStyle, WhiteSpace, Window, div, fill, point, px, relative, size,
 };
+use i18n::t;
 use itertools::Itertools;
 use language::CursorShape as EditorCursorShape;
 use settings::Settings;
@@ -14,12 +15,13 @@ use std::time::Instant;
 use terminal::{
     Cell, Color, Content, CursorShape, IndexedCell, Modes, NamedColor, Point, Range, Terminal,
     TerminalBounds, is_app_chosen_exact_color as terminal_is_app_chosen_exact_color,
-    is_default_background_color, terminal_settings::TerminalSettings,
+    is_default_background_color, shell_integration::FinishedCommand,
+    terminal_settings::TerminalSettings,
 };
 use theme::{ActiveTheme, Theme};
 use theme_settings::ThemeSettings;
 use ui::utils::ensure_minimum_contrast;
-use ui::{ParentElement, Tooltip};
+use ui::{Color as UiColor, ParentElement, Tooltip, h_flex};
 use util::ResultExt;
 
 use std::mem;
@@ -41,6 +43,7 @@ pub struct LayoutState {
     mode: Modes,
     display_offset: usize,
     hyperlink_tooltip: Option<AnyElement>,
+    command_marks: Vec<AnyElement>,
     block_below_cursor_element: Option<AnyElement>,
     base_text_style: TextStyle,
     content_mode: ContentMode,
@@ -1388,6 +1391,32 @@ impl Element for TerminalElement {
                     element
                 });
 
+                let command_marks =
+                    if matches!(self.terminal_view.read(cx).mode, TerminalMode::Standalone) {
+                        let terminal = self.terminal.read(cx);
+                        let display_offset = terminal.last_content.display_offset as i32;
+                        let commands = terminal.finished_commands();
+                        let line_height = dimensions.line_height();
+                        commands
+                            .into_iter()
+                            .map(|command| {
+                                let top = dimensions.bounds.origin.y - scroll_top
+                                    + (command.line + display_offset) as f32 * line_height;
+                                let mut element =
+                                    render_command_mark(command, size(gutter, line_height), cx);
+                                element.prepaint_as_root(
+                                    point(bounds.origin.x, top),
+                                    size(gutter, line_height).into(),
+                                    window,
+                                    cx,
+                                );
+                                element
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+
                 let Content {
                     cells,
                     mode,
@@ -1587,6 +1616,7 @@ impl Element for TerminalElement {
                     mode,
                     display_offset,
                     hyperlink_tooltip,
+                    command_marks,
                     block_below_cursor_element,
                     base_text_style: text_style,
                     content_mode,
@@ -1644,6 +1674,7 @@ impl Element for TerminalElement {
 
             let original_cursor = layout.cursor.take();
             let hyperlink_tooltip = layout.hyperlink_tooltip.take();
+            let command_marks = mem::take(&mut layout.command_marks);
             let block_below_cursor_element = layout.block_below_cursor_element.take();
             self.interactivity.paint(
                 global_id,
@@ -1759,6 +1790,10 @@ impl Element for TerminalElement {
                     }
 
                     if let Some(mut element) = hyperlink_tooltip {
+                        element.paint(window, cx);
+                    }
+
+                    for mut element in command_marks {
                         element.paint(window, cx);
                     }
 
@@ -1884,6 +1919,39 @@ impl InputHandler for TerminalInputHandler {
     ) -> Option<usize> {
         None
     }
+}
+
+fn render_command_mark(
+    command: FinishedCommand,
+    available: gpui::Size<Pixels>,
+    cx: &App,
+) -> AnyElement {
+    let (color, tooltip) = if command.exit_code == 0 {
+        (UiColor::Success, t!("Command succeeded").to_string())
+    } else {
+        (
+            UiColor::Error,
+            t!(
+                "Command failed with exit code {code}",
+                code = command.exit_code
+            )
+            .to_string(),
+        )
+    };
+    let diameter = (available.width - px(1.)).clamp(px(3.), px(8.));
+    h_flex()
+        .id(("command-mark", command.number))
+        .w(available.width)
+        .h(available.height)
+        .justify_center()
+        .child(
+            div()
+                .size(diameter)
+                .rounded_full()
+                .bg(color.color(cx).opacity(0.8)),
+        )
+        .tooltip(Tooltip::text(tooltip))
+        .into_any_element()
 }
 
 pub fn is_blank(cell: &Cell) -> bool {

@@ -17,7 +17,7 @@ use std::{
 use url::Url;
 use util::paths::{PathStyle, UrlExt};
 
-use crate::Range;
+use crate::{Range, shell_integration::is_prompt_link};
 
 const URL_REGEX: &str = r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://|cheetah://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`']+"#;
 const WIDE_CHAR_SPACERS: Flags =
@@ -95,7 +95,10 @@ pub(crate) fn find_from_grid_point<T: EventListener>(
     path_style: PathStyle,
 ) -> Option<HyperlinkMatch> {
     let grid = term.grid();
-    let link = grid.index(point).hyperlink();
+    let link = grid
+        .index(point)
+        .hyperlink()
+        .filter(|link| !is_prompt_link(link.uri()));
     let found_word = if let Some(ref url) = link {
         let mut min_index = point;
         loop {

@@ -828,6 +828,7 @@
   "Whether to limit the width of the rendered markdown content. When\nenabled, content is constrained to `max_width` and centered\nhorizontally within the preview pane, for optimal readability.\n\nDefault: false": "是否限制渲染的 Markdown 内容宽度。启用后，内容会被限制在 `max_width` 以内，并在预览窗格中水平居中，以便阅读。\n\n默认值：false",
   "Whether to list the commits that changed the open file at the bottom of the project panel.\n\nDefault: true": "是否在项目面板底部列出更改过当前文件的提交。\n\n默认值：true",
   "Whether to log messages between active debug adapters and Cheetah\n\nDefault: true": "是否记录活动的调试适配器与 Cheetah 之间的消息\n\n默认值：true",
+  "Whether to mark commands that succeeded and failed next to the prompt. Bash, zsh and fish\nrun a small script for this in new local terminals.\n\nDefault: true": "是否在提示符旁标记成功和失败的命令。为此，bash、zsh 和 fish\n会在新建的本地终端中运行一小段脚本。\n\n默认值：true",
   "Whether to match case sensitively.": "是否区分大小写匹配。",
   "Whether to only match on whole words.": "是否只匹配完整单词。",
   "Whether to only show the inline blame information\nafter a delay once the cursor stops moving.\n\nDefault: 0": "是否仅在光标停止移动一段时间后才显示行内逐行追溯信息。\n\n默认值：0",
