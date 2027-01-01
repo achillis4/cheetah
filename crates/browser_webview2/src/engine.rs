@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use browser::{
     BrowserEngine, BrowserEvent, BrowserInput, BrowserRequest, EngineChannels, EnginePage,
-    PageStorage, ScriptResult, ScriptWorld, SnapshotResult,
+    PageStorage, ScriptResult, ScriptWorld, SnapshotResult, WebviewBootstrap, WebviewOptions,
 };
 use futures::channel::{mpsc, oneshot};
 use gpui::{
@@ -33,7 +33,10 @@ use windows::Win32::{
 };
 use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
-use crate::page_requests::{self, RequestContext};
+use crate::{
+    page_requests::{self, RequestContext},
+    webview,
+};
 
 type EnvironmentResult = std::result::Result<ICoreWebView2Environment, String>;
 type EnvironmentWaiter = Box<dyn FnOnce(EnvironmentResult)>;
@@ -96,7 +99,7 @@ impl SharedEnvironment {
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
                 PCWSTR(folder.as_ptr()),
-                None::<&ICoreWebView2EnvironmentOptions>,
+                &webview::environment_options(),
                 &handler,
             )
         }
@@ -157,6 +160,8 @@ struct Page {
     profile: Option<Profile>,
     /// For a popup, the opener's request, which waits until the popup's page exists.
     opener: Option<NewWindowRequest>,
+    /// Set for a web view: what it serves, and where its pages may go.
+    webview: Option<Rc<WebviewOptions>>,
 }
 
 struct NewWindowRequest {
@@ -200,6 +205,7 @@ impl Page {
             environment: None,
             profile,
             opener: None,
+            webview: None,
         }))
     }
 }
@@ -258,6 +264,30 @@ impl WebView2Engine {
             }
         }));
         Ok(Self { page })
+    }
+
+    /// A web view: `options.entry` from its owner's folder, in a profile of the owner's, with
+    /// the bridge to the owner.
+    pub(crate) fn new_webview(
+        channels: EngineChannels,
+        environment: &SharedEnvironment,
+        options: &WebviewOptions,
+        bootstrap: &WebviewBootstrap,
+        executor: ForegroundExecutor,
+        window: &mut Window,
+    ) -> Result<Self> {
+        options.validate()?;
+        let storage = PageStorage::Named(format!("webview-{}", options.owner));
+        let engine = Self::new(channels, environment, &storage, executor, window)?;
+        {
+            let mut page = engine.page.borrow_mut();
+            page.webview = Some(Rc::new(options.clone()));
+            page.pending_url = Some(options.url(&options.entry));
+            page.settings
+                .startup_scripts
+                .push(bootstrap.script(webview::HOST_POST));
+        }
+        Ok(engine)
     }
 
     fn controller(&self) -> Option<Controller> {
@@ -416,6 +446,20 @@ fn open_popup(
     let Some(page) = page.upgrade() else {
         return Ok(());
     };
+    // A web view's popups open in a browser tab, away from its owner's files and profile.
+    let is_webview = page.borrow().webview.is_some();
+    if is_webview {
+        let url = unsafe { read_string(|value| arguments.Uri(value)) }?;
+        unsafe { arguments.SetHandled(true) }?;
+        let requests = page.borrow().requests.requests.clone();
+        requests
+            .unbounded_send(BrowserRequest::OpenInNewTab {
+                url,
+                background: false,
+            })
+            .ok();
+        return Ok(());
+    }
     let (environment, profile, window, visual, scale_factor, executor, requests) = {
         let page = page.borrow();
         let Some(environment) = page.environment.clone() else {
@@ -494,6 +538,18 @@ fn attach(
     page_rc.borrow().visual.commit()?;
     add_event_handlers(&controller, page, events)?;
     page_requests::add_request_handlers(&controller.webview, requests)?;
+    let (webview_options, environment) = {
+        let page = page_rc.borrow();
+        (page.webview.clone(), page.environment.clone())
+    };
+    if let (Some(options), Some(environment)) = (webview_options, environment) {
+        webview::add_webview_handlers(
+            &controller.webview,
+            &environment,
+            options,
+            page_rc.borrow().events.clone(),
+        )?;
+    }
     // A popup's page must be handed to its opener before it loads anything.
     let opener = page_rc.borrow_mut().opener.take();
     if let Some(opener) = opener {
@@ -558,10 +614,33 @@ fn add_event_handlers(
     let webview = &controller.webview;
     let mut token = 0i64;
     unsafe {
+        let (webview_options, requests) = match page.upgrade() {
+            Some(page) => {
+                let page = page.borrow();
+                (page.webview.clone(), Some(page.requests.requests.clone()))
+            }
+            None => (None, None),
+        };
         webview.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new({
                 let events = events.clone();
-                move |_, _| {
+                move |_, arguments| {
+                    // A web view keeps to its owner's files: other pages open in a tab.
+                    if let (Some(options), Some(arguments), Some(requests)) =
+                        (&webview_options, &arguments, &requests)
+                    {
+                        let url = read_string(|value| arguments.Uri(value))?;
+                        if let Some(url) = webview::url_leaving_webview(options, &url) {
+                            arguments.SetCancel(true)?;
+                            requests
+                                .unbounded_send(BrowserRequest::OpenInNewTab {
+                                    url,
+                                    background: false,
+                                })
+                                .ok();
+                            return Ok(());
+                        }
+                    }
                     events
                         .unbounded_send(BrowserEvent::LoadingChanged(true))
                         .ok();

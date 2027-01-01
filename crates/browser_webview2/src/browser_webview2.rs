@@ -6,9 +6,14 @@
 mod engine;
 #[cfg(target_os = "windows")]
 mod page_requests;
+#[cfg(target_os = "windows")]
+mod webview;
 
 use anyhow::Result;
-use browser::{BrowserEngine, BrowserEngineProvider, EngineChannels, PageStorage};
+use browser::{
+    BrowserEngine, BrowserEngineProvider, EngineChannels, PageStorage, WebviewBootstrap,
+    WebviewOptions,
+};
 use gpui::{App, Window};
 
 pub fn init(cx: &mut App) {
@@ -33,6 +38,34 @@ impl BrowserEngineProvider for WebView2Provider {
         cx: &mut App,
     ) -> Result<Box<dyn BrowserEngine>> {
         self.create_with_storage(channels, &PageStorage::Shared, window, cx)
+    }
+
+    fn create_webview(
+        &self,
+        channels: EngineChannels,
+        options: &WebviewOptions,
+        bootstrap: &WebviewBootstrap,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Box<dyn BrowserEngine>> {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(Box::new(engine::WebView2Engine::new_webview(
+                channels,
+                &self.environment,
+                options,
+                bootstrap,
+                cx.foreground_executor().clone(),
+                window,
+            )?))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (channels, options, bootstrap, window, cx);
+            Err(anyhow::anyhow!(
+                "the WebView2 engine is only built for Windows"
+            ))
+        }
     }
 
     fn create_private(
