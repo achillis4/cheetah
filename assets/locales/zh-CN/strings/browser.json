@@ -11,6 +11,7 @@
   "Clear Browsing Data": "清除浏览数据",
   "Cleared the cookies, caches and site data this tab's storage held.": "已清除此标签页存储中的 Cookie、缓存和网站数据。",
   "Couldn't clear browsing data: {error}": "无法清除浏览数据：{error}",
+  "Couldn't reach port {port} on the remote machine: {error}": "无法连接远程计算机上的端口 {port}：{error}",
   "Emulate Device…": "模拟设备…",
   "Microphone": "麦克风",
   "No favorites match.": "没有匹配的收藏。",

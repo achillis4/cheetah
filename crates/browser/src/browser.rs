@@ -17,6 +17,7 @@ mod history;
 pub mod native_view;
 mod page_dialog;
 mod page_menu;
+mod remote_ports;
 mod site_permissions;
 mod webview;
 
@@ -919,6 +920,11 @@ fn opens_here(url: &str, cx: &App) -> bool {
         }
 }
 
+/// Whether a page at `url` would be on the remote machine in a remote project.
+fn opens_through_forward(url: &url::Url) -> bool {
+    is_local_page(url.as_str())
+}
+
 /// Shows the tab already showing `url` in the workspace, so that opening a link again doesn't
 /// add another tab, or else opens one.
 fn open_or_activate(
@@ -1169,6 +1175,10 @@ pub struct BrowserView {
     suggestions: Vec<history::Suggestion>,
     selected_suggestion: Option<usize>,
     _suggestions_task: Task<()>,
+    /// Origins the page loads from in place of a remote project's `localhost` ones, as
+    /// (local, remote), so that the tab shows the remote addresses.
+    forwarded_origins: Vec<(String, String)>,
+    pending_forward: Task<()>,
     /// Scripts added with `add_startup_script`, which tabs this one opens get too.
     startup_scripts: Vec<SharedString>,
     /// A restored tab's address, loaded when the tab is first shown so that restoring many
@@ -1616,6 +1626,8 @@ impl BrowserView {
             suggestions: Vec::new(),
             selected_suggestion: None,
             _suggestions_task: Task::ready(()),
+            forwarded_origins: Vec::new(),
+            pending_forward: Task::ready(()),
             startup_scripts: Vec::new(),
             deferred_url: None,
             _event_task: event_task,
@@ -1758,8 +1770,21 @@ impl BrowserView {
         self.load_error = None;
         self.address_bar
             .update(cx, |editor, cx| editor.set_text(url.as_str(), window, cx));
+        self.pending_forward = Task::ready(());
+        let local_address = url::Url::parse(&url)
+            .ok()
+            .filter(|address| self.is_browsing_tab() && opens_through_forward(address));
         if let Some(engine) = self.engine.as_mut() {
-            engine.navigate(&url);
+            match local_address {
+                // Whether the project is remote is checked once the workspace isn't being
+                // updated, as it is when a tab opens.
+                Some(address) => {
+                    cx.defer_in(window, move |this, window, cx| {
+                        this.load_local_address(address, window, cx)
+                    });
+                }
+                None => engine.navigate(&url),
+            }
             engine.focus(window);
         }
         // Deferred, since a new tab navigates while the workspace that owns the project is
@@ -1778,6 +1803,7 @@ impl BrowserView {
                 cx.emit(BrowserViewEvent::TitleChanged);
             }
             BrowserEvent::UrlChanged(url) => {
+                let url = self.shown_address(url);
                 if !same_origin(&self.url, &url) {
                     self.favicon = None;
                     self._favicon_task = Task::ready(());
@@ -1892,7 +1918,7 @@ impl BrowserView {
                 let url = if url.is_empty() {
                     self.url.to_string()
                 } else {
-                    url
+                    self.shown_address(url)
                 };
                 self.load_error = Some(LoadError {
                     url,
@@ -2653,6 +2679,81 @@ impl BrowserView {
             editor.select_all(&editor::actions::SelectAll, window, cx);
         });
         window.focus(&self.address_bar.focus_handle(cx), cx);
+    }
+
+    /// Loads a `localhost` address: in a project on another machine, through a forward of its
+    /// port from there.
+    fn load_local_address(
+        &mut self,
+        address: url::Url,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| remote_ports::forwarding_client(workspace.read(cx), cx));
+        let (Some(client), Some(remote_port)) = (client, address.port_or_known_default()) else {
+            if let Some(engine) = self.engine.as_mut() {
+                engine.navigate(address.as_str());
+            }
+            return;
+        };
+        let forward = remote_ports::forward(&client, remote_port, cx);
+        self.loading = true;
+        self.progress = 0.;
+        cx.notify();
+        self.pending_forward = cx.spawn_in(window, async move |this, cx| {
+            let result = forward.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(local_port) => {
+                        let local = remote_ports::with_port(&address, local_port);
+                        let (local_origin, remote_origin) = (
+                            local.origin().ascii_serialization(),
+                            address.origin().ascii_serialization(),
+                        );
+                        if local_origin != remote_origin
+                            && !this
+                                .forwarded_origins
+                                .iter()
+                                .any(|(local, _)| *local == local_origin)
+                        {
+                            this.forwarded_origins.push((local_origin, remote_origin));
+                        }
+                        if let Some(engine) = this.engine.as_mut() {
+                            engine.navigate(local.as_str());
+                        }
+                    }
+                    Err(error) => {
+                        this.loading = false;
+                        this.load_error = Some(LoadError {
+                            url: address.to_string(),
+                            description: t!(
+                                "Couldn't reach port {port} on the remote machine: {error}",
+                                port = remote_port,
+                                error = format!("{error:#}")
+                            ),
+                        });
+                    }
+                }
+                cx.notify();
+            })
+            .log_err();
+        });
+    }
+
+    /// The address the tab shows for one the page loaded: the remote one, for a page loaded
+    /// through a forward.
+    fn shown_address(&self, url: String) -> String {
+        for (local, remote) in &self.forwarded_origins {
+            if let Some(rest) = url.strip_prefix(local.as_str())
+                && (rest.is_empty() || rest.starts_with(['/', '?', '#']))
+            {
+                return format!("{remote}{rest}");
+            }
+        }
+        url
     }
 
     fn update_suggestions(&mut self, cx: &mut Context<Self>) {
@@ -5138,6 +5239,42 @@ mod tests {
         assert_eq!(view.read_with(cx, |view, _| view.suggestions.len()), 1);
         cx.dispatch_action(editor::actions::Cancel);
         assert!(view.read_with(cx, |view, _| view.suggestions.is_empty()));
+    }
+
+    #[gpui::test]
+    async fn test_forwarded_pages_show_remote_addresses(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        // A local project loads `localhost` directly.
+        let view = open_page("http://localhost:3000/", &workspace, cx);
+        assert!(take_calls(&log).contains(&"navigate http://localhost:3000/".to_string()));
+
+        view.update(cx, |view, _| {
+            view.forwarded_origins.push((
+                "http://localhost:3001".into(),
+                "http://localhost:3000".into(),
+            ))
+        });
+        let events = log.borrow().events.clone().unwrap();
+        events
+            .unbounded_send(BrowserEvent::UrlChanged(
+                "http://localhost:3001/docs?page=2".into(),
+            ))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.url.to_string()),
+            "http://localhost:3000/docs?page=2"
+        );
+        // Only the whole origin is replaced.
+        events
+            .unbounded_send(BrowserEvent::UrlChanged("http://localhost:30011/".into()))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.url.to_string()),
+            "http://localhost:30011/"
+        );
     }
 
     #[gpui::test]
