@@ -3,6 +3,7 @@ pub mod buffer_store;
 pub mod color_extractor;
 pub mod debounced_delay;
 pub mod debugger;
+pub mod forwarded_ports;
 pub mod git_store;
 pub mod image_store;
 pub mod lsp_command;
@@ -30,6 +31,7 @@ use dap::inline_value::{InlineValueLocation, VariableLookupKind, VariableScope};
 use itertools::{Either, Itertools};
 
 use crate::{
+    forwarded_ports::ForwardedPorts,
     bookmark_store::BookmarkStore,
     git_store::GitStore,
     lsp_store::{SymbolLocation, log_store::LogKind},
@@ -210,6 +212,7 @@ pub struct Project {
     user_store: Entity<UserStore>,
     fs: Arc<dyn Fs>,
     remote_client: Option<Entity<RemoteClient>>,
+    forwarded_ports: Option<Entity<ForwardedPorts>>,
     git_store: Entity<GitStore>,
     worktree_store: Entity<WorktreeStore>,
     buffer_store: Entity<BufferStore>,
@@ -1216,6 +1219,7 @@ impl Project {
                 settings_observer,
                 fs,
                 remote_client: None,
+                forwarded_ports: None,
                 bookmark_store,
                 breakpoint_store,
                 dap_store,
@@ -1433,6 +1437,7 @@ impl Project {
                 settings_observer,
                 fs,
                 remote_client: Some(remote.clone()),
+                forwarded_ports: Some(cx.new(|cx| ForwardedPorts::new(remote.clone(), cx))),
                 buffers_needing_diff: Default::default(),
                 git_diff_debouncer: DebouncedDelay::new(),
                 terminals: Terminals {
@@ -1705,6 +1710,19 @@ impl Project {
     #[inline]
     pub fn remote_client(&self) -> Option<Entity<RemoteClient>> {
         self.remote_client.clone()
+    }
+
+    /// None if the project isn't on a remote host, or if it shares its ports with this computer.
+    pub fn forwarded_ports(&self, cx: &App) -> Option<Entity<ForwardedPorts>> {
+        if self
+            .remote_client
+            .as_ref()?
+            .read(cx)
+            .shares_network_interface()
+        {
+            return None;
+        }
+        self.forwarded_ports.clone()
     }
 
     #[inline]

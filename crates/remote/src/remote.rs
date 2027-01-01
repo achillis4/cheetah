@@ -1,10 +1,12 @@
 pub mod json_log;
+mod port_forwarding;
 pub mod protocol;
 pub mod proxy;
 pub mod remote_client;
 pub mod remote_identity;
 mod transport;
 
+pub use port_forwarding::{OpenPort, PortForward};
 #[cfg(target_os = "windows")]
 pub use remote_client::OpenWslPath;
 pub use remote_client::{

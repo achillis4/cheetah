@@ -33,6 +33,7 @@ use crate::remote_client::{
     ChannelClient, CommandTemplate, Interactive, RemoteClientDelegate, RemoteConnection,
     RemoteConnectionOptions,
 };
+use crate::{OpenPort, PortForward};
 use anyhow::Result;
 use async_trait::async_trait;
 use collections::HashMap;
@@ -235,6 +236,10 @@ impl RemoteConnection for MockRemoteConnection {
                 .collect(),
             env: Default::default(),
         })
+    }
+
+    fn open_port(&self, _forward: &PortForward, cx: &App) -> Task<Result<OpenPort>> {
+        Task::ready(Ok(OpenPort::fake(cx.background_executor().clone())))
     }
 
     fn upload_directory(

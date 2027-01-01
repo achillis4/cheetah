@@ -30,5 +30,9 @@
   "projects::OpenWsl": {
     "description": "打开一个 WSL 发行版。",
     "name": "打开 WSL"
+  },
+  "projects::ShowForwardedPorts": {
+    "description": "列出远程主机上已在本机打开的端口，并可打开更多端口。",
+    "name": "显示已转发的端口"
   }
 }

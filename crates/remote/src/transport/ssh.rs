@@ -1,5 +1,5 @@
 use crate::{
-    RemoteArch, RemoteClientDelegate, RemoteOs, RemotePlatform,
+    OpenPort, PortForward, RemoteArch, RemoteClientDelegate, RemoteOs, RemotePlatform,
     remote_client::{CommandTemplate, Interactive, RemoteConnection, RemoteConnectionOptions},
     transport::{parse_platform, parse_shell},
 };
@@ -517,6 +517,30 @@ impl RemoteConnection for SshRemoteConnection {
             args,
             env: Default::default(),
         })
+    }
+
+    fn open_port(&self, forward: &PortForward, cx: &App) -> Task<Result<OpenPort>> {
+        let executor = cx.background_executor().clone();
+        #[cfg(not(windows))]
+        {
+            let [open, close] = ["forward", "cancel"].map(|request| {
+                let control_path = format!("ControlPath={}", self.socket.socket_path.display());
+                self.socket
+                    .port_command(&["-o", &control_path, "-O", request], forward)
+            });
+            cx.background_spawn(OpenPort::with_commands(open, close, executor))
+        }
+        #[cfg(windows)]
+        {
+            let command = self
+                .socket
+                .port_command(&["-N", "-o", "ExitOnForwardFailure=yes"], forward);
+            cx.background_spawn(OpenPort::with_process(
+                command,
+                forward.local_port,
+                executor,
+            ))
+        }
     }
 
     fn upload_directory(
@@ -1582,6 +1606,30 @@ impl SshSocket {
             args
         };
         arguments
+    }
+
+    fn port_command(&self, options: &[&str], forward: &PortForward) -> CommandTemplate {
+        // Without the ports from the settings, which are forwarded already.
+        let mut args = self.connection_options.additional_args_for_scp();
+        if let Some(port) = self.connection_options.port {
+            args.extend(["-p".to_string(), port.to_string()]);
+        }
+        args.extend(options.iter().map(|option| option.to_string()));
+        args.extend([
+            "-L".to_string(),
+            format!(
+                "localhost:{}:{}:{}",
+                forward.local_port,
+                bracket_ipv6(&forward.remote_host),
+                forward.remote_port
+            ),
+            self.connection_options.ssh_destination(),
+        ]);
+        CommandTemplate {
+            program: "ssh".into(),
+            args,
+            env: Default::default(),
+        }
     }
 
     fn environment_posix_command(&self) -> Command {

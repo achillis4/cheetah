@@ -427,7 +427,9 @@ message Envelope {
     GitRunRebaseAction git_run_rebase_action = 506;
     PreviewRename preview_rename = 507;
     PreviewRenameResponse preview_rename_response = 508;
-    SetTaskProblems set_task_problems = 509; // current max
+    SetTaskProblems set_task_problems = 509;
+    GetListeningPorts get_listening_ports = 510;
+    GetListeningPortsResponse get_listening_ports_response = 511; // current max
   }
 
   reserved 87 to 88;

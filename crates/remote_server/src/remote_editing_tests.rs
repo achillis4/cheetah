@@ -40,6 +40,7 @@ use node_runtime::NodeRuntime;
 use project::{
     CompletionSource, LanguageServerLogType, ProgressToken, Project, ProjectPath,
     buffer_store::BufferStoreEvent,
+    forwarded_ports::{PortRequest, PortState},
     image_store,
     lsp_store::{
         TaskProblem,
@@ -964,6 +965,86 @@ async fn test_remote_project_search_reports_untitled_buffer_once(
          not once per side"
     );
     assert_eq!(result_buffers.len(), 2);
+}
+
+#[gpui::test]
+async fn test_forwarded_ports(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree("/code", json!({})).await;
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let forwarded_ports = project
+        .read_with(cx, |project, cx| project.forwarded_ports(cx))
+        .unwrap();
+
+    // Both sides of the test run on this computer, so the same port is taken here.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let remote_port = listener.local_addr().unwrap().port();
+    forwarded_ports
+        .update(cx, |ports, cx| ports.refresh_listening(cx))
+        .await
+        .unwrap();
+    if cfg!(target_os = "linux") {
+        forwarded_ports.read_with(cx, |ports, _| {
+            assert!(ports.listening().any(|port| port.port == remote_port));
+        });
+    }
+
+    let link = forwarded_ports
+        .update(cx, |ports, cx| {
+            assert!(ports.local_link("https://example.com:3000", cx).is_none());
+            ports.local_link(&format!("http://127.0.0.1:{remote_port}/page?a=b"), cx)
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    let forward = forwarded_ports.read_with(cx, |ports, _| {
+        assert!(!ports.listening().any(|port| port.port == remote_port));
+        assert!(matches!(ports.ports()[0].state, PortState::Open(_)));
+        ports.ports()[0].forward.clone()
+    });
+    assert_eq!(forward.remote_port, remote_port);
+    assert_ne!(forward.local_port, remote_port);
+    assert_eq!(
+        link,
+        format!("http://localhost:{}/page?a=b", forward.local_port)
+    );
+
+    let again = forwarded_ports
+        .update(cx, |ports, cx| {
+            ports.forward(PortRequest::new(remote_port), cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(again, forward.local_port);
+
+    let taken = PortRequest {
+        local_port: Some(remote_port),
+        remote_host: "database".to_string(),
+        remote_port: 5432,
+    };
+    let error = forwarded_ports
+        .update(cx, |ports, cx| ports.forward(taken, cx))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("already in use"), "{error}");
+    forwarded_ports.update(cx, |ports, cx| {
+        let failed = &ports.ports()[1];
+        assert!(matches!(failed.state, PortState::Failed(_)));
+        ports.stop(&failed.forward.clone(), cx);
+    });
+
+    let client = project.read_with(cx, |project, _| project.remote_client().unwrap());
+    client
+        .update(cx, |client, cx| client.simulate_disconnect(cx))
+        .detach();
+    cx.executor().run_until_parked();
+    forwarded_ports.update(cx, |ports, cx| {
+        assert_eq!(ports.ports().len(), 1);
+        assert!(matches!(ports.ports()[0].state, PortState::Open(_)));
+        ports.stop(&forward, cx);
+        assert!(ports.ports().is_empty());
+    });
 }
 
 #[gpui::test]

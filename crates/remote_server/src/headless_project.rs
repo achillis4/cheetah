@@ -36,6 +36,7 @@ use rpc::{
 };
 use smol::process::Child;
 
+use crate::listening_ports::listening_ports;
 use settings::{Settings as _, SettingsLocation, initial_server_settings_content};
 use std::{
     mem,
@@ -295,6 +296,7 @@ impl HeadlessProject {
         session.add_entity_request_handler(Self::handle_find_search_candidates);
         session.add_entity_request_handler(Self::handle_open_server_settings);
         session.add_entity_request_handler(Self::handle_get_directory_environment);
+        session.add_entity_request_handler(Self::handle_get_listening_ports);
         session.add_entity_request_handler(Self::handle_get_terminal_shell);
         session.add_entity_message_handler(Self::handle_toggle_lsp_logs);
         session.add_entity_request_handler(Self::handle_open_image_by_path);
@@ -1426,6 +1428,18 @@ impl HeadlessProject {
             .into_iter()
             .collect();
         Ok(proto::DirectoryEnvironment { environment })
+    }
+
+    async fn handle_get_listening_ports(
+        _this: Entity<Self>,
+        _envelope: TypedEnvelope<proto::GetListeningPorts>,
+        cx: AsyncApp,
+    ) -> Result<proto::GetListeningPortsResponse> {
+        let ports = cx
+            .background_spawn(async { listening_ports() })
+            .await
+            .context("finding the ports that programs listen on")?;
+        Ok(proto::GetListeningPortsResponse { ports })
     }
 
     async fn handle_get_terminal_shell(

@@ -4,6 +4,7 @@ pub mod terminal_panel;
 mod terminal_path_like_target;
 pub mod terminal_scrollbar;
 
+use anyhow::Context as _;
 use editor::{
     Editor, EditorSettings, actions::SelectAll, blink_manager::BlinkManager,
     ui_scrollbar_settings_from_raw,
@@ -58,6 +59,7 @@ use workspace::{
         HighlightedText, Item, ItemEvent, SerializableItem, TabContentParams, TabTooltipContent,
         WindowTransfer,
     },
+    notifications::NotifyTaskExt as _,
     register_serializable_item,
     searchable::{
         Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
@@ -804,6 +806,28 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Links of a remote terminal to its own host lead there, through a forwarded port.
+    fn open_link(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let local_link = self.project.upgrade().and_then(|project| {
+            let forwarded_ports = project.read(cx).forwarded_ports(cx)?;
+            forwarded_ports.update(cx, |forwarded_ports, cx| {
+                forwarded_ports.local_link(&url, cx)
+            })
+        });
+        let Some(local_link) = local_link else {
+            workspace::open_link(&url, window, cx);
+            return;
+        };
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let link = local_link
+                .await
+                .context("forwarding the port of the link")?;
+            cx.update(|window, cx| workspace::open_link(&link, window, cx))
+        })
+        .detach_and_notify_err(workspace, window, cx);
+    }
+
     fn scroll_to_previous_command(
         &mut self,
         _: &ScrollToPreviousCommand,
@@ -1235,7 +1259,9 @@ fn subscribe_for_terminal_events(
                 }
 
                 Event::Open(maybe_navigation_target) => match maybe_navigation_target {
-                    MaybeNavigationTarget::Url(url) => workspace::open_link(url, window, cx),
+                    MaybeNavigationTarget::Url(url) => {
+                        terminal_view.open_link(url.clone(), window, cx)
+                    }
                     MaybeNavigationTarget::PathLike(path_like_target) => open_path_like_target(
                         &workspace,
                         terminal_view,

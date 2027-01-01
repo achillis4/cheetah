@@ -59,6 +59,19 @@ message DirectoryEnvironment {
   map<string, string> environment = 1;
 }
 
+message GetListeningPorts {
+  uint64 project_id = 1;
+}
+
+message GetListeningPortsResponse {
+  repeated ListeningPort ports = 1;
+}
+
+message ListeningPort {
+  uint32 port = 1;
+  string process = 2;
+}
+
 message GetTerminalShell {
   uint64 project_id = 1;
   optional uint64 worktree_id = 2;

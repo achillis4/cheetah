@@ -37,6 +37,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         MenuItem::action(t!("Git Panel"), git_panel::ToggleFocus),
         MenuItem::separator(),
         MenuItem::action(t!("Diagnostics"), diagnostics::Deploy),
+        MenuItem::action(
+            t!("Forwarded Ports"),
+            recent_projects::forwarded_ports::ShowForwardedPorts,
+        ),
         MenuItem::separator(),
     ];
 

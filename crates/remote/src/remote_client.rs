@@ -1,7 +1,7 @@
 #[cfg(any(test, feature = "test-support"))]
 use crate::transport::mock::ConnectGuard;
 use crate::{
-    SshConnectionOptions,
+    OpenPort, PortForward, SshConnectionOptions,
     protocol::MessageId,
     proxy::ProxyLaunchError,
     transport::{
@@ -996,6 +996,13 @@ impl RemoteClient {
         self.remote_connection()?.build_port_relay_command(port)
     }
 
+    pub fn open_port(&self, forward: &PortForward, cx: &App) -> Task<Result<OpenPort>> {
+        let Some(connection) = self.remote_connection() else {
+            return Task::ready(Err(anyhow!("no remote connection")));
+        };
+        connection.open_port(forward, cx)
+    }
+
     pub fn upload_directory(
         &self,
         src_path: PathBuf,
@@ -1466,6 +1473,9 @@ pub trait RemoteConnection: Send + Sync {
     /// machine's `localhost`, for connections that can't forward ports.
     fn build_port_relay_command(&self, _port: u16) -> Option<CommandTemplate> {
         None
+    }
+    fn open_port(&self, _forward: &PortForward, _cx: &App) -> Task<Result<OpenPort>> {
+        Task::ready(Err(anyhow!("this connection can't forward ports")))
     }
     fn connection_options(&self) -> RemoteConnectionOptions;
     fn path_style(&self) -> PathStyle;
