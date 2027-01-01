@@ -90,8 +90,13 @@ pub(crate) fn device_frame(
     if !scale.is_finite() || scale <= 0. {
         return (bounds, 1.);
     }
-    let width = device.width * scale;
-    let height = device.height * scale;
+    // WebKit lays the page out in whole points, so the frame's width is whole and the zoom
+    // follows from it, which keeps the CSS viewport exactly the device's width.
+    let width = (device.width * scale).floor().max(1.);
+    let scale = width / device.width;
+    let height = (device.height * scale)
+        .round()
+        .min(available_height.floor());
     let frame = Bounds {
         origin: point(
             bounds.origin.x + px((available_width - width) / 2.),
