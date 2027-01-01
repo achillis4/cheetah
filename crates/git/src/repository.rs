@@ -5016,7 +5016,12 @@ async fn run_git_command(
     mut command: util::command::Command,
     executor: BackgroundExecutor,
 ) -> Result<RemoteCommandOutput> {
-    if env.contains_key("GIT_ASKPASS") {
+    if ask_pass.is_declining() {
+        command
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never");
+    }
+    if env.contains_key("GIT_ASKPASS") && !ask_pass.is_declining() {
         let git_process = command.spawn()?;
         let output = git_process.output().await?;
         anyhow::ensure!(

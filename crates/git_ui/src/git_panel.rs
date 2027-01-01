@@ -780,6 +780,8 @@ struct HistoryAnchor {
 
 const HISTORY_COMMIT_ROW_HEIGHT: Pixels = px(48.);
 const HISTORY_FILE_ROW_HEIGHT: Pixels = px(24.);
+/// Leaves time to open the project before the first automatic fetch.
+const FIRST_AUTO_FETCH_DELAY: Duration = Duration::from_secs(5);
 const HISTORY_LOADING_DELAY: Duration = Duration::from_millis(150);
 
 struct HistoryFile {
@@ -1575,6 +1577,35 @@ struct GitPanelContextMenu {
     _subscription: Subscription,
 }
 
+#[derive(Default)]
+struct AutoFetch {
+    /// The time between two fetches, when they are turned on.
+    interval: Option<Duration>,
+    task: Option<Task<()>>,
+    /// The next fetch is due, but the window is not being used.
+    waits_for_window: bool,
+    /// A fetch failed for these, and it may fail until the user does something about it.
+    stopped: HashSet<RepositoryId>,
+}
+
+/// Whether a fetch failed because there is no connection, which goes away by itself.
+fn is_connection_error(error: &str) -> bool {
+    [
+        "Could not resolve host",
+        "Failed to connect",
+        "Couldn't connect",
+        "Connection timed out",
+        "Connection refused",
+        "Connection reset",
+        "Network is unreachable",
+        "No route to host",
+        "Operation timed out",
+        "name resolution",
+    ]
+    .iter()
+    .any(|reason| error.contains(reason))
+}
+
 pub struct GitPanel {
     pub(crate) active_repository: Option<Entity<Repository>>,
     pub(crate) commit_editor: Entity<Editor>,
@@ -1600,6 +1631,7 @@ pub struct GitPanel {
     new_staged_count: usize,
     pending_commit: Option<Task<()>>,
     rebase_action: Option<Task<()>>,
+    auto_fetch: AutoFetch,
     generate_commit_message_task: Option<Task<()>>,
     pending_remote_operation: Option<RemoteOperationKind>,
     amend_pending: bool,
@@ -1925,6 +1957,7 @@ impl GitPanel {
                 diff_stat_total: DiffStat::default(),
                 pending_commit: None,
                 rebase_action: None,
+                auto_fetch: AutoFetch::default(),
                 generate_commit_message_task: None,
                 pending_remote_operation: None,
                 amend_pending,
@@ -1980,8 +2013,87 @@ impl GitPanel {
             };
 
             this.schedule_update(window, cx);
+            this.update_auto_fetch(window, cx);
+            cx.observe_global_in::<SettingsStore>(window, Self::update_auto_fetch)
+                .detach();
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() && this.auto_fetch.waits_for_window {
+                    this.schedule_auto_fetch(Duration::ZERO, window, cx);
+                }
+            })
+            .detach();
             this
         })
+    }
+
+    fn update_auto_fetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = &ProjectSettings::get_global(cx).git;
+        let interval = settings.auto_fetch.then_some(settings.auto_fetch_interval);
+        if interval == self.auto_fetch.interval {
+            return;
+        }
+        self.auto_fetch = AutoFetch {
+            interval,
+            ..Default::default()
+        };
+        if interval.is_some() {
+            self.schedule_auto_fetch(FIRST_AUTO_FETCH_DELAY, window, cx);
+        }
+    }
+
+    fn schedule_auto_fetch(
+        &mut self,
+        delay: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.auto_fetch.waits_for_window = false;
+        self.auto_fetch.task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let Ok(repositories) = this.update_in(cx, |this, window, cx| {
+                this.auto_fetch.waits_for_window = !window.is_window_active();
+                if this.auto_fetch.waits_for_window {
+                    return None;
+                }
+                let project = this.project.read(cx);
+                if this.pending_remote_operation.is_some() || project.is_disconnected(cx) {
+                    return Some(Vec::new());
+                }
+                Some(
+                    project
+                        .repositories(cx)
+                        .iter()
+                        .filter(|(id, _)| !this.auto_fetch.stopped.contains(id))
+                        .map(|(id, repository)| (*id, repository.downgrade()))
+                        .collect(),
+                )
+            }) else {
+                return;
+            };
+            let Some(repositories) = repositories else {
+                return;
+            };
+            for (id, repository) in repositories {
+                let Ok(fetch) =
+                    repository.update(cx, |repository, cx| repository.fetch_in_background(cx))
+                else {
+                    continue;
+                };
+                if let Err(error) = fetch.await {
+                    log::warn!("automatic fetch failed: {error:#}");
+                    if !is_connection_error(&format!("{error:#}")) {
+                        this.update(cx, |this, _| this.auto_fetch.stopped.insert(id))
+                            .ok();
+                    }
+                }
+            }
+            this.update_in(cx, |this, window, cx| {
+                if let Some(interval) = this.auto_fetch.interval {
+                    this.schedule_auto_fetch(interval, window, cx);
+                }
+            })
+            .ok();
+        }));
     }
 
     pub fn entry_by_path(&self, path: &RepoPath) -> Option<usize> {
@@ -6823,6 +6935,10 @@ impl GitPanel {
         info: RemoteCommandOutput,
         cx: &mut Context<Self>,
     ) {
+        if let Some(repository) = &self.active_repository {
+            let id = repository.read(cx).id;
+            self.auto_fetch.stopped.remove(&id);
+        }
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
@@ -12431,6 +12547,75 @@ mod tests {
             without_comment_lines("Fix #1\n\nBody\n\n# Conflicts:\n#\ta.txt\n"),
             "Fix #1\n\nBody"
         );
+    }
+
+    #[gpui::test]
+    async fn test_auto_fetch(cx: &mut TestAppContext) {
+        init_test_with_default_settings(cx);
+        let (fs, _project, _workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({ ".git": {}, "file.txt": "changed" }),
+            &[("file.txt", StatusCode::Modified)],
+        )
+        .await;
+        let cx = &mut cx;
+        let dot_git = Path::new(path!("/project/.git"));
+        let set_error = |error: Option<&str>| {
+            fs.with_git_state(dot_git, false, |state| {
+                state.remotes.insert("origin".into(), "url".into());
+                state.fetch_error = error.map(Into::into);
+            })
+            .unwrap();
+        };
+        let fetches = || {
+            fs.with_git_state(dot_git, false, |state| state.fetches.len())
+                .unwrap()
+        };
+        let wait = |seconds, cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_secs(seconds));
+            cx.run_until_parked();
+        };
+        set_error(None);
+        cx.update(|window, _| window.activate_window());
+        wait(600, cx);
+        assert_eq!(fetches(), 0, "it is off by default");
+
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git.get_or_insert_default().auto_fetch = Some(true);
+                });
+            });
+        });
+        wait(5, cx);
+        assert_eq!(fetches(), 1);
+        wait(180, cx);
+        assert_eq!(fetches(), 2);
+
+        cx.deactivate_window();
+        wait(180, cx);
+        wait(180, cx);
+        assert_eq!(fetches(), 2, "it waits for the window to be used");
+        cx.update(|window, _| window.activate_window());
+        wait(0, cx);
+        assert_eq!(fetches(), 3);
+
+        set_error(Some("ssh: Could not resolve hostname"));
+        wait(180, cx);
+        wait(180, cx);
+        assert_eq!(fetches(), 5, "a lost connection comes back by itself");
+
+        set_error(Some("Permission denied (publickey)"));
+        wait(180, cx);
+        wait(180, cx);
+        assert_eq!(fetches(), 6, "it stops after a failure");
+
+        set_error(None);
+        panel.update_in(cx, |panel, window, cx| panel.fetch(true, window, cx));
+        cx.run_until_parked();
+        assert_eq!(fetches(), 7);
+        wait(180, cx);
+        assert_eq!(fetches(), 8, "a fetch that worked starts it again");
     }
 
     #[gpui::test]

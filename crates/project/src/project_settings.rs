@@ -330,6 +330,14 @@ pub struct GitSettings {
     ///
     /// Default: default
     pub graph_date_format: settings::GitGraphDateFormat,
+    /// Whether to fetch from the remote now and then.
+    ///
+    /// Default: false
+    pub auto_fetch: bool,
+    /// The time between two automatic fetches.
+    ///
+    /// Default: 3 minutes
+    pub auto_fetch_interval: Duration,
     /// Directory where git worktrees are created, relative to the repository
     /// working directory. When the resolved directory is outside the project
     /// root, the project's directory name is automatically appended so that
@@ -550,6 +558,8 @@ impl Settings for ProjectSettings {
             path_style: git.path_style.unwrap().into(),
             show_stage_restore_buttons: git.show_stage_restore_buttons.unwrap_or(true),
             graph_date_format: git.graph_date_format.unwrap_or_default(),
+            auto_fetch: git.auto_fetch.unwrap_or_default(),
+            auto_fetch_interval: Duration::from_secs(git.auto_fetch_interval.unwrap_or(180).max(1)),
             worktree_directory: git
                 .worktree_directory
                 .clone()

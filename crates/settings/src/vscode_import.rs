@@ -738,12 +738,17 @@ impl VsCodeSettings {
     }
 
     fn git_settings_content(&self) -> Option<GitSettings> {
-        let inline_blame = self.read_bool("git.blame.editorDecoration.enabled")?;
         skip_default(GitSettings {
-            inline_blame: Some(InlineBlameSettings {
-                enabled: Some(inline_blame),
-                ..Default::default()
-            }),
+            inline_blame: self
+                .read_bool("git.blame.editorDecoration.enabled")
+                .map(|enabled| InlineBlameSettings {
+                    enabled: Some(enabled),
+                    ..Default::default()
+                }),
+            auto_fetch: self
+                .read_bool("git.autofetch")
+                .or_else(|| (self.read_str("git.autofetch")? == "all").then_some(true)),
+            auto_fetch_interval: self.read_u64("git.autofetchPeriod"),
             ..Default::default()
         })
     }

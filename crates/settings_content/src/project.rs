@@ -485,6 +485,16 @@ pub struct GitSettings {
     ///
     /// Default: default
     pub graph_date_format: Option<GitGraphDateFormat>,
+    /// Whether to fetch from the remote now and then, so that incoming commits show up by
+    /// themselves. This never asks for a password, and stops after a fetch fails until the next
+    /// one that you run yourself.
+    ///
+    /// Default: false
+    pub auto_fetch: Option<bool>,
+    /// The seconds between two automatic fetches.
+    ///
+    /// Default: 180
+    pub auto_fetch_interval: Option<u64>,
     /// Directory where git worktrees are created, relative to the repository
     /// working directory.
     ///

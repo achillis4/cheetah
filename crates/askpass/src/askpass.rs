@@ -51,10 +51,23 @@ type PasswordPrompt = (
 pub struct AskPassDelegate {
     tx: mpsc::UnboundedSender<PasswordPrompt>,
     executor: BackgroundExecutor,
+    is_declining: bool,
     _task: Task<()>,
 }
 
 impl AskPassDelegate {
+    /// Answers no to every question, for commands that run without the user having asked for them.
+    pub fn declining(cx: &mut AsyncApp) -> Self {
+        Self {
+            is_declining: true,
+            ..Self::new(cx, |_, _, _| {})
+        }
+    }
+
+    pub fn is_declining(&self) -> bool {
+        self.is_declining
+    }
+
     pub fn new(
         cx: &mut AsyncApp,
         password_prompt: impl Fn(String, oneshot::Sender<EncryptedPassword>, &mut AsyncApp)
@@ -86,6 +99,7 @@ impl AskPassDelegate {
         });
         Self {
             tx,
+            is_declining: false,
             _task: task,
             executor: cx.background_executor().clone(),
         }

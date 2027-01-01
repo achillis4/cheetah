@@ -7467,6 +7467,45 @@ fn terminal_page() -> SettingsPage {
 }
 
 fn version_control_page() -> SettingsPage {
+    fn git_fetch_section() -> [SettingsPageItem; 3] {
+        [
+            SettingsPageItem::SectionHeader(n!("Fetching")),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Auto Fetch"),
+                description: n!(
+                    "Fetch from the remote now and then, so that incoming commits show up by themselves. This never asks for a password, and stops after a fetch fails until the next one that you run yourself."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("git.auto_fetch"),
+                    pick: |settings_content| settings_content.git.as_ref()?.auto_fetch.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.git.get_or_insert_default().auto_fetch = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Auto Fetch Interval"),
+                description: n!("The seconds between two automatic fetches."),
+                field: Box::new(SettingField {
+                    json_path: Some("git.auto_fetch_interval"),
+                    pick: |settings_content| {
+                        settings_content.git.as_ref()?.auto_fetch_interval.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .git
+                            .get_or_insert_default()
+                            .auto_fetch_interval = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
     fn git_integration_section() -> [SettingsPageItem; 2] {
         [
             SettingsPageItem::SectionHeader(n!("Git Integration")),
@@ -7989,6 +8028,7 @@ fn version_control_page() -> SettingsPage {
         title: n!("Version Control"),
         items: concat_sections![
             git_integration_section(),
+            git_fetch_section(),
             git_gutter_section(),
             inline_git_blame_section(),
             git_blame_view_section(),

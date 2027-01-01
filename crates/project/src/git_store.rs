@@ -3631,6 +3631,14 @@ impl GitStore {
     ) -> Result<proto::RemoteMessageResponse> {
         let repository_id = RepositoryId::from_proto(envelope.payload.repository_id);
         let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
+        if envelope.payload.in_background {
+            repository_handle
+                .update(&mut cx, |repository_handle, cx| {
+                    repository_handle.fetch_in_background(cx)
+                })
+                .await?;
+            return Ok(proto::RemoteMessageResponse::default());
+        }
         let fetch_options =
             FetchOptions::from_proto(envelope.payload.remote, envelope.payload.unshallow);
         let askpass_id = envelope.payload.askpass_id;
@@ -9296,6 +9304,70 @@ impl Repository {
         self.unshallow_state
     }
 
+    /// Fetches from the remote that the branch tracks, or else from `origin`, without asking for a
+    /// password. It is not queued with the other jobs, which would have to wait for the network.
+    pub fn fetch_in_background(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        let id = self.id;
+        let state = self.repository_state.clone();
+        let upstream_remote = self
+            .branch
+            .as_ref()
+            .and_then(|branch| branch.upstream.as_ref()?.remote_name())
+            .map(|name| Remote {
+                name: name.to_string().into(),
+            });
+        let updates_tx = self
+            .git_store()
+            .and_then(|git_store| match &git_store.read(cx).state {
+                GitStoreState::Local { downstream, .. } => downstream
+                    .as_ref()
+                    .map(|downstream| downstream.updates_tx.clone()),
+                _ => None,
+            });
+        cx.spawn(
+            async move |this, cx| match state.await.map_err(|error| anyhow!(error))? {
+                RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    environment,
+                    ..
+                }) => {
+                    let remote = match upstream_remote {
+                        Some(remote) => Some(remote),
+                        None => backend
+                            .get_all_remotes()
+                            .await?
+                            .into_iter()
+                            .find(|remote| remote.name == "origin"),
+                    };
+                    let Some(remote) = remote else {
+                        return Ok(());
+                    };
+                    let askpass = AskPassDelegate::declining(cx);
+                    backend
+                        .fetch(
+                            FetchOptions::Remote(remote),
+                            askpass,
+                            environment,
+                            cx.clone(),
+                        )
+                        .await?;
+                    Self::refresh_branch_list(&this, backend, updates_tx, cx).await
+                }
+                RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                    client
+                        .request(proto::Fetch {
+                            project_id: project_id.0,
+                            repository_id: id.to_proto(),
+                            in_background: true,
+                            ..Default::default()
+                        })
+                        .await?;
+                    Ok(())
+                }
+            },
+        )
+    }
+
     pub fn fetch_unshallow(
         &mut self,
         askpass: AskPassDelegate,
@@ -9374,6 +9446,7 @@ impl Repository {
                                 askpass_id,
                                 remote: fetch_options.to_proto(),
                                 unshallow: fetch_options == FetchOptions::Unshallow,
+                                in_background: false,
                             })
                             .await?;
 

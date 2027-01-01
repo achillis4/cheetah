@@ -535,6 +535,7 @@ message Fetch {
   uint64 askpass_id = 4;
   optional string remote = 5;
   bool unshallow = 6;
+  bool in_background = 7;
 }
 
 message GetRemotes {

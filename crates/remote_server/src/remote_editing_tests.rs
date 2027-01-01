@@ -17,8 +17,9 @@ use futures::FutureExt as _;
 use git::{
     Oid,
     repository::{
-        CommitData, CommitOperation, GitCommitTemplate, InitialGraphCommitData, LogOrder,
-        LogSource, MergeOutcome, RebaseAction, RebaseProgress, RepoPath, Worktree as GitWorktree,
+        CommitData, CommitOperation, FetchOptions, GitCommitTemplate, InitialGraphCommitData,
+        LogOrder, LogSource, MergeOutcome, RebaseAction, RebaseProgress, Remote, RepoPath,
+        Worktree as GitWorktree,
     },
 };
 use gpui::{
@@ -4148,6 +4149,24 @@ async fn test_remote_commit_operations(cx: &mut TestAppContext, server_cx: &mut 
         .with_git_state(dot_git, false, |state| state.rebase_actions.clone())
         .unwrap();
     assert_eq!(actions, [RebaseAction::Skip]);
+
+    fs.with_git_state(dot_git, false, |state| {
+        state.remotes.insert("origin".into(), "url".into())
+    })
+    .unwrap();
+    repository
+        .update(cx, |repository, cx| repository.fetch_in_background(cx))
+        .await
+        .unwrap();
+    let fetches = fs
+        .with_git_state(dot_git, false, |state| state.fetches.clone())
+        .unwrap();
+    assert_eq!(
+        fetches,
+        [FetchOptions::Remote(Remote {
+            name: "origin".into()
+        })]
+    );
 }
 
 #[gpui::test]

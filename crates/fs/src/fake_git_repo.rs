@@ -61,6 +61,8 @@ pub struct FakeGitRepositoryState {
     pub commit_operations: Vec<(String, CommitOperation)>,
     pub rebase_progress: Option<RebaseProgress>,
     pub rebase_actions: Vec<RebaseAction>,
+    pub fetches: Vec<FetchOptions>,
+    pub fetch_error: Option<String>,
     pub commit_history: Vec<FakeCommitSnapshot>,
     pub event_emitter: async_channel::Sender<PathBuf>,
     pub unmerged_paths: HashMap<RepoPath, UnmergedStatus>,
@@ -96,6 +98,8 @@ impl FakeGitRepositoryState {
             commit_operations: Default::default(),
             rebase_progress: Default::default(),
             rebase_actions: Default::default(),
+            fetches: Default::default(),
+            fetch_error: Default::default(),
             event_emitter,
             blob_read_gate: None,
             head_contents: Default::default(),
@@ -1397,12 +1401,21 @@ impl GitRepository for FakeGitRepository {
 
     fn fetch(
         &self,
-        _fetch_options: FetchOptions,
+        fetch_options: FetchOptions,
         _askpass: AskPassDelegate,
         _env: Arc<HashMap<String, String>>,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::RemoteCommandOutput>> {
-        unimplemented!()
+        self.with_state_async(false, move |state| {
+            state.fetches.push(fetch_options);
+            if let Some(error) = &state.fetch_error {
+                bail!("{error}");
+            }
+            Ok(git::repository::RemoteCommandOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
     }
 
     fn get_all_remotes(&self) -> BoxFuture<'_, Result<Vec<Remote>>> {
