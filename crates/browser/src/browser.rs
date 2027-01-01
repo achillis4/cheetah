@@ -1171,6 +1171,8 @@ pub struct BrowserView {
     agent: Option<SharedString>,
     /// Where the page keeps its cookies, caches and site data, and a restarted engine too.
     storage: PageStorage,
+    /// Whether the search bar is searching this page.
+    search_bar_shown: bool,
     /// Pages offered under the address bar for what's typed in it.
     suggestions: Vec<history::Suggestion>,
     selected_suggestion: Option<usize>,
@@ -1623,6 +1625,7 @@ impl BrowserView {
             webview: None,
             agent: None,
             storage: PageStorage::Shared,
+            search_bar_shown: false,
             suggestions: Vec::new(),
             selected_suggestion: None,
             _suggestions_task: Task::ready(()),
@@ -1826,8 +1829,11 @@ impl BrowserView {
                     if self.find_bar.is_some() {
                         self.find(false, true, cx);
                     }
-                    // A new page has none of the old page's matches.
-                    cx.emit(SearchEvent::MatchesInvalidated);
+                    // A new page has none of the old page's matches. Only while searching: the
+                    // search bar searches again on this even once it is closed.
+                    if self.search_bar_shown {
+                        cx.emit(SearchEvent::MatchesInvalidated);
+                    }
                     self.find_favicon(cx);
                 }
             }
@@ -3522,6 +3528,7 @@ impl SearchableItem for BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.search_bar_shown = visible;
         if !visible {
             self.clear_matches(window, cx);
         }
@@ -5795,6 +5802,45 @@ mod tests {
                 "evaluate Isolated return __cheetahFind.clear();",
             ]
         );
+    }
+
+    #[gpui::test]
+    async fn test_loads_search_again_only_while_the_search_bar_is_shown(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        let invalidations = Rc::new(RefCell::new(0));
+        let _subscription = cx.update(|_, cx| {
+            let invalidations = invalidations.clone();
+            cx.subscribe(&view, move |_, event: &SearchEvent, _| {
+                if matches!(event, SearchEvent::MatchesInvalidated) {
+                    *invalidations.borrow_mut() += 1;
+                }
+            })
+        });
+        let finish_load = |cx: &mut VisualTestContext| {
+            let events = log.borrow().events.clone().unwrap();
+            events
+                .unbounded_send(BrowserEvent::LoadingChanged(true))
+                .unwrap();
+            events
+                .unbounded_send(BrowserEvent::LoadingChanged(false))
+                .unwrap();
+            cx.run_until_parked();
+        };
+
+        finish_load(cx);
+        assert_eq!(*invalidations.borrow(), 0);
+        view.update_in(cx, |view, window, cx| {
+            view.search_bar_visibility_changed(true, window, cx)
+        });
+        finish_load(cx);
+        assert_eq!(*invalidations.borrow(), 1);
+        view.update_in(cx, |view, window, cx| {
+            view.search_bar_visibility_changed(false, window, cx)
+        });
+        finish_load(cx);
+        assert_eq!(*invalidations.borrow(), 1);
     }
 
     #[test]
