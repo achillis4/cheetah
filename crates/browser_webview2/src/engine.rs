@@ -1,6 +1,7 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
+    time::Instant,
 };
 
 use anyhow::{Context as _, Result, anyhow};
@@ -100,8 +101,10 @@ impl SharedEnvironment {
             .unwrap_or_else(|| paths::data_dir().join("webview2"));
         let folder = HSTRING::from(folder.as_os_str());
         let this = self.clone();
+        let started = Instant::now();
         let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |result, environment| {
+                log::info!("WebView2: environment started in {:?}", started.elapsed());
                 let environment = result.and_then(|()| {
                     environment.ok_or_else(|| {
                         windows_core::Error::from(windows::Win32::Foundation::E_POINTER)
@@ -495,8 +498,10 @@ fn create_controller(
     if let Some(page) = page.upgrade() {
         page.borrow_mut().environment = Some(environment.clone());
     }
+    let started = Instant::now();
     let handler = CreateCoreWebView2CompositionControllerCompletedHandler::create(Box::new(
         move |result, composition| {
+            log::info!("WebView2: page created in {:?}", started.elapsed());
             let attached = result
                 .map_err(anyhow::Error::from)
                 .and_then(|()| composition.context("WebView2 created no controller"))
@@ -799,7 +804,14 @@ fn add_event_handlers(
                     .upgrade()
                     .map(|page| page.borrow().requests.logins_waiting.clone())
                     .unwrap_or_default();
+                let created = Cell::new(Some(Instant::now()));
                 move |webview, arguments| {
+                    if let Some(created) = created.take() {
+                        log::info!(
+                            "WebView2: first navigation finished {:?} after the page was created",
+                            created.elapsed()
+                        );
+                    }
                     if let (Some(webview), Some(arguments)) = (webview, arguments) {
                         let mut success = BOOL::default();
                         arguments.IsSuccess(&mut success)?;
