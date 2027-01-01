@@ -1548,6 +1548,12 @@ pub struct BrowserSettingsContent {
     ///
     /// Default: active_pane
     pub new_tab_placement: Option<BrowserNewTabPlacement>,
+    /// Whether the title bar has a button for browser tabs: `true`, `false`, or
+    /// `"when_open"`, while a browser tab is open. It opens a tab when none is open, and
+    /// otherwise lists them.
+    ///
+    /// Default: "when_open"
+    pub show_in_title_bar: Option<BrowserShowInTitleBar>,
 }
 
 /// A page in the browser's favorites.
@@ -1583,6 +1589,30 @@ pub enum BrowserDataStorage {
     Workspace,
     /// One store in memory, forgotten when Cheetah quits.
     Ephemeral,
+}
+
+/// When the title bar has a button for browser tabs.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+#[serde(untagged)]
+pub enum BrowserShowInTitleBar {
+    /// Always (`true`) or never (`false`).
+    Always(bool),
+    /// While a browser tab is open.
+    WhenOpen(BrowserWhenOpen),
+}
+
+impl Default for BrowserShowInTitleBar {
+    fn default() -> Self {
+        Self::WhenOpen(BrowserWhenOpen::WhenOpen)
+    }
+}
+
+/// The `"when_open"` value of `browser.show_in_title_bar`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserWhenOpen {
+    /// While a browser tab is open.
+    WhenOpen,
 }
 
 /// Where browser tabs opened from outside the browser go.

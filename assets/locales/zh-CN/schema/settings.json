@@ -974,5 +974,10 @@
   "Where browser tabs opened from outside the browser go, such as by \"browser: open\" or\nby a link in a file: in the active pane, or in a pane beside it that later tabs reuse.\nTabs a page opens stay beside it.\n\nDefault: active_pane": "从浏览器外部打开的浏览器标签页（例如通过“browser: open”或文件中的链接）放在哪里：当前窗格，或其旁边一个供之后的标签页复用的窗格。页面打开的标签页留在该页面旁边。\n\n默认值：active_pane",
   "Where browser tabs opened from outside the browser go.": "从浏览器外部打开的浏览器标签页放在哪里。",
   "In the active pane.": "在当前窗格中。",
-  "In a pane to the right of the active one, which later browser tabs reuse while it's\nopen.": "在当前窗格右侧的窗格中，该窗格打开期间之后的浏览器标签页会复用它。"
+  "In a pane to the right of the active one, which later browser tabs reuse while it's\nopen.": "在当前窗格右侧的窗格中，该窗格打开期间之后的浏览器标签页会复用它。",
+  "Whether the title bar has a button for browser tabs: `true`, `false`, or\n`\"when_open\"`, while a browser tab is open. It opens a tab when none is open, and\notherwise lists them.\n\nDefault: \"when_open\"": "标题栏是否显示浏览器标签页按钮：`true`、`false`，或 `\"when_open\"`（有浏览器标签页打开时显示）。没有打开的标签页时，它会打开一个；否则列出它们。\n\n默认值：\"when_open\"",
+  "When the title bar has a button for browser tabs.": "标题栏何时显示浏览器标签页按钮。",
+  "Always (`true`) or never (`false`).": "始终显示（`true`）或从不显示（`false`）。",
+  "While a browser tab is open.": "有浏览器标签页打开时。",
+  "The `\"when_open\"` value of `browser.show_in_title_bar`.": "`browser.show_in_title_bar` 的 `\"when_open\"` 值。"
 }

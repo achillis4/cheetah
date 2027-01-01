@@ -13544,6 +13544,7 @@ dependencies = [
  "anyhow",
  "arrayvec",
  "auto_update",
+ "browser",
  "chrono",
  "client",
  "db",

@@ -711,6 +711,7 @@ pub struct BrowserSettings {
     pub max_history_entries: u32,
     pub favorites: Vec<settings::BrowserFavorite>,
     pub new_tab_placement: settings::BrowserNewTabPlacement,
+    pub show_in_title_bar: settings::BrowserShowInTitleBar,
 }
 
 const DEFAULT_SEARCH_URL: &str = "https://duckduckgo.com/?q={query}";
@@ -732,6 +733,7 @@ impl Settings for BrowserSettings {
             max_history_entries: browser.max_history_entries.unwrap_or(10_000),
             favorites: browser.favorites.unwrap_or_default(),
             new_tab_placement: browser.new_tab_placement.unwrap_or_default(),
+            show_in_title_bar: browser.show_in_title_bar.unwrap_or_default(),
         }
     }
 }
@@ -879,6 +881,41 @@ pub fn init(cx: &mut App) {
             });
     })
     .detach();
+}
+
+/// Whether the workspace has a tab the browser tab picker lists.
+fn has_open_tabs(workspace: &Workspace, cx: &App) -> bool {
+    workspace.items_of_type::<BrowserView>(cx).any(|view| {
+        let view = view.read(cx);
+        !view.is_dev_tools && (view.is_browsing_tab() || view.agent.is_some())
+    })
+}
+
+/// Whether the title bar shows the button for browser tabs, as `browser.show_in_title_bar`
+/// says.
+pub fn shows_title_bar_button(workspace: &Workspace, cx: &App) -> bool {
+    is_enabled(cx)
+        && match BrowserSettings::get_global(cx).show_in_title_bar {
+            settings::BrowserShowInTitleBar::Always(shown) => shown,
+            settings::BrowserShowInTitleBar::WhenOpen(_) => has_open_tabs(workspace, cx),
+        }
+}
+
+/// What the title bar's browser button does: opens a tab when none is open, as VS Code's
+/// does, and otherwise lists them.
+pub fn open_or_list_tabs(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if !is_enabled(cx) {
+        return;
+    }
+    if has_open_tabs(workspace, cx) {
+        tabs_picker::toggle_modal(workspace, window, cx);
+    } else {
+        open(workspace, None, window, cx);
+    }
 }
 
 fn update_command_palette(cx: &mut App) {
@@ -3390,6 +3427,9 @@ impl BrowserView {
                 .into_any_element(),
             );
         }
+        if self.shows_welcome_page() {
+            return Some(self.render_welcome_page(cx).into_any_element());
+        }
         let error = self.load_error.as_ref()?;
         Some(
             self.render_error_page(
@@ -3400,6 +3440,48 @@ impl BrowserView {
             )
             .into_any_element(),
         )
+    }
+}
+
+impl BrowserView {
+    /// Whether the tab shows the welcome page: it's a browsing tab with no page yet.
+    fn shows_welcome_page(&self) -> bool {
+        self.is_browsing_tab()
+            && !self.is_dev_tools
+            && self.url.is_empty()
+            && !self.loading
+            && self.load_error.is_none()
+    }
+
+    fn render_welcome_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chat_actions = cx.has_global::<ChatActions>();
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                v_flex()
+                    .max_w(px(480.))
+                    .gap_2()
+                    .p_4()
+                    .items_center()
+                    .child(
+                        Icon::new(IconName::Public)
+                            .size(IconSize::XLarge)
+                            .color(Color::Muted),
+                    )
+                    .child(Headline::new(t!("Browser")).size(HeadlineSize::Small))
+                    .child(Label::new(t!("Enter a URL above to get started.")).color(Color::Muted))
+                    .when(chat_actions, |this| {
+                        this.child(
+                            Label::new(t!(
+                                "Use Add Element to Chat to reference UI elements in chat prompts."
+                            ))
+                            .color(Color::Muted),
+                        )
+                    }),
+            )
     }
 }
 
@@ -5630,6 +5712,100 @@ mod tests {
             assert_ne!(side_pane, first_pane);
             assert_eq!(workspace.pane_for(&second), Some(side_pane));
         });
+    }
+
+    #[gpui::test]
+    async fn test_title_bar_button_modes(cx: &mut TestAppContext) {
+        let (_log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let set_mode = |mode: settings::BrowserShowInTitleBar, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.browser.get_or_insert_default().show_in_title_bar = Some(mode);
+                    })
+                })
+            });
+        };
+        let shown = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| shows_title_bar_button(workspace, cx))
+        };
+
+        assert!(!shown(cx), "hidden by default while no browser tab is open");
+        set_mode(settings::BrowserShowInTitleBar::Always(true), cx);
+        assert!(shown(cx));
+
+        // With no tabs, the button opens one; with tabs, it lists them.
+        workspace.update_in(cx, |workspace, window, cx| {
+            open_or_list_tabs(workspace, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(browser_tabs(&workspace, cx), [""]);
+        workspace.update_in(cx, |workspace, window, cx| {
+            open_or_list_tabs(workspace, window, cx)
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(
+                workspace
+                    .active_modal::<tabs_picker::TabsModal>(cx)
+                    .is_some()
+            );
+            assert_eq!(workspace.items_of_type::<BrowserView>(cx).count(), 1);
+        });
+
+        set_mode(settings::BrowserShowInTitleBar::default(), cx);
+        assert!(shown(cx), "shown while a browser tab is open");
+        set_mode(settings::BrowserShowInTitleBar::Always(false), cx);
+        assert!(!shown(cx));
+
+        // The setting reads VS Code's values.
+        let parsed =
+            |json: &str| serde_json::from_str::<settings::BrowserShowInTitleBar>(json).unwrap();
+        assert_eq!(
+            parsed("true"),
+            settings::BrowserShowInTitleBar::Always(true)
+        );
+        assert_eq!(
+            parsed("false"),
+            settings::BrowserShowInTitleBar::Always(false)
+        );
+        assert_eq!(
+            parsed("\"when_open\""),
+            settings::BrowserShowInTitleBar::default()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_welcome_page_until_the_first_page(cx: &mut TestAppContext) {
+        let (_log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        workspace.update_in(cx, |workspace, window, cx| {
+            open(workspace, None, window, cx)
+        });
+        cx.run_until_parked();
+        let view = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_item_as::<BrowserView>(cx)
+            })
+            .unwrap();
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.shows_welcome_page());
+            assert!(
+                view.address_bar
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.navigate("example.com", window, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(!view.shows_welcome_page()));
+
+        // Agents' tabs never show it.
+        let agent_view = open_agent_page("", &workspace, cx);
+        agent_view.read_with(cx, |view, _| assert!(!view.shows_welcome_page()));
     }
 
     #[gpui::test]

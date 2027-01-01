@@ -200,6 +200,9 @@
     // link in a file: "active_pane", or "side_pane" (a pane to the right, which later tabs
     // reuse). Tabs a page opens stay beside it.
     "new_tab_placement": "active_pane",
+    // Whether the title bar has a button for browser tabs: true, false, or "when_open" (while a
+    // browser tab is open). It opens a tab when none is open, and otherwise lists them.
+    "show_in_title_bar": "when_open",
   },
   // Image viewer settings
   "image_viewer": {

@@ -427,6 +427,7 @@ impl Render for TitleBar {
                 .pr_1()
                 .gap_1()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(self.render_browser_button(cx))
                 .child(self.update_version.clone())
                 .into_any_element(),
         );
@@ -470,6 +471,24 @@ impl Render for TitleBar {
 }
 
 impl TitleBar {
+    fn render_browser_button(&self, cx: &App) -> Option<AnyElement> {
+        let workspace = self.workspace.upgrade()?;
+        if !browser::shows_title_bar_button(workspace.read(cx), cx) {
+            return None;
+        }
+        Some(
+            IconButton::new("browser-tabs", IconName::Public)
+                .icon_size(IconSize::Small)
+                .tooltip(Tooltip::text(t!("Browser")))
+                .on_click(move |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        browser::open_or_list_tabs(workspace, window, cx)
+                    });
+                })
+                .into_any_element(),
+        )
+    }
+
     pub fn new(
         id: impl Into<ElementId>,
         workspace: &Workspace,
@@ -513,7 +532,13 @@ impl TitleBar {
             subscriptions.push(cx.subscribe(
                 &workspace_entity,
                 |_, _, event: &workspace::Event, cx| {
-                    if matches!(event, workspace::Event::WorktreeCreationChanged) {
+                    // Items coming and going can show or hide the browser button.
+                    if matches!(
+                        event,
+                        workspace::Event::WorktreeCreationChanged
+                            | workspace::Event::ItemAdded { .. }
+                            | workspace::Event::ItemRemoved { .. }
+                    ) {
                         cx.notify();
                     }
                 },

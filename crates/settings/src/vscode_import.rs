@@ -687,6 +687,15 @@ impl VsCodeSettings {
                     _ => None,
                 }
             }),
+            show_in_title_bar: self
+                .read_value("workbench.browser.showInTitleBar")
+                .and_then(|value| match value {
+                    Value::Bool(shown) => Some(BrowserShowInTitleBar::Always(*shown)),
+                    Value::String(value) if value == "whenOpen" => {
+                        Some(BrowserShowInTitleBar::WhenOpen(BrowserWhenOpen::WhenOpen))
+                    }
+                    _ => None,
+                }),
             open_links: self
                 .read_bool("workbench.browser.openLocalhostLinks")
                 .map(|opens_here| {
