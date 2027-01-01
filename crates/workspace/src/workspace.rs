@@ -1266,10 +1266,15 @@ pub fn set_link_opener(opener: LinkOpener, cx: &mut App) {
 /// if they prefer it. Everything else, like signing in, uses `App::open_url`, because the user's
 /// accounts are in the system's browser.
 pub fn open_link(url: &str, window: &mut Window, cx: &mut App) {
-    let opener = cx.try_global::<GlobalLinkOpener>().map(|opener| opener.0);
-    if !opener.is_some_and(|open| open(url, window, cx)) {
+    if !open_link_in_cheetah(url, window, cx) {
         cx.open_url(url);
     }
+}
+
+/// Opens a link like [`open_link`], or returns false if that would leave Cheetah.
+pub fn open_link_in_cheetah(url: &str, window: &mut Window, cx: &mut App) -> bool {
+    let opener = cx.try_global::<GlobalLinkOpener>().map(|opener| opener.0);
+    opener.is_some_and(|open| open(url, window, cx))
 }
 
 pub struct AppState {

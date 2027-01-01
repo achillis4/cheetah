@@ -3232,17 +3232,17 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let client = self
+        let ports = self
             .workspace
             .upgrade()
-            .and_then(|workspace| remote_ports::forwarding_client(workspace.read(cx), cx));
-        let (Some(client), Some(remote_port)) = (client, address.port_or_known_default()) else {
+            .and_then(|workspace| workspace.read(cx).project().read(cx).forwarded_ports(cx));
+        let (Some(ports), Some(remote_port)) = (ports, address.port_or_known_default()) else {
             if let Some(engine) = self.engine.as_mut() {
                 engine.navigate(&url);
             }
             return;
         };
-        let forward = remote_ports::forward(&client, remote_port, cx);
+        let forward = remote_ports::forward(&ports, remote_port, cx);
         self.loading = true;
         self.progress = 0.;
         cx.notify();

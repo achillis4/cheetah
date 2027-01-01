@@ -26,8 +26,8 @@ use gpui::{App, AppContext, AsyncApp, Task};
 use rpc::proto::Envelope;
 
 use crate::{
-    RemoteArch, RemoteClientDelegate, RemoteConnection, RemoteConnectionOptions, RemoteOs,
-    RemotePlatform, WslConnectionOptions,
+    OpenPort, PortForward, RemoteArch, RemoteClientDelegate, RemoteConnection,
+    RemoteConnectionOptions, RemoteOs, RemotePlatform, WslConnectionOptions,
     remote_client::{CommandTemplate, Interactive},
     transport::parse_platform,
 };
@@ -108,6 +108,34 @@ pub(crate) struct DockerExecConnection {
 }
 
 impl DockerExecConnection {
+    /// Docker can't publish a port of a running container, so connections go through the
+    /// remote server's `relay-port`, one `docker exec` each.
+    fn build_port_relay_command(&self, port: u16) -> Option<CommandTemplate> {
+        let binary = self
+            .remote_binary_relpath
+            .as_ref()?
+            .display(self.path_style())
+            .into_owned();
+        let (program, mut args) = self.connection_options.container_program();
+        args.extend([
+            "exec".to_string(),
+            "-u".to_string(),
+            self.connection_options.remote_user.clone(),
+            "-w".to_string(),
+            self.remote_dir_for_server.clone(),
+            "-i".to_string(),
+            self.connection_options.container_id.to_string(),
+            binary,
+            "relay-port".to_string(),
+            port.to_string(),
+        ]);
+        Some(CommandTemplate {
+            program,
+            args,
+            env: Default::default(),
+        })
+    }
+
     pub async fn new(
         connection_options: DockerConnectionOptions,
         delegate: Arc<dyn RemoteClientDelegate>,
@@ -883,32 +911,20 @@ impl RemoteConnection for DockerExecConnection {
         Err(anyhow::anyhow!("Not currently supported for docker_exec"))
     }
 
-    /// Docker can't publish a port of a running container, so connections go through the
-    /// remote server's `relay-port`, one `docker exec` each.
-    fn build_port_relay_command(&self, port: u16) -> Option<CommandTemplate> {
-        let binary = self
-            .remote_binary_relpath
-            .as_ref()?
-            .display(self.path_style())
-            .into_owned();
-        let (program, mut args) = self.connection_options.container_program();
-        args.extend([
-            "exec".to_string(),
-            "-u".to_string(),
-            self.connection_options.remote_user.clone(),
-            "-w".to_string(),
-            self.remote_dir_for_server.clone(),
-            "-i".to_string(),
-            self.connection_options.container_id.to_string(),
-            binary,
-            "relay-port".to_string(),
-            port.to_string(),
-        ]);
-        Some(CommandTemplate {
-            program,
-            args,
-            env: Default::default(),
-        })
+    fn open_port(&self, forward: &PortForward, cx: &App) -> Task<Result<OpenPort>> {
+        if forward.remote_host != "localhost" {
+            return Task::ready(Err(anyhow!(
+                "only the container's own ports can be forwarded"
+            )));
+        }
+        let Some(command) = self.build_port_relay_command(forward.remote_port) else {
+            return Task::ready(Err(anyhow!("the remote server isn't running yet")));
+        };
+        cx.background_spawn(OpenPort::with_relay(
+            command,
+            forward.local_port,
+            cx.background_executor().clone(),
+        ))
     }
 
     fn connection_options(&self) -> RemoteConnectionOptions {

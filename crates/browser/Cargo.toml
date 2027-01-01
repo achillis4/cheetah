@@ -31,7 +31,6 @@ log.workspace = true
 menu.workspace = true
 project.workspace = true
 notifications.workspace = true
-remote.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

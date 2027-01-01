@@ -808,6 +808,10 @@ impl TerminalView {
 
     /// Links of a remote terminal to its own host lead there, through a forwarded port.
     fn open_link(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        // Cheetah's browser forwards the port itself, and shows the address of the remote host.
+        if workspace::open_link_in_cheetah(&url, window, cx) {
+            return;
+        }
         let local_link = self.project.upgrade().and_then(|project| {
             let forwarded_ports = project.read(cx).forwarded_ports(cx)?;
             forwarded_ports.update(cx, |forwarded_ports, cx| {
@@ -815,7 +819,7 @@ impl TerminalView {
             })
         });
         let Some(local_link) = local_link else {
-            workspace::open_link(&url, window, cx);
+            cx.open_url(&url);
             return;
         };
         let workspace = self.workspace.clone();
@@ -823,7 +827,7 @@ impl TerminalView {
             let link = local_link
                 .await
                 .context("forwarding the port of the link")?;
-            cx.update(|window, cx| workspace::open_link(&link, window, cx))
+            cx.update(|_, cx| cx.open_url(&link))
         })
         .detach_and_notify_err(workspace, window, cx);
     }
