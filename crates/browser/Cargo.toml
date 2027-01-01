@@ -42,6 +42,7 @@ ui.workspace = true
 url.workspace = true
 util.workspace = true
 workspace.workspace = true
+wu_actions.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-video.workspace = true

@@ -1276,6 +1276,7 @@ dependencies = [
  "url",
  "util",
  "workspace",
+ "wu_actions",
 ]
 
 [[package]]

@@ -36,7 +36,7 @@ pub use page_menu::{PageEdit, PageMenu};
 
 use anyhow::{Context as _, Result};
 use command_palette_hooks::CommandPaletteFilter;
-use editor::Editor;
+use editor::{Editor, EditorEvent};
 use find_bar::FindBar;
 use futures::{
     StreamExt as _,
@@ -61,7 +61,8 @@ use settings::{
     Settings, SettingsStore,
 };
 use ui::{
-    ContextMenu, Headline, HeadlineSize, IconButton, IconName, PopoverMenu, Tooltip, prelude::*,
+    ContextMenu, Headline, HeadlineSize, IconButton, IconName, ListItem, ListItemSpacing,
+    PopoverMenu, Tooltip, prelude::*,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -1164,6 +1165,10 @@ pub struct BrowserView {
     agent: Option<SharedString>,
     /// Where the page keeps its cookies, caches and site data, and a restarted engine too.
     storage: PageStorage,
+    /// Pages offered under the address bar for what's typed in it.
+    suggestions: Vec<history::Suggestion>,
+    selected_suggestion: Option<usize>,
+    _suggestions_task: Task<()>,
     /// Scripts added with `add_startup_script`, which tabs this one opens get too.
     startup_scripts: Vec<SharedString>,
     /// A restored tab's address, loaded when the tab is first shown so that restoring many
@@ -1547,6 +1552,17 @@ impl BrowserView {
                     engine.focus(window);
                 }
             }),
+            cx.subscribe_in(
+                &address_bar,
+                window,
+                |this, editor, event, window, cx| match event {
+                    EditorEvent::BufferEdited if editor.focus_handle(cx).is_focused(window) => {
+                        this.update_suggestions(cx)
+                    }
+                    EditorEvent::Blurred => this.clear_suggestions(cx),
+                    _ => {}
+                },
+            ),
             cx.observe_global::<SettingsStore>(Self::update_dark_mode),
             cx.observe_global::<SettingsStore>(Self::update_auto_reload),
             cx.observe_global::<SettingsStore>(Self::update_webview_theme),
@@ -1597,6 +1613,9 @@ impl BrowserView {
             webview: None,
             agent: None,
             storage: PageStorage::Shared,
+            suggestions: Vec::new(),
+            selected_suggestion: None,
+            _suggestions_task: Task::ready(()),
             startup_scripts: Vec::new(),
             deferred_url: None,
             _event_task: event_task,
@@ -1731,6 +1750,7 @@ impl BrowserView {
     }
 
     pub fn navigate(&mut self, input: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_suggestions(cx);
         self.restart_stopped_engine(window, cx);
         let url = url_from_input(input, &BrowserSettings::get_global(cx).search_url);
         self.url = url.clone().into();
@@ -2635,7 +2655,126 @@ impl BrowserView {
         window.focus(&self.address_bar.focus_handle(cx), cx);
     }
 
+    fn update_suggestions(&mut self, cx: &mut Context<Self>) {
+        if !self.is_browsing_tab() {
+            return;
+        }
+        let query = self.address_bar.read(cx).text(cx);
+        let suggestions = history::suggestions(&query, cx);
+        self._suggestions_task = cx.spawn(async move |this, cx| {
+            let suggestions = suggestions.await;
+            this.update(cx, |this, cx| {
+                this.suggestions = suggestions;
+                this.selected_suggestion = None;
+                cx.notify();
+            })
+            .log_err();
+        });
+    }
+
+    fn clear_suggestions(&mut self, cx: &mut Context<Self>) {
+        self._suggestions_task = Task::ready(());
+        if !self.suggestions.is_empty() {
+            self.suggestions.clear();
+            self.selected_suggestion = None;
+            cx.notify();
+        }
+    }
+
+    /// Moves the selection through the suggestions, when there are any, in place of the
+    /// address bar's own handling of the key.
+    fn select_suggestion(&mut self, next: bool, cx: &mut Context<Self>) {
+        let count = self.suggestions.len();
+        if count == 0 {
+            return;
+        }
+        cx.stop_propagation();
+        self.selected_suggestion = Some(match (self.selected_suggestion, next) {
+            (None, true) => 0,
+            (None, false) => count - 1,
+            (Some(index), true) => (index + 1) % count,
+            (Some(index), false) => (index + count - 1) % count,
+        });
+        cx.notify();
+    }
+
+    fn open_suggestion(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(suggestion) = self.suggestions.get(index) {
+            let url = suggestion.url.clone();
+            window.focus(&self.focus_handle, cx);
+            self.navigate(&url, window, cx);
+        }
+    }
+
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.suggestions.is_empty() {
+            return None;
+        }
+        let items = self
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(index, suggestion)| {
+                let title = if suggestion.title.is_empty() {
+                    suggestion.url.clone()
+                } else {
+                    suggestion.title.clone()
+                };
+                ListItem::new(("browser-suggestion", index))
+                    .inset(true)
+                    .spacing(ListItemSpacing::Sparse)
+                    .toggle_state(self.selected_suggestion == Some(index))
+                    .start_slot(
+                        Icon::new(if suggestion.favorite {
+                            IconName::Star
+                        } else {
+                            IconName::HistoryRerun
+                        })
+                        .color(Color::Muted)
+                        .size(IconSize::Small),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .overflow_hidden()
+                            .child(Label::new(title).truncate())
+                            .child(
+                                Label::new(suggestion.url.clone())
+                                    .color(Color::Muted)
+                                    .size(LabelSize::Small)
+                                    .truncate(),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_suggestion(index, window, cx)
+                    }))
+            })
+            .collect::<Vec<_>>();
+        Some(deferred(
+            anchored().snap_to_window().child(
+                v_flex()
+                    .id("browser-suggestions")
+                    .occlude()
+                    .mt_1()
+                    .min_w(rems(24.))
+                    .max_w(rems(48.))
+                    .p_1()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().colors().border)
+                    .bg(cx.theme().colors().elevated_surface_background)
+                    .shadow_md()
+                    .children(items),
+            ),
+        ))
+    }
+
     fn confirm_address(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected_suggestion {
+            self.open_suggestion(index, window, cx);
+            return;
+        }
         let input = self.address_bar.read(cx).text(cx);
         if input.trim().is_empty() {
             return;
@@ -2781,7 +2920,22 @@ impl BrowserView {
                     .rounded_sm()
                     .bg(cx.theme().colors().editor_background)
                     .on_action(cx.listener(Self::confirm_address))
-                    .child(self.address_bar.clone()),
+                    .capture_action(
+                        cx.listener(|this, _: &wu_actions::editor::MoveDown, _, cx| {
+                            this.select_suggestion(true, cx)
+                        }),
+                    )
+                    .capture_action(cx.listener(|this, _: &wu_actions::editor::MoveUp, _, cx| {
+                        this.select_suggestion(false, cx)
+                    }))
+                    .capture_action(cx.listener(|this, _: &editor::actions::Cancel, _, cx| {
+                        if !this.suggestions.is_empty() {
+                            cx.stop_propagation();
+                            this.clear_suggestions(cx);
+                        }
+                    }))
+                    .child(self.address_bar.clone())
+                    .children(self.render_suggestions(cx)),
             )
             .when(is_web_page(&self.url), |this| {
                 this.child(
@@ -3543,6 +3697,15 @@ mod persistence {
                 SELECT url, title FROM browser_history
                 WHERE lower(url) LIKE ?1 ESCAPE '!' OR lower(title) LIKE ?1 ESCAPE '!'
                 ORDER BY last_visit DESC
+                LIMIT ?2
+            }
+        }
+
+        query! {
+            pub fn frequent_history(pattern: String, limit: i64) -> Result<Vec<(String, String)>> {
+                SELECT url, title FROM browser_history
+                WHERE lower(url) LIKE ?1 ESCAPE '!' OR lower(title) LIKE ?1 ESCAPE '!'
+                ORDER BY visit_count DESC, last_visit DESC
                 LIMIT ?2
             }
         }
@@ -4895,6 +5058,86 @@ mod tests {
             .unwrap();
         let written: serde_json::Value = serde_json_lenient::from_str(&written).unwrap();
         assert_eq!(written["browser"]["favorites"], serde_json::json!([]));
+    }
+
+    #[gpui::test]
+    async fn test_address_bar_suggests_favorites_and_history(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        let events = log.borrow().events.clone().unwrap();
+        for url in [
+            "https://example.com/often",
+            "https://example.com/rarely",
+            "https://example.com/often",
+            "https://other.test/",
+        ] {
+            events
+                .unbounded_send(BrowserEvent::UrlChanged(url.into()))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.browser.get_or_insert_default().favorites =
+                        Some(vec![settings::BrowserFavorite {
+                            url: "https://example.com/rarely".into(),
+                            name: Some("Rare Example".into()),
+                        }]);
+                })
+            })
+        });
+
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.address_bar.focus_handle(cx), cx);
+            view.address_bar.update(cx, |editor, cx| {
+                editor.select_all(&Default::default(), window, cx)
+            });
+        });
+        cx.simulate_input("example");
+        cx.run_until_parked();
+        let suggested = view.read_with(cx, |view, _| {
+            view.suggestions
+                .iter()
+                .map(|suggestion| (suggestion.url.clone(), suggestion.favorite))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            suggested,
+            [
+                ("https://example.com/rarely".to_string(), true),
+                ("https://example.com/often".to_string(), false),
+            ]
+        );
+
+        take_calls(&log);
+        cx.dispatch_action(wu_actions::editor::MoveDown);
+        cx.dispatch_action(wu_actions::editor::MoveDown);
+        assert_eq!(
+            view.read_with(cx, |view, _| view.selected_suggestion),
+            Some(1)
+        );
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert!(
+            take_calls(&log).contains(&"navigate https://example.com/often".to_string()),
+            "the selected suggestion opens"
+        );
+        assert!(view.read_with(cx, |view, _| view.suggestions.is_empty()));
+
+        // Escape closes the suggestions.
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.address_bar.focus_handle(cx), cx);
+            view.address_bar.update(cx, |editor, cx| {
+                editor.select_all(&Default::default(), window, cx)
+            });
+        });
+        cx.simulate_input("other");
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.suggestions.len()), 1);
+        cx.dispatch_action(editor::actions::Cancel);
+        assert!(view.read_with(cx, |view, _| view.suggestions.is_empty()));
     }
 
     #[gpui::test]

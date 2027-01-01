@@ -99,6 +99,64 @@ pub(crate) fn search(query: &str, cx: &App) -> Task<Vec<HistoryEntry>> {
     })
 }
 
+/// A page the address bar offers for what's typed in it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Suggestion {
+    pub url: String,
+    pub title: String,
+    pub favorite: bool,
+}
+
+/// How many pages the address bar offers.
+const SUGGESTION_LIMIT: usize = 8;
+
+/// The favorites, then the most visited pages, whose address or title contains `query`.
+pub(crate) fn suggestions(query: &str, cx: &App) -> Task<Vec<Suggestion>> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Task::ready(Vec::new());
+    }
+    let favorites = crate::favorites::favorites(cx)
+        .iter()
+        .filter(|favorite| {
+            favorite.url.to_lowercase().contains(&needle)
+                || crate::favorites::label(favorite)
+                    .to_lowercase()
+                    .contains(&needle)
+        })
+        .map(|favorite| Suggestion {
+            url: favorite.url.clone(),
+            title: crate::favorites::label(favorite).to_string(),
+            favorite: true,
+        })
+        .take(SUGGESTION_LIMIT)
+        .collect::<Vec<_>>();
+    let Some(db) = database(cx) else {
+        return Task::ready(favorites);
+    };
+    let pattern = like_pattern(query);
+    cx.background_spawn(async move {
+        let visited = db
+            .frequent_history(pattern, SUGGESTION_LIMIT as i64)
+            .log_err()
+            .unwrap_or_default();
+        let mut suggestions = favorites;
+        for (url, title) in visited {
+            if suggestions.len() >= SUGGESTION_LIMIT {
+                break;
+            }
+            if !suggestions.iter().any(|suggestion| suggestion.url == url) {
+                suggestions.push(Suggestion {
+                    url,
+                    title,
+                    favorite: false,
+                });
+            }
+        }
+        suggestions
+    })
+}
+
 /// A `LIKE` pattern matching text that contains `query`, escaped with `!`.
 fn like_pattern(query: &str) -> String {
     let mut pattern = String::from("%");
