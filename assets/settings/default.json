@@ -187,6 +187,9 @@
     // keeps a page's state and is the better choice where it has one. Each tab can turn it on
     // or off from its menu.
     "auto_reload": "files",
+    // Where new tabs keep cookies, caches and site data: "global" (shared by all workspaces),
+    // "workspace" (apart for each workspace) or "ephemeral" (in memory until Cheetah quits).
+    "data_storage": "global",
   },
   // Image viewer settings
   "image_viewer": {

@@ -75,7 +75,13 @@ pub fn configuration(
 /// The data store an owner's web views share, apart from every other owner's and from browser
 /// tabs. Derived from the owner, so the same owner gets the same store each time.
 fn data_store_identifier(owner: &str) -> Result<Retained<NSUUID>> {
-    let digest = Sha256::digest(format!("{WEBVIEW_SCHEME}:{owner}").as_bytes());
+    store_identifier(&format!("{WEBVIEW_SCHEME}:{owner}"))
+}
+
+/// The identifier of the persistent data store named `name`: the same name gives the same
+/// store in every run.
+pub(crate) fn store_identifier(name: &str) -> Result<Retained<NSUUID>> {
+    let digest = Sha256::digest(name.as_bytes());
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     // A name-based UUID: version 5, RFC 4122 variant.

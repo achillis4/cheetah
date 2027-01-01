@@ -41,7 +41,7 @@ use futures::{
 };
 use gpui::{
     Action, Anchor, AnyElement, AnyEntity, App, Bounds, Context, CursorStyle, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, Global,
+    Entity, EntityId, EntityInputHandler, EventEmitter, FocusHandle, Focusable, FontWeight, Global,
     HitboxBehavior, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, Render, ScrollWheelEvent,
     SharedUri, Subscription, Task, UTF16Selection, WeakEntity, Window, actions, anchored, canvas,
@@ -54,7 +54,8 @@ use project::DirectoryLister;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::{
-    BrowserAutoReload, BrowserColorScheme, BrowserLinks, RegisterSetting, Settings, SettingsStore,
+    BrowserAutoReload, BrowserColorScheme, BrowserDataStorage, BrowserLinks, RegisterSetting,
+    Settings, SettingsStore,
 };
 use ui::{
     ContextMenu, Headline, HeadlineSize, IconButton, IconName, PopoverMenu, Tooltip, prelude::*,
@@ -109,6 +110,9 @@ actions!(
         AddElementToChat,
         /// Adds the console messages an agent's page has logged to the chat.
         AddConsoleLogsToChat,
+        /// Removes the cookies, caches and site data of this tab's storage, which the tabs
+        /// that share it lose too, and reloads the page.
+        ClearBrowsingData,
         /// Lists the sites you allowed or blocked from using the camera or microphone, and
         /// the untrusted certificates you accepted, to forget them.
         ManageSitePermissions,
@@ -503,6 +507,16 @@ pub trait BrowserEngine {
     /// Runs `script` in the page's own world at the start of every later page of the main
     /// frame, before the page's scripts.
     fn add_startup_script(&mut self, _script: &str) {}
+    /// Removes the cookies, caches and site data of the store the page keeps its data in, which
+    /// other pages may share.
+    fn clear_storage(&mut self) -> oneshot::Receiver<Result<()>> {
+        let (done, result) = oneshot::channel();
+        done.send(Err(anyhow::anyhow!(
+            "this browser engine can't clear its storage"
+        )))
+        .ok();
+        result
+    }
     /// The visible part of the page, or the part of it within `area` (in the page's CSS pixels,
     /// from the top left of the viewport), as PNG.
     fn snapshot(&mut self, _area: Option<Bounds<f32>>) -> SnapshotResult {
@@ -598,6 +612,52 @@ pub trait BrowserEngineProvider {
     ) -> Result<Box<dyn BrowserEngine>> {
         anyhow::bail!("The {} engine can't open private pages.", self.name())
     }
+    /// An engine that keeps its cookies, caches and site data in `storage`.
+    fn create_with_storage(
+        &self,
+        channels: EngineChannels,
+        storage: &PageStorage,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Box<dyn BrowserEngine>> {
+        match storage {
+            PageStorage::Shared => self.create(channels, window, cx),
+            PageStorage::Ephemeral(partition) => {
+                self.create_private(channels, partition, window, cx)
+            }
+            PageStorage::Named(_) => anyhow::bail!(
+                "The {} engine can't keep storage apart for each workspace.",
+                self.name()
+            ),
+        }
+    }
+}
+
+/// Where a tab keeps its cookies, caches and site data.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PageStorage {
+    /// The store all tabs share by default, kept between runs.
+    Shared,
+    /// A store kept between runs, apart from other names' stores.
+    Named(String),
+    /// A store kept in memory until Cheetah quits, shared by pages of the same partition.
+    Ephemeral(String),
+}
+
+impl PageStorage {
+    /// Where a new tab in a workspace keeps its data, as `browser.data_storage` says. Takes
+    /// the workspace's parts rather than the workspace, which is being updated when tabs open.
+    pub fn for_workspace(database_id: Option<WorkspaceId>, workspace: EntityId, cx: &App) -> Self {
+        match BrowserSettings::get_global(cx).data_storage {
+            BrowserDataStorage::Global => PageStorage::Shared,
+            BrowserDataStorage::Ephemeral => PageStorage::Ephemeral("ephemeral".into()),
+            BrowserDataStorage::Workspace => match database_id {
+                Some(id) => PageStorage::Named(format!("workspace:{}", i64::from(id))),
+                // A workspace that isn't saved keeps its pages' data until Cheetah quits.
+                None => PageStorage::Ephemeral(format!("workspace:{workspace}")),
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, RegisterSetting)]
@@ -608,6 +668,7 @@ pub struct BrowserSettings {
     pub color_scheme: BrowserColorScheme,
     pub search_url: String,
     pub auto_reload: BrowserAutoReload,
+    pub data_storage: BrowserDataStorage,
 }
 
 const DEFAULT_SEARCH_URL: &str = "https://duckduckgo.com/?q={query}";
@@ -625,6 +686,7 @@ impl Settings for BrowserSettings {
                 .filter(|url| url.contains("{query}"))
                 .unwrap_or_else(|| DEFAULT_SEARCH_URL.to_string()),
             auto_reload: browser.auto_reload.unwrap_or_default(),
+            data_storage: browser.data_storage.unwrap_or_default(),
         }
     }
 }
@@ -714,7 +776,8 @@ pub fn open_beside(
     }
     let focused = window.focused(cx);
     let weak_workspace = cx.weak_entity();
-    let view = cx.new(|cx| BrowserView::new(Some(url), weak_workspace, window, cx));
+    let storage = PageStorage::for_workspace(workspace.database_id(), cx.entity_id(), cx);
+    let view = cx.new(|cx| BrowserView::new(Some(url), storage, weak_workspace, window, cx));
     let pane = workspace.adjacent_pane(window, cx);
     pane.update(cx, |pane, cx| {
         pane.add_item(Box::new(view), false, false, None, window, cx)
@@ -773,7 +836,8 @@ fn open(
 ) {
     let has_url = url.is_some();
     let weak_workspace = cx.weak_entity();
-    let view = cx.new(|cx| BrowserView::new(url, weak_workspace, window, cx));
+    let storage = PageStorage::for_workspace(workspace.database_id(), cx.entity_id(), cx);
+    let view = cx.new(|cx| BrowserView::new(url, storage, weak_workspace, window, cx));
     workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
     if !has_url {
         view.update(cx, |view, cx| {
@@ -861,12 +925,14 @@ fn open_requested_page(
     // An agent's tab opens its pages as the agent's too, in the same storage. A popup shares
     // its opener's configuration, and so its startup scripts, already.
     let agent = opener.read(cx).agent.clone();
+    let storage = opener.read(cx).storage.clone();
     let startup_scripts = opener.read(cx).startup_scripts.clone();
     let (view, background) = match request {
         BrowserRequest::NewPage { page, background } => (
             cx.new(|cx| {
                 let mut view = BrowserView::for_page(page, weak_workspace, window, cx);
                 view.agent = agent;
+                view.storage = storage;
                 view
             }),
             background,
@@ -881,7 +947,14 @@ fn open_requested_page(
                     view.navigate(&url, window, cx);
                     view
                 }
-                None => BrowserView::new(Some(url), weak_workspace, window, cx),
+                None => {
+                    let storage = PageStorage::for_workspace(
+                        workspace.database_id(),
+                        weak_workspace.entity_id(),
+                        cx,
+                    );
+                    BrowserView::new(Some(url), storage, weak_workspace, window, cx)
+                }
             }),
             background,
         ),
@@ -1055,6 +1128,8 @@ pub struct BrowserView {
     webview: Option<WebviewMode>,
     /// The chat whose agent drives this tab, in storage apart from the user's.
     agent: Option<SharedString>,
+    /// Where the page keeps its cookies, caches and site data, and a restarted engine too.
+    storage: PageStorage,
     /// Scripts added with `add_startup_script`, which tabs this one opens get too.
     startup_scripts: Vec<SharedString>,
     /// A restored tab's address, loaded when the tab is first shown so that restoring many
@@ -1068,12 +1143,14 @@ pub struct BrowserView {
 impl BrowserView {
     pub fn new(
         url: Option<String>,
+        storage: PageStorage,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (engine, streams) = Self::start_engine(None, window, cx);
+        let (engine, streams) = Self::start_engine(&storage, window, cx);
         let mut this = Self::with_engine(engine, streams, workspace, window, cx);
+        this.storage = storage;
         if let Some(url) = url {
             this.navigate(&url, window, cx);
         }
@@ -1089,8 +1166,10 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (engine, streams) = Self::start_engine(Some(&chat), window, cx);
+        let storage = PageStorage::Ephemeral(format!("agent:{chat}"));
+        let (engine, streams) = Self::start_engine(&storage, window, cx);
         let mut this = Self::with_engine(engine, streams, workspace, window, cx);
+        this.storage = storage;
         this.agent = Some(chat);
         if let Some(url) = url {
             this.navigate(&url, window, cx);
@@ -1481,6 +1560,7 @@ impl BrowserView {
             pending_reload: Task::ready(()),
             webview: None,
             agent: None,
+            storage: PageStorage::Shared,
             startup_scripts: Vec::new(),
             deferred_url: None,
             _event_task: event_task,
@@ -1489,9 +1569,8 @@ impl BrowserView {
         }
     }
 
-    /// Starts an engine, in the storage of `agent`'s chat if it is given.
     fn start_engine(
-        agent: Option<&SharedString>,
+        storage: &PageStorage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Result<Box<dyn BrowserEngine>, SharedString>, EngineStreams) {
@@ -1499,12 +1578,7 @@ impl BrowserView {
         let engine = match cx.try_global::<GlobalEngineProvider>() {
             Some(provider) => {
                 let provider = provider.0.clone();
-                let engine = match agent {
-                    Some(chat) => {
-                        provider.create_private(channels, &format!("agent:{chat}"), window, cx)
-                    }
-                    None => provider.create(channels, window, cx),
-                };
+                let engine = provider.create_with_storage(channels, storage, window, cx);
                 engine.map_err(|error| {
                     log::error!("could not start the {} engine: {error:#}", provider.name());
                     SharedString::from(format!("{error:#}"))
@@ -1578,7 +1652,8 @@ impl BrowserView {
         {
             return false;
         }
-        let (engine, streams) = Self::start_engine(self.agent.as_ref(), window, cx);
+        let storage = self.storage.clone();
+        let (engine, streams) = Self::start_engine(&storage, window, cx);
         (self.engine, self.engine_error) = match engine {
             Ok(engine) => (Some(engine), None),
             Err(error) => (None, Some(error)),
@@ -1808,10 +1883,16 @@ impl BrowserView {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
+        // The new tab keeps this one's storage, so an agent's tabs stay apart from the user's.
+        let agent = self.agent.clone();
+        let storage = self.storage.clone();
         // Showing the new tab hides this one, which is being updated here.
         window.defer(cx, move |window, cx| {
             let weak_workspace = workspace.downgrade();
-            let view = cx.new(|cx| BrowserView::new(Some(url), weak_workspace, window, cx));
+            let view = cx.new(|cx| match agent {
+                Some(chat) => BrowserView::for_agent(Some(url), chat, weak_workspace, window, cx),
+                None => BrowserView::new(Some(url), storage, weak_workspace, window, cx),
+            });
             let pane = workspace.read(cx).active_pane().clone();
             pane.update(cx, |pane, cx| {
                 let shows_view = !in_background;
@@ -2206,6 +2287,37 @@ impl BrowserView {
         Some(engine.evaluate(&script, ScriptWorld::Isolated))
     }
 
+    fn clear_browsing_data(
+        &mut self,
+        _: &ClearBrowsingData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        let cleared = engine.clear_storage();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cleared
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the page closed")));
+            this.update_in(cx, |this, window, cx| {
+                let message = match result {
+                    Ok(()) => {
+                        this.reload(&Reload, window, cx);
+                        t!("Cleared the cookies, caches and site data this tab's storage held.")
+                    }
+                    Err(error) => t!(
+                        "Couldn't clear browsing data: {error}",
+                        error = format!("{error:#}")
+                    ),
+                };
+                this.show_toast(message, None, None, cx);
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
     fn hard_reload(&mut self, _: &HardReload, window: &mut Window, cx: &mut Context<Self>) {
         if self.load_error.is_some() || self.crash.is_some() {
             self.reload(&Reload, window, cx);
@@ -2572,6 +2684,9 @@ impl BrowserView {
                             t!("Open in Default Browser"),
                             Box::new(OpenInDefaultBrowser),
                         )
+                        .when(!agent_page, |menu| {
+                            menu.action(t!("Clear Browsing Data"), Box::new(ClearBrowsingData))
+                        })
                         .toggleable_entry(
                             t!("Reload When Files Change"),
                             auto_reload,
@@ -2741,6 +2856,7 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::find_next))
             .on_action(cx.listener(Self::find_previous))
             .on_action(cx.listener(Self::hard_reload))
+            .on_action(cx.listener(Self::clear_browsing_data))
             .on_action(cx.listener(Self::toggle_auto_reload))
             .on_action(cx.listener(Self::open_in_default_browser))
             .on_action(
@@ -3115,8 +3231,10 @@ impl SerializableItem for BrowserView {
                 .get_browser_tab(item_id, workspace_id)?
                 .context("no browser tab to restore")?;
             cx.update(|window, cx| {
+                let storage =
+                    PageStorage::for_workspace(Some(workspace_id), workspace.entity_id(), cx);
                 cx.new(|cx| {
-                    let mut view = BrowserView::new(None, workspace, window, cx);
+                    let mut view = BrowserView::new(None, storage, workspace, window, cx);
                     view.title = title.into();
                     if !url.is_empty() {
                         view.url = url.clone().into();
@@ -3546,6 +3664,28 @@ mod tests {
             log.events = Some(channels.events);
             log.requests = Some(channels.requests);
             Ok(Box::new(FakeEngine(self.0.clone())))
+        }
+
+        fn create_with_storage(
+            &self,
+            channels: EngineChannels,
+            storage: &PageStorage,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Result<Box<dyn BrowserEngine>> {
+            match storage {
+                PageStorage::Named(name) => {
+                    let mut log = self.0.borrow_mut();
+                    log.calls.push(format!("named {name}"));
+                    log.events = Some(channels.events);
+                    log.requests = Some(channels.requests);
+                    Ok(Box::new(FakeEngine(self.0.clone())))
+                }
+                PageStorage::Shared => self.create(channels, window, cx),
+                PageStorage::Ephemeral(partition) => {
+                    self.create_private(channels, partition, window, cx)
+                }
+            }
         }
 
         fn create_webview(
@@ -4381,6 +4521,36 @@ mod tests {
         cx.dispatch_action(menu::Confirm);
         cx.run_until_parked();
         assert_eq!(proceed.try_recv().unwrap(), Some(false));
+    }
+
+    #[gpui::test]
+    async fn test_tabs_keep_data_where_the_setting_says(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let set_storage = |storage: BrowserDataStorage, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.browser.get_or_insert_default().data_storage = Some(storage);
+                    })
+                })
+            });
+        };
+        let opened = |cx: &mut VisualTestContext| {
+            open_page("example.com", &workspace, cx);
+            take_calls(&log)
+                .into_iter()
+                .filter(|call| call.starts_with("private") || call.starts_with("named"))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(opened(cx), Vec::<String>::new());
+        set_storage(BrowserDataStorage::Ephemeral, cx);
+        assert_eq!(opened(cx), ["private ephemeral"]);
+        // A workspace that isn't saved yet keeps its pages' data in memory.
+        set_storage(BrowserDataStorage::Workspace, cx);
+        let calls = opened(cx);
+        assert!(calls[0].starts_with("private workspace:"), "{calls:?}");
     }
 
     #[gpui::test]

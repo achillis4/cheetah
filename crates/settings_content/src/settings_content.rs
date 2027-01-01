@@ -1526,6 +1526,36 @@ pub struct BrowserSettingsContent {
     ///
     /// Default: files
     pub auto_reload: Option<BrowserAutoReload>,
+    /// Where new tabs keep cookies, caches and site data: shared by all workspaces, kept
+    /// apart for each workspace, or kept in memory until Cheetah quits.
+    ///
+    /// Default: global
+    pub data_storage: Option<BrowserDataStorage>,
+}
+
+/// Where browser tabs keep cookies, caches and site data.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserDataStorage {
+    /// One store for every workspace, kept between runs.
+    #[default]
+    Global,
+    /// A store for each workspace, kept between runs.
+    Workspace,
+    /// One store in memory, forgotten when Cheetah quits.
+    Ephemeral,
 }
 
 /// Which pages reload when files change.

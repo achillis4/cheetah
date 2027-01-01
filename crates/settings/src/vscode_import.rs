@@ -677,6 +677,7 @@ impl VsCodeSettings {
             color_scheme: None,
             search_url: None,
             auto_reload: None,
+            data_storage: None,
             open_links: self
                 .read_bool("workbench.browser.openLocalhostLinks")
                 .map(|opens_here| {

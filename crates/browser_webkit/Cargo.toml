@@ -26,7 +26,7 @@ core-foundation.workspace = true
 collections.workspace = true
 objc2.workspace = true
 objc2-app-kit = { workspace = true, features = ["NSAppearance", "NSBitmapImageRep", "NSEvent", "NSImage", "NSImageRep"] }
-objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSPathUtilities", "NSProcessInfo", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLProtectionSpace", "NSDictionary", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID"] }
+objc2-foundation = { workspace = true, features = ["NSKeyValueObserving", "NSPathUtilities", "NSProcessInfo", "NSURLAuthenticationChallenge", "NSURLCredential", "NSURLProtectionSpace", "NSDictionary", "NSURLRequest", "NSURLResponse", "NSURLSession", "NSUUID", "NSDate"] }
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "objc2-app-kit",
     "objc2-core-foundation",

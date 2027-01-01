@@ -65,6 +65,38 @@ impl BrowserEngineProvider for WebKitProvider {
     }
 
     #[cfg(target_os = "macos")]
+    fn create_with_storage(
+        &self,
+        channels: EngineChannels,
+        storage: &browser::PageStorage,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Box<dyn BrowserEngine>> {
+        match storage {
+            browser::PageStorage::Shared => self.create(channels, window, cx),
+            browser::PageStorage::Ephemeral(partition) => {
+                self.create_private(channels, partition, window, cx)
+            }
+            browser::PageStorage::Named(name) => {
+                let identifier = webview::store_identifier(&format!("browser:{name}"))?;
+                // SAFETY: a class method, on the main thread that every engine is made on.
+                let store = unsafe {
+                    objc2_web_kit::WKWebsiteDataStore::dataStoreForIdentifier(
+                        &identifier,
+                        objc2::MainThreadMarker::new_unchecked(),
+                    )
+                };
+                Ok(Box::new(macos::WebKitEngine::new_with_store(
+                    channels,
+                    Some(&store),
+                    window,
+                    cx,
+                )?))
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     fn create_private(
         &self,
         channels: EngineChannels,
@@ -608,6 +640,26 @@ mod macos {
                     .userContentController()
                     .addUserScript(&script);
             }
+        }
+
+        fn clear_storage(&mut self) -> oneshot::Receiver<Result<()>> {
+            let (done, result) = oneshot::channel();
+            let done = RefCell::new(Some(done));
+            let completion_handler = RcBlock::new(move || {
+                if let Some(done) = done.borrow_mut().take() {
+                    done.send(Ok(())).ok();
+                }
+            });
+            // SAFETY: main-thread calls on a live web view; WebKit calls the handler once.
+            unsafe {
+                let store = self.webview.configuration().websiteDataStore();
+                store.removeDataOfTypes_modifiedSince_completionHandler(
+                    &WKWebsiteDataStore::allWebsiteDataTypes(self.webview.mtm()),
+                    &objc2_foundation::NSDate::distantPast(),
+                    &completion_handler,
+                );
+            }
+            result
         }
 
         fn snapshot(&mut self, area: Option<gpui::Bounds<f32>>) -> SnapshotResult {
