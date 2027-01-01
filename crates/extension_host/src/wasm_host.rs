@@ -551,6 +551,9 @@ fn wasm_engine(executor: &BackgroundExecutor) -> wasmtime::Engine {
             // Epoch interruption is a lightweight mechanism to allow the extensions to yield control
             // back to the executor at regular intervals.
             config.epoch_interruption(true);
+            if util::is_emulated_on_windows_arm() {
+                config.signals_based_traps(false);
+            }
 
             let engine = wasmtime::Engine::new(&config).unwrap();
 

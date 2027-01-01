@@ -234,6 +234,38 @@ pub fn release_free_memory() {
     }
 }
 
+/// Whether this is an x64 build that Windows on ARM runs through emulation.
+///
+/// Wasmtime engines must turn off signals-based traps there. Wasmtime's Windows trap handler, a
+/// vectored exception handler that sees every thread's exceptions, reads a thread-local without
+/// checking that the thread has any. The emulator runs threads that don't, and faults on them
+/// that Windows handles itself reach the handler first: its read faults too, and it recurses
+/// until the thread's stack overflows, which killed x64 builds at start.
+pub fn is_emulated_on_windows_arm() -> bool {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        use windows::Win32::System::{
+            SystemInformation::{IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_ARM64},
+            Threading::{GetCurrentProcess, IsWow64Process2},
+        };
+        let mut process_machine = IMAGE_FILE_MACHINE::default();
+        let mut native_machine = IMAGE_FILE_MACHINE::default();
+        // SAFETY: both pointers are valid for the call, and the process handle is a pseudo handle.
+        unsafe {
+            IsWow64Process2(
+                GetCurrentProcess(),
+                &mut process_machine,
+                Some(&mut native_machine),
+            )
+        }
+        .is_ok_and(|()| native_machine == IMAGE_FILE_MACHINE_ARM64)
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
 /// Prevents execution of the application with root privileges on Unix systems.
 ///
 /// This function checks if the current process is running with root privileges

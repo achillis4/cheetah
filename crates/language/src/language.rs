@@ -167,7 +167,11 @@ where
 }
 
 static WASM_ENGINE: LazyLock<wasmtime::Engine> = LazyLock::new(|| {
-    wasmtime::Engine::new(&wasmtime::Config::new()).expect("Failed to create Wasmtime engine")
+    let mut config = wasmtime::Config::new();
+    if util::is_emulated_on_windows_arm() {
+        config.signals_based_traps(false);
+    }
+    wasmtime::Engine::new(&config).expect("Failed to create Wasmtime engine")
 });
 
 /// A shared grammar for plain text, exposed for reuse by downstream crates.
