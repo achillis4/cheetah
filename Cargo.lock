@@ -3867,9 +3867,12 @@ dependencies = [
  "editor",
  "extension",
  "extension_host",
+ "file_icons",
  "futures",
+ "globset",
  "gpui",
  "i18n",
+ "language",
  "log",
  "parking_lot",
  "project",
@@ -3881,6 +3884,7 @@ dependencies = [
  "ui",
  "util",
  "workspace",
+ "worktree",
 ]
 
 [[package]]

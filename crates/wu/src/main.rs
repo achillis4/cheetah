@@ -683,6 +683,8 @@ fn main() {
         extensions_ui::init(cx);
         inspector_ui::init(app_state.clone(), cx);
         json_schema_store::init(cx);
+        // Last, so that extensions' custom editors are asked before the editors above.
+        extension_ui_host::register_custom_editors(cx);
         #[cfg(target_os = "windows")]
         etw_tracing::init(cx);
 

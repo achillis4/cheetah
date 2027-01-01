@@ -1,6 +1,7 @@
-//! What extensions show through Cheetah's API: their commands in the command palette, and web
-//! views in tabs and docked panels.
+//! What extensions show through Cheetah's API: their commands in the command palette, web
+//! views in tabs and docked panels, and custom editors for files.
 
+mod custom_editors;
 mod panels;
 
 use std::{path::Path, sync::Arc};
@@ -14,7 +15,9 @@ use extension::{
 };
 use extension_host::ExtensionSettings;
 use futures::{FutureExt as _, future::BoxFuture};
-use gpui::{Action, App, AppContext as _, Entity, Global, Task, TaskExt as _, WeakEntity};
+use gpui::{
+    Action, App, AppContext as _, Entity, EntityId, Global, Task, TaskExt as _, WeakEntity,
+};
 use i18n::t;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -69,6 +72,12 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+/// Lets files open in extensions' custom editors. Call it after every other crate that opens
+/// files, since the last to register is asked first.
+pub fn register_custom_editors(cx: &mut App) {
+    workspace::register_project_item::<custom_editors::CustomEditor>(cx);
+}
+
 /// What the UI calls on an extension.
 trait ExtensionCalls: Send + Sync {
     fn installed_dir(&self) -> Option<Arc<Path>>;
@@ -80,6 +89,13 @@ trait ExtensionCalls: Send + Sync {
         message: String,
     ) -> BoxFuture<'static, Result<()>>;
     fn webview_closed(&self, webview: u32, id: Arc<str>) -> BoxFuture<'static, Result<()>>;
+    fn custom_editor_opened(
+        &self,
+        webview: u32,
+        view_type: Arc<str>,
+    ) -> BoxFuture<'static, Result<()>>;
+    fn document_changed(&self, webview: u32, view_type: Arc<str>)
+    -> BoxFuture<'static, Result<()>>;
 }
 
 impl ExtensionCalls for Arc<dyn Extension> {
@@ -107,6 +123,26 @@ impl ExtensionCalls for Arc<dyn Extension> {
         let extension = self.clone();
         async move { Extension::webview_closed(extension.as_ref(), webview, id).await }.boxed()
     }
+
+    fn custom_editor_opened(
+        &self,
+        webview: u32,
+        view_type: Arc<str>,
+    ) -> BoxFuture<'static, Result<()>> {
+        let extension = self.clone();
+        async move { Extension::custom_editor_opened(extension.as_ref(), webview, view_type).await }
+            .boxed()
+    }
+
+    fn document_changed(
+        &self,
+        webview: u32,
+        view_type: Arc<str>,
+    ) -> BoxFuture<'static, Result<()>> {
+        let extension = self.clone();
+        async move { Extension::document_changed(extension.as_ref(), webview, view_type).await }
+            .boxed()
+    }
 }
 
 struct LoadedExtension {
@@ -128,6 +164,7 @@ fn allowed_origins(extension_id: &str, cx: &App) -> Vec<String> {
 struct ExtensionUi {
     extensions: HashMap<Arc<str>, LoadedExtension>,
     panels: Vec<panels::PanelDeclaration>,
+    custom_editors: Vec<Arc<custom_editors::CustomEditorDeclaration>>,
     webviews: HashMap<u32, OpenWebview>,
     next_webview: u32,
 }
@@ -138,8 +175,39 @@ struct OpenWebview {
     extension: Arc<str>,
     id: String,
     view: WeakEntity<BrowserView>,
-    /// Whether it is shown in a panel rather than a tab.
-    panel: bool,
+    kind: WebviewKind,
+}
+
+enum WebviewKind {
+    Tab,
+    Panel,
+    Editor {
+        /// The custom editor's item in its pane.
+        item: EntityId,
+        document: WeakEntity<custom_editors::CustomEditorDocument>,
+    },
+}
+
+/// One of `extension_id`'s web views: extensions can't reach each other's.
+fn owned_webview<'a>(extension_id: &str, handle: u32, cx: &'a App) -> Result<&'a OpenWebview> {
+    cx.global::<ExtensionUi>()
+        .webviews
+        .get(&handle)
+        .filter(|webview| *webview.extension == *extension_id)
+        .with_context(|| format!("there is no open web view {handle}"))
+}
+
+fn document(
+    extension_id: &str,
+    handle: u32,
+    cx: &App,
+) -> Result<Entity<custom_editors::CustomEditorDocument>> {
+    match &owned_webview(extension_id, handle, cx)?.kind {
+        WebviewKind::Editor { document, .. } => {
+            document.upgrade().context("the custom editor closed")
+        }
+        _ => anyhow::bail!("web view {handle} isn't a custom editor"),
+    }
 }
 
 fn workspaces(cx: &App) -> Vec<Entity<Workspace>> {
@@ -156,10 +224,14 @@ fn close_webview_handle(handle: u32, cx: &mut App) {
     let Some(webview) = cx.global::<ExtensionUi>().webviews.get(&handle) else {
         return;
     };
-    if webview.panel {
-        panels::close_panel_view(handle, cx);
-    } else if let Some(view) = webview.view.upgrade() {
-        close_view(&view, cx);
+    match webview.kind {
+        WebviewKind::Panel => panels::close_panel_view(handle, cx),
+        WebviewKind::Editor { item, .. } => close_item(item, cx),
+        WebviewKind::Tab => {
+            if let Some(view) = webview.view.upgrade() {
+                close_item(view.entity_id(), cx);
+            }
+        }
     }
 }
 
@@ -220,17 +292,15 @@ fn active_workspace(cx: &App) -> Option<(gpui::WindowHandle<MultiWorkspace>, Ent
     Some((window, workspace))
 }
 
-fn open_view(handle: u32, cx: &App) -> Result<Entity<BrowserView>> {
-    cx.global::<ExtensionUi>()
-        .webviews
-        .get(&handle)
-        .and_then(|webview| webview.view.upgrade())
+fn open_view(extension_id: &str, handle: u32, cx: &App) -> Result<Entity<BrowserView>> {
+    owned_webview(extension_id, handle, cx)?
+        .view
+        .upgrade()
         .with_context(|| format!("there is no open web view {handle}"))
 }
 
-/// Closes the tab of a web view, wherever it is.
-fn close_view(view: &Entity<BrowserView>, cx: &mut App) {
-    let item_id = view.entity_id();
+/// Closes the item `item_id`, in whichever pane it is.
+fn close_item(item_id: EntityId, cx: &mut App) {
     for window in cx.windows() {
         let Some(window) = window.downcast::<MultiWorkspace>() else {
             continue;
@@ -285,6 +355,10 @@ fn register(manifest: Arc<ExtensionManifest>, calls: Arc<dyn ExtensionCalls>, cx
     let ui = cx.global_mut::<ExtensionUi>();
     ui.panels.retain(|panel| panel.extension != manifest.id);
     ui.panels.extend(declarations);
+    ui.custom_editors
+        .retain(|editor| editor.extension != manifest.id);
+    ui.custom_editors
+        .extend(custom_editors::declarations(&manifest));
     ui.extensions
         .insert(manifest.id.clone(), LoadedExtension { manifest, calls });
 }
@@ -302,14 +376,20 @@ impl ExtensionUiProxy for UiProxy {
         ui.extensions.remove(&extension_id);
         // Panels drop their pages when their declarations go.
         ui.panels.retain(|panel| panel.extension != extension_id);
-        let tabs = ui
+        ui.custom_editors
+            .retain(|editor| editor.extension != extension_id);
+        let items = ui
             .webviews
             .values()
-            .filter(|webview| webview.extension == extension_id && !webview.panel)
-            .filter_map(|webview| webview.view.upgrade())
+            .filter(|webview| webview.extension == extension_id)
+            .filter_map(|webview| match webview.kind {
+                WebviewKind::Tab => Some(webview.view.upgrade()?.entity_id()),
+                WebviewKind::Editor { item, .. } => Some(item),
+                WebviewKind::Panel => None,
+            })
             .collect::<Vec<_>>();
-        for view in tabs {
-            close_view(&view, cx);
+        for item in items {
+            close_item(item, cx);
         }
     }
 
@@ -335,9 +415,11 @@ impl ExtensionUiProxy for UiProxy {
             .map(|extension| extension.calls.clone())
             .context("the extension isn't loaded")?;
         let open = ui.webviews.iter().find_map(|(handle, webview)| {
-            (webview.extension == extension_id && webview.id == request.id && !webview.panel)
-                .then(|| Some((*handle, webview.view.upgrade()?)))
-                .flatten()
+            (webview.extension == extension_id
+                && webview.id == request.id
+                && matches!(webview.kind, WebviewKind::Tab))
+            .then(|| Some((*handle, webview.view.upgrade()?)))
+            .flatten()
         });
         let (window, workspace) =
             active_workspace(cx).context("there is no window to open the web view in")?;
@@ -392,7 +474,7 @@ impl ExtensionUiProxy for UiProxy {
                 extension: extension_id,
                 id: request.id,
                 view: view.downgrade(),
-                panel: false,
+                kind: WebviewKind::Tab,
             },
         );
         Ok(handle)
@@ -400,54 +482,70 @@ impl ExtensionUiProxy for UiProxy {
 
     fn post_webview_message(
         &self,
-        _: Arc<str>,
+        extension_id: Arc<str>,
         webview: u32,
         message: String,
         cx: &mut App,
     ) -> Result<()> {
         let message = serde_json::from_str(&message).context("the message isn't valid JSON")?;
-        open_view(webview, cx)?.update(cx, |view, _| view.post_message(&message));
+        open_view(&extension_id, webview, cx)?.update(cx, |view, _| view.post_message(&message));
         Ok(())
     }
 
     fn set_webview_title(
         &self,
-        _: Arc<str>,
+        extension_id: Arc<str>,
         webview: u32,
         title: String,
         cx: &mut App,
     ) -> Result<()> {
-        open_view(webview, cx)?.update(cx, |view, cx| view.set_webview_title(title.into(), cx));
+        open_view(&extension_id, webview, cx)?
+            .update(cx, |view, cx| view.set_webview_title(title.into(), cx));
         Ok(())
     }
 
-    fn close_webview(&self, _: Arc<str>, webview: u32, cx: &mut App) {
-        close_webview_handle(webview, cx);
+    fn close_webview(&self, extension_id: Arc<str>, webview: u32, cx: &mut App) {
+        if owned_webview(&extension_id, webview, cx).is_ok() {
+            close_webview_handle(webview, cx);
+        }
     }
 
-    fn document_path(&self, _: Arc<str>, webview: u32, _: &mut App) -> Result<String> {
-        anyhow::bail!("web view {webview} isn't a custom editor")
+    fn document_path(&self, extension_id: Arc<str>, webview: u32, cx: &mut App) -> Result<String> {
+        let document = document(&extension_id, webview, cx)?;
+        Ok(document
+            .read(cx)
+            .project_path
+            .path
+            .as_unix_str()
+            .to_string())
     }
 
-    fn document_text(&self, _: Arc<str>, webview: u32, _: &mut App) -> Result<String> {
-        anyhow::bail!("web view {webview} isn't a custom editor")
+    fn document_text(&self, extension_id: Arc<str>, webview: u32, cx: &mut App) -> Result<String> {
+        document(&extension_id, webview, cx)?.read(cx).text(cx)
     }
 
     fn edit_document(
         &self,
-        _: Arc<str>,
+        extension_id: Arc<str>,
         webview: u32,
-        _: Option<std::ops::Range<usize>>,
-        _: String,
-        _: &mut App,
+        range: Option<std::ops::Range<usize>>,
+        text: String,
+        cx: &mut App,
     ) -> Result<()> {
-        anyhow::bail!("web view {webview} isn't a custom editor")
+        document(&extension_id, webview, cx)?
+            .update(cx, |document, cx| document.edit(range, text, cx))
     }
 
-    fn document_bytes(&self, _: Arc<str>, webview: u32, _: &mut App) -> Task<Result<Vec<u8>>> {
-        Task::ready(Err(anyhow::anyhow!(
-            "web view {webview} isn't a custom editor"
-        )))
+    fn document_bytes(
+        &self,
+        extension_id: Arc<str>,
+        webview: u32,
+        cx: &mut App,
+    ) -> Task<Result<Vec<u8>>> {
+        match document(&extension_id, webview, cx) {
+            Ok(document) => document.update(cx, |document, cx| document.bytes(cx)),
+            Err(error) => Task::ready(Err(error)),
+        }
     }
 }
 
@@ -503,7 +601,8 @@ mod tests {
     use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, Window};
     use parking_lot::Mutex;
     use project::{FakeFs, Project};
-    use workspace::{AppState, dock::Panel as _};
+    use util::{path, rel_path::rel_path};
+    use workspace::{AppState, dock::Panel as _, item::Item as _};
 
     #[derive(Default)]
     struct Log {
@@ -599,6 +698,30 @@ mod tests {
             self.0.lock().calls.push(format!("closed {webview} {id}"));
             async { Ok(()) }.boxed()
         }
+
+        fn custom_editor_opened(
+            &self,
+            webview: u32,
+            view_type: Arc<str>,
+        ) -> BoxFuture<'static, Result<()>> {
+            self.0
+                .lock()
+                .calls
+                .push(format!("opened {webview} {view_type}"));
+            async { Ok(()) }.boxed()
+        }
+
+        fn document_changed(
+            &self,
+            webview: u32,
+            view_type: Arc<str>,
+        ) -> BoxFuture<'static, Result<()>> {
+            self.0
+                .lock()
+                .calls
+                .push(format!("changed {webview} {view_type}"));
+            async { Ok(()) }.boxed()
+        }
     }
 
     fn take(log: &SharedLog) -> Vec<String> {
@@ -617,8 +740,18 @@ mod tests {
             browser::set_engine_provider(FakeProvider(engine_log.clone()), cx);
             browser::init(cx);
             init(cx);
+            register_custom_editors(cx);
         });
-        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/root"),
+            serde_json::json!({
+                "notes": { "a.shout": "quiet words" },
+                "b.txt": "plain text",
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
         let window =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = window
@@ -628,6 +761,143 @@ mod tests {
             .unwrap();
         let cx = VisualTestContext::from_window(window.into(), cx);
         (engine_log, extension_log, workspace, cx)
+    }
+
+    #[gpui::test]
+    async fn test_custom_editors(cx: &mut TestAppContext) {
+        let (engine_log, extension_log, workspace, mut cx) = setup(cx).await;
+        let cx = &mut cx;
+        let manifest: ExtensionManifest = toml::from_str(
+            r#"
+            id = "test"
+            name = "Test"
+            version = "0.1.0"
+            schema_version = 1
+
+            [custom_editors.shout]
+            title = "Shouting Editor"
+            file_patterns = ["*.shout"]
+            entry = "shout.html"
+            "#,
+        )
+        .unwrap();
+        cx.update(|_, cx| {
+            register(
+                Arc::new(manifest),
+                Arc::new(FakeCalls(extension_log.clone())),
+                cx,
+            )
+        });
+        let open = |path: &'static str, cx: &mut VisualTestContext| {
+            let worktree_id = workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .project()
+                    .read(cx)
+                    .worktrees(cx)
+                    .next()
+                    .unwrap()
+                    .read(cx)
+                    .id()
+            });
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_path((worktree_id, rel_path(path)), None, true, window, cx)
+            })
+        };
+
+        let item = open("notes/a.shout", cx).await.unwrap();
+        let editor = item
+            .downcast::<custom_editors::CustomEditor>()
+            .expect("the file should open in the custom editor");
+        cx.run_until_parked();
+        assert_eq!(
+            take(&engine_log),
+            [
+                "webview test shout.html scripts=true origins=[]",
+                "navigate cheetah-webview://test/shout.html",
+                "visible true",
+            ]
+        );
+        assert_eq!(take(&extension_log), ["opened 1 shout"]);
+        assert_eq!(cx.update(|_, cx| item.tab_content_text(0, cx)), "a.shout");
+
+        let path = cx
+            .cx
+            .update(|cx| UiProxy.document_path("test".into(), 1, cx))
+            .unwrap();
+        assert_eq!(path, "notes/a.shout");
+        let text = |cx: &mut VisualTestContext| {
+            cx.cx
+                .update(|cx| UiProxy.document_text("test".into(), 1, cx))
+                .unwrap()
+        };
+        assert_eq!(text(cx), "quiet words");
+        let error = cx
+            .cx
+            .update(|cx| UiProxy.document_text("other".into(), 1, cx))
+            .unwrap_err();
+        assert!(error.to_string().contains("no open web view"), "{error}");
+
+        cx.cx
+            .update(|cx| UiProxy.edit_document("test".into(), 1, Some(0..5), "LOUD".into(), cx))
+            .unwrap();
+        assert_eq!(text(cx), "LOUD words");
+        assert!(editor.read_with(cx, |editor, cx| editor.is_dirty(cx)));
+        let error = cx
+            .cx
+            .update(|cx| UiProxy.edit_document("test".into(), 1, Some(4..99), "".into(), cx))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("isn't within the text"),
+            "{error}"
+        );
+        cx.cx
+            .update(|cx| UiProxy.edit_document("test".into(), 1, None, "é".into(), cx))
+            .unwrap();
+        let error = cx
+            .cx
+            .update(|cx| UiProxy.edit_document("test".into(), 1, Some(1..2), "".into(), cx))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("character boundaries"),
+            "{error}"
+        );
+
+        // Changes in quick succession reach the extension once.
+        assert_eq!(take(&extension_log), Vec::<String>::new());
+        cx.executor().advance_clock(custom_editors::CHANGE_DELAY);
+        cx.run_until_parked();
+        assert_eq!(take(&extension_log), ["changed 1 shout"]);
+
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.save_active_item(workspace::SaveIntent::Save, window, cx)
+            })
+            .await
+            .unwrap();
+        assert!(!editor.read_with(cx, |editor, cx| editor.is_dirty(cx)));
+        let fs = workspace.read_with(cx, |workspace, _| workspace.app_state().fs.clone());
+        assert_eq!(
+            fs.load(path!("/root/notes/a.shout").as_ref())
+                .await
+                .unwrap(),
+            "é"
+        );
+
+        // Opening the file again shows the same tab.
+        let again = open("notes/a.shout", cx).await.unwrap();
+        assert_eq!(again.item_id(), item.item_id());
+        let text_item = open("b.txt", cx).await.unwrap();
+        assert!(text_item.downcast::<editor::Editor>().is_some());
+
+        cx.cx
+            .update(|cx| UiProxy.unregister_extension_ui("test".into(), cx));
+        drop((item, again, editor));
+        cx.run_until_parked();
+        cx.update(|_, _| {});
+        cx.run_until_parked();
+        assert_eq!(take(&extension_log), ["closed 1 shout"]);
+        let text_item = open("notes/a.shout", cx).await.unwrap();
+        assert!(text_item.downcast::<editor::Editor>().is_some());
     }
 
     #[gpui::test]

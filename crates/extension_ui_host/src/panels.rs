@@ -333,7 +333,7 @@ impl<S: Side> ExtensionPanel<S> {
                 extension: declaration.extension.clone(),
                 id: declaration.id.to_string(),
                 view: view.downgrade(),
-                panel: true,
+                kind: crate::WebviewKind::Panel,
             },
         );
         self.views.insert(key, (handle, view.clone()));
