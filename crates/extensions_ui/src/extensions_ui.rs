@@ -1,6 +1,7 @@
 mod components;
 mod extension_suggest;
 mod extension_version_selector;
+mod install_from_url_modal;
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -51,6 +52,8 @@ actions!(
     [
         /// Installs an extension from a local directory for development.
         InstallDevExtension,
+        /// Installs an extension from the address of its archive, such as a GitHub release's.
+        InstallExtensionFromUrl,
     ]
 );
 
@@ -169,6 +172,12 @@ pub fn init(cx: &mut App) {
                     }
                 },
             )
+            .register_action(|workspace, _: &InstallExtensionFromUrl, window, cx| {
+                let weak_workspace = workspace.weak_handle();
+                workspace.toggle_modal(window, cx, |window, cx| {
+                    install_from_url_modal::InstallFromUrlModal::new(weak_workspace, window, cx)
+                });
+            })
             .register_action(move |workspace, _: &InstallDevExtension, window, cx| {
                 let store = ExtensionStore::global(cx);
                 let prompt = workspace.prompt_for_open_path(
@@ -1259,12 +1268,40 @@ impl Render for ExtensionsPage {
                             .justify_between()
                             .child(Headline::new(t!("Extensions")).size(HeadlineSize::Large))
                             .child(
-                                Button::new("install-dev-extension", t!("Install Dev Extension"))
-                                    .style(ButtonStyle::Outlined)
-                                    .size(ButtonSize::Medium)
-                                    .on_click(|_event, window, cx| {
-                                        window.dispatch_action(Box::new(InstallDevExtension), cx)
-                                    }),
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        Button::new(
+                                            "install-extension-from-url",
+                                            t!("Install from URL"),
+                                        )
+                                        .style(ButtonStyle::Outlined)
+                                        .size(ButtonSize::Medium)
+                                        .on_click(
+                                            |_event, window, cx| {
+                                                window.dispatch_action(
+                                                    Box::new(InstallExtensionFromUrl),
+                                                    cx,
+                                                )
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(
+                                            "install-dev-extension",
+                                            t!("Install Dev Extension"),
+                                        )
+                                        .style(ButtonStyle::Outlined)
+                                        .size(ButtonSize::Medium)
+                                        .on_click(
+                                            |_event, window, cx| {
+                                                window.dispatch_action(
+                                                    Box::new(InstallDevExtension),
+                                                    cx,
+                                                )
+                                            },
+                                        ),
+                                    ),
                             ),
                     )
                     .child(

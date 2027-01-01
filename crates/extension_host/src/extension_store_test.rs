@@ -1361,6 +1361,89 @@ async fn test_extension_store_with_test_extension(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+async fn test_install_extension_from_url(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let manifest = "id = \"url-extension\"\nname = \"URL Extension\"\nversion = \"0.2.0\"\nschema_version = 1\n";
+    let mut bytes = Vec::<u8>::new();
+    let mut archive = async_tar::Builder::new(&mut bytes);
+    let mut header = async_tar::Header::new_gnu();
+    header.set_size(manifest.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    archive
+        .append_data(&mut header, "extension.toml", manifest.as_bytes())
+        .await
+        .unwrap();
+    archive.into_inner().await.unwrap();
+    let mut gzipped = Vec::new();
+    GzipEncoder::new(BufReader::new(bytes.as_slice()))
+        .read_to_end(&mut gzipped)
+        .await
+        .unwrap();
+
+    let http_client = FakeHttpClient::create(move |request| {
+        let gzipped = gzipped.clone();
+        async move {
+            if request.uri() == "https://example.com/extension.tar.gz" {
+                Ok(Response::new(gzipped.into()))
+            } else {
+                Ok(Response::builder().status(404).body("not found".into())?)
+            }
+        }
+    });
+    let extensions_tree = TempTree::new(json!({ "installed": {}, "work": {} }));
+    let extensions_dir = extensions_tree.path().canonicalize().unwrap();
+    let store = cx.new(|cx| {
+        ExtensionStore::new(
+            extensions_dir.clone(),
+            None,
+            Arc::new(ExtensionHostProxy::new()),
+            Arc::new(RealFs::new(None, cx.background_executor().clone())),
+            http_client.clone(),
+            http_client,
+            NodeRuntime::unavailable(),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+
+    let id = store
+        .update(cx, |store, cx| {
+            store.install_extension_from_url(
+                "https://example.com/extension.tar.gz".parse().unwrap(),
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(id.as_ref(), "url-extension");
+    assert!(
+        extensions_dir
+            .join("installed/url-extension/extension.toml")
+            .exists()
+    );
+    store.read_with(cx, |store, _| {
+        let manifest = store
+            .extension_manifest_for_id("url-extension")
+            .expect("the extension should be loaded");
+        assert_eq!(manifest.version.as_ref(), "0.2.0");
+    });
+
+    let error = store
+        .update(cx, |store, cx| {
+            store.install_extension_from_url(
+                "https://example.com/missing.tar.gz".parse().unwrap(),
+                cx,
+            )
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("404"), "{error:#}");
+}
+
 #[derive(Default)]
 struct RecordingUiProxy {
     calls: Arc<Mutex<Vec<String>>>,

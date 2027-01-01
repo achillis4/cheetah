@@ -940,6 +940,90 @@ impl ExtensionStore {
         })
     }
 
+    /// Installs, or replaces, the extension in the archive at `url`, such as a GitHub release's
+    /// asset made by the extension CLI, and returns its id. Cheetah-only extensions aren't in
+    /// Zed's registry, so this is how they're shared.
+    pub fn install_extension_from_url(
+        &mut self,
+        url: Url,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Arc<str>>> {
+        let installed_dir = self.installed_dir.clone();
+        let staging_dir = self.staging_dir.clone();
+        let http_client = self.http_client.clone();
+        let fs = self.fs.clone();
+        cx.spawn(async move |this, cx| {
+            let extension_id = cx
+                .background_spawn(async move {
+                    let mut response = http_client
+                        .get(url.as_ref(), Default::default(), true)
+                        .await
+                        .context("downloading extension")?;
+                    anyhow::ensure!(
+                        response.status().is_success(),
+                        "downloading the extension failed with status {}",
+                        response.status()
+                    );
+                    let mut tar_gz_bytes = Vec::new();
+                    response.body_mut().read_to_end(&mut tar_gz_bytes).await?;
+
+                    fs.create_dir(&staging_dir).await?;
+                    let temp_dir = tempfile::tempdir_in(&staging_dir)?;
+                    let archive =
+                        Archive::new(GzipDecoder::new(BufReader::new(tar_gz_bytes.as_slice())));
+                    archive
+                        .unpack(temp_dir.path())
+                        .await
+                        .context("the download isn't an extension archive")?;
+                    let manifest = ExtensionManifest::load(fs.clone(), temp_dir.path())
+                        .await
+                        .context("the archive has no extension manifest")?;
+                    let extension_id = manifest.id.clone();
+                    anyhow::ensure!(
+                        !extension_id.is_empty()
+                            && !extension_id.contains(['/', '\\'])
+                            && !extension_id.starts_with('.'),
+                        "the extension's id {extension_id:?} isn't valid"
+                    );
+                    let extension_dir = installed_dir.join(extension_id.as_ref());
+                    fs.remove_dir(
+                        &extension_dir,
+                        RemoveOptions {
+                            recursive: true,
+                            ignore_if_not_exists: true,
+                        },
+                    )
+                    .await?;
+                    fs.rename(
+                        temp_dir.path(),
+                        &extension_dir,
+                        RenameOptions {
+                            overwrite: true,
+                            ignore_if_exists: false,
+                            create_parents: true,
+                        },
+                    )
+                    .await?;
+                    anyhow::Ok(extension_id)
+                })
+                .await?;
+
+            this.update(cx, |this, cx| this.reload(Some(extension_id.clone()), cx))?
+                .await;
+            this.update(cx, |this, cx| {
+                cx.emit(Event::ExtensionInstalled(extension_id.clone()));
+                if let Some(events) = ExtensionEvents::try_global(cx)
+                    && let Some(manifest) = this.extension_manifest_for_id(&extension_id)
+                {
+                    events.update(cx, |this, cx| {
+                        this.emit(extension::Event::ExtensionInstalled(manifest.clone()), cx)
+                    });
+                }
+            })?;
+            Ok(extension_id)
+        })
+    }
+
     pub fn install_latest_extension(&mut self, extension_id: Arc<str>, cx: &mut Context<Self>) {
         log::info!("installing extension {extension_id} latest version");
 
