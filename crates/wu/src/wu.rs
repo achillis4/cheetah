@@ -5508,6 +5508,7 @@ mod tests {
                 "diagnostics",
                 "editor",
                 "encoding_selector",
+                "extension_ui",
                 "file_finder",
                 "git",
                 "git_graph",
