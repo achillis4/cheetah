@@ -1818,6 +1818,169 @@ async fn test_remote_call_hierarchy(cx: &mut TestAppContext, server_cx: &mut Tes
 }
 
 #[gpui::test]
+async fn test_remote_type_hierarchy(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".git": {},
+                "src": {
+                    "lib.rs": "trait Shape {}\nstruct Circle;\n"
+                }
+            },
+        }),
+    )
+    .await;
+
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+
+    fs.insert_tree(
+        path!("/code/project1/.zed"),
+        json!({
+            "settings.json": r#"
+          {
+            "languages": {"Rust":{"language_servers":["rust-analyzer"]}},
+            "lsp": {
+              "rust-analyzer": {
+                "binary": {
+                  "path": "~/.cargo/bin/rust-analyzer"
+                }
+              }
+            }
+          }"#
+        }),
+    )
+    .await;
+
+    cx.update_entity(&project, |project, _| {
+        project.languages().register_test_language(LanguageConfig {
+            name: "Rust".into(),
+            matcher: Arc::new(LanguageMatcher {
+                path_suffixes: vec!["rs".into()],
+                ..LanguageMatcher::default()
+            }),
+            ..LanguageConfig::default()
+        });
+        project.languages().register_fake_lsp_adapter(
+            "Rust",
+            FakeLspAdapter {
+                name: "rust-analyzer",
+                capabilities: lsp::ServerCapabilities {
+                    experimental: Some(json!({ "typeHierarchyProvider": true })),
+                    ..lsp::ServerCapabilities::default()
+                },
+                ..FakeLspAdapter::default()
+            },
+        )
+    });
+
+    let mut fake_lsp = server_cx.update(|cx| {
+        headless.read(cx).languages.register_fake_lsp_server(
+            LanguageServerName("rust-analyzer".into()),
+            lsp::ServerCapabilities {
+                experimental: Some(json!({ "typeHierarchyProvider": true })),
+                ..lsp::ServerCapabilities::default()
+            },
+            None,
+        )
+    });
+
+    cx.run_until_parked();
+
+    let worktree_id = project
+        .update(cx, |project, cx| {
+            project.languages().add(rust_lang());
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap()
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+
+    cx.run_until_parked();
+
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("src/lib.rs")), cx)
+        })
+        .await
+        .unwrap();
+
+    cx.run_until_parked();
+
+    let fake_lsp = fake_lsp.next().await.unwrap();
+    let test_uri = lsp::Uri::from_file_path(path!("/code/project1/src/lib.rs")).unwrap();
+
+    let type_item = move |name: &str, line: u32, start: u32, length: u32| lsp::CallHierarchyItem {
+        name: name.into(),
+        kind: lsp::SymbolKind::CLASS,
+        tags: None,
+        detail: None,
+        uri: test_uri.clone(),
+        range: lsp::Range::new(lsp::Position::new(line, 0), lsp::Position::new(line, 14)),
+        selection_range: lsp::Range::new(
+            lsp::Position::new(line, start),
+            lsp::Position::new(line, start + length),
+        ),
+        data: Some(json!({ "key": name })),
+    };
+    fake_lsp.set_request_handler::<lsp::PrepareTypeHierarchy, _, _>({
+        let type_item = type_item.clone();
+        move |_, _| {
+            let item = type_item("Circle", 1, 7, 6);
+            async move { Ok(Some(vec![item])) }
+        }
+    });
+    fake_lsp.set_request_handler::<lsp::Supertypes, _, _>({
+        let type_item = type_item.clone();
+        move |params, _| {
+            assert_eq!(params.item.data, Some(json!({ "key": "Circle" })));
+            let item = type_item("Shape", 0, 6, 5);
+            async move { Ok(Some(vec![item])) }
+        }
+    });
+    fake_lsp.set_request_handler::<lsp::Subtypes, _, _>(move |params, _| {
+        assert_eq!(params.item.data, Some(json!({ "key": "Shape" })));
+        let item = type_item("Circle", 1, 7, 6);
+        async move { Ok(Some(vec![item])) }
+    });
+
+    let circles = project
+        .update(cx, |project, cx| {
+            project.prepare_type_hierarchy(&buffer, PointUtf16::new(1, 8), cx)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(circles.len(), 1);
+    assert_eq!(circles[0].name, "Circle");
+    assert_eq!(circles[0].buffer, buffer);
+
+    let shapes = project
+        .update(cx, |project, cx| project.supertypes(circles[0].clone(), cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(shapes.len(), 1);
+    assert_eq!(shapes[0].name, "Shape");
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(
+            shapes[0].selection_range.to_point(buffer),
+            Point::new(0, 6)..Point::new(0, 11)
+        );
+    });
+
+    let subtypes = project
+        .update(cx, |project, cx| project.subtypes(shapes[0].clone(), cx))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(subtypes.len(), 1);
+    assert_eq!(subtypes[0].name, "Circle");
+}
+
+#[gpui::test]
 async fn test_remote_code_action_resolve(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     cx.update(|cx| {
         let settings_store = SettingsStore::test(cx);

@@ -5,6 +5,14 @@
   "call_hierarchy::ShowOutgoingCalls": {
     "name": "显示传出调用"
   },
+  "call_hierarchy::ShowSubtypes": {
+    "name": "显示子类型",
+    "description": "显示继承或实现光标处类型的类型。"
+  },
+  "call_hierarchy::ShowSupertypes": {
+    "name": "显示父类型",
+    "description": "显示光标处的类型所继承或实现的类型。"
+  },
   "call_hierarchy::ToggleDirection": {
     "name": "切换方向"
   }

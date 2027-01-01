@@ -682,7 +682,15 @@ actions!(
 );
 actions!(
     call_hierarchy,
-    [ShowIncomingCalls, ShowOutgoingCalls, ToggleDirection]
+    [
+        ShowIncomingCalls,
+        ShowOutgoingCalls,
+        /// Shows the types that the type under the cursor extends or implements.
+        ShowSupertypes,
+        /// Shows the types that extend or implement the type under the cursor.
+        ShowSubtypes,
+        ToggleDirection
+    ]
 );
 
 pub mod debug_panel {

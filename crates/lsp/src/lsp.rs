@@ -508,6 +508,76 @@ pub const SEMANTIC_TOKEN_MODIFIERS: &[SemanticTokenModifier] = &[
     SemanticTokenModifier::new("constant"),
 ];
 
+/// `lsp_types` drops the capabilities it doesn't know.
+enum InitializeWithAllCapabilities {}
+
+impl request::Request for InitializeWithAllCapabilities {
+    type Params = InitializeParams;
+    type Result = Value;
+    const METHOD: &'static str = request::Initialize::METHOD;
+}
+
+const TYPE_HIERARCHY_PROVIDER: &str = "typeHierarchyProvider";
+
+/// Keeps the type hierarchy's capability with the experimental ones, which reach the other side of
+/// a remote project too.
+fn initialize_result(mut response: Value) -> Result<InitializeResult> {
+    if let Some(capabilities) = response
+        .get_mut("capabilities")
+        .and_then(Value::as_object_mut)
+        && let Some(provider) = capabilities.remove(TYPE_HIERARCHY_PROVIDER)
+        && (provider.is_object() || provider == Value::Bool(true))
+    {
+        let experimental = capabilities.entry("experimental").or_insert(Value::Null);
+        if experimental.is_null() {
+            *experimental = json!({});
+        }
+        if let Some(experimental) = experimental.as_object_mut() {
+            experimental.insert(TYPE_HIERARCHY_PROVIDER.to_string(), true.into());
+        }
+    }
+    Ok(serde_json::from_value(response)?)
+}
+
+pub fn supports_type_hierarchy(capabilities: &ServerCapabilities) -> bool {
+    capabilities
+        .experimental
+        .as_ref()
+        .and_then(|experimental| experimental.get(TYPE_HIERARCHY_PROVIDER))
+        == Some(&Value::Bool(true))
+}
+
+/// The protocol gives types the same fields as calls. `lsp_types` has structs for them, but these
+/// don't accept a list of tags.
+pub enum PrepareTypeHierarchy {}
+
+impl request::Request for PrepareTypeHierarchy {
+    type Params = CallHierarchyPrepareParams;
+    type Result = Option<Vec<CallHierarchyItem>>;
+    const METHOD: &'static str = request::TypeHierarchyPrepare::METHOD;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedTypesParams {
+    pub item: CallHierarchyItem,
+}
+
+pub enum Supertypes {}
+
+impl request::Request for Supertypes {
+    type Params = RelatedTypesParams;
+    type Result = Option<Vec<CallHierarchyItem>>;
+    const METHOD: &'static str = request::TypeHierarchySupertypes::METHOD;
+}
+
+pub enum Subtypes {}
+
+impl request::Request for Subtypes {
+    type Params = RelatedTypesParams;
+    type Result = Option<Vec<CallHierarchyItem>>;
+    const METHOD: &'static str = request::TypeHierarchySubtypes::METHOD;
+}
+
 impl LanguageServer {
     /// Starts a language server process.
     /// A request_timeout of zero or Duration::MAX indicates an indefinite timeout.
@@ -1096,6 +1166,9 @@ impl LanguageServer {
                     call_hierarchy: Some(CallHierarchyClientCapabilities {
                         dynamic_registration: Some(true),
                     }),
+                    type_hierarchy: Some(TypeHierarchyClientCapabilities {
+                        dynamic_registration: Some(false),
+                    }),
                     document_symbol: Some(DocumentSymbolClientCapabilities {
                         hierarchical_document_symbol_support: Some(true),
                         dynamic_registration: Some(true),
@@ -1170,9 +1243,10 @@ impl LanguageServer {
     ) -> Task<Result<Arc<Self>>> {
         cx.background_spawn(async move {
             let response = self
-                .request::<request::Initialize>(params, timeout)
+                .request::<InitializeWithAllCapabilities>(params, timeout)
                 .await
                 .into_response()
+                .and_then(initialize_result)
                 .with_context(|| {
                     format!(
                         "initializing server {}, id {}",
@@ -2161,6 +2235,26 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use std::str::FromStr;
+
+    #[test]
+    fn test_type_hierarchy_capability() {
+        for (capabilities, supported) in [
+            (json!({ "typeHierarchyProvider": true }), true),
+            (
+                json!({ "typeHierarchyProvider": {}, "experimental": { "a": 1 } }),
+                true,
+            ),
+            (json!({ "typeHierarchyProvider": false }), false),
+            (json!({}), false),
+        ] {
+            let result = initialize_result(json!({ "capabilities": capabilities })).unwrap();
+            assert_eq!(supports_type_hierarchy(&result.capabilities), supported);
+            // The other side of a remote project gets them like this.
+            let sent = serde_json::to_string(&result.capabilities).unwrap();
+            let received = serde_json::from_str(&sent).unwrap();
+            assert_eq!(supports_type_hierarchy(&received), supported);
+        }
+    }
 
     #[ctor::ctor(unsafe)]
     fn init_logger() {

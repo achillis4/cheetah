@@ -429,7 +429,14 @@ message Envelope {
     PreviewRenameResponse preview_rename_response = 508;
     SetTaskProblems set_task_problems = 509;
     GetListeningPorts get_listening_ports = 510;
-    GetListeningPortsResponse get_listening_ports_response = 511; // current max
+    GetListeningPortsResponse get_listening_ports_response = 511;
+
+    PrepareTypeHierarchy prepare_type_hierarchy = 512;
+    PrepareTypeHierarchyResponse prepare_type_hierarchy_response = 513;
+    GetSupertypes get_supertypes = 514;
+    GetSupertypesResponse get_supertypes_response = 515;
+    GetSubtypes get_subtypes = 516;
+    GetSubtypesResponse get_subtypes_response = 517; // current max
   }
 
   reserved 87 to 88;

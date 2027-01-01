@@ -27,13 +27,17 @@ use ui::{
 };
 use util::{ResultExt, paths::PathExt};
 use workspace::{DismissDecision, ModalView, Workspace};
-pub use wu_actions::{ShowIncomingCalls, ShowOutgoingCalls, ToggleDirection};
+pub use wu_actions::{
+    ShowIncomingCalls, ShowOutgoingCalls, ShowSubtypes, ShowSupertypes, ToggleDirection,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CallHierarchyMode {
     #[default]
     Incoming,
     Outgoing,
+    Supertypes,
+    Subtypes,
 }
 
 impl CallHierarchyMode {
@@ -41,6 +45,15 @@ impl CallHierarchyMode {
         match self {
             CallHierarchyMode::Incoming => CallHierarchyMode::Outgoing,
             CallHierarchyMode::Outgoing => CallHierarchyMode::Incoming,
+            CallHierarchyMode::Supertypes => CallHierarchyMode::Subtypes,
+            CallHierarchyMode::Subtypes => CallHierarchyMode::Supertypes,
+        }
+    }
+
+    fn shows_types(self) -> bool {
+        match self {
+            CallHierarchyMode::Incoming | CallHierarchyMode::Outgoing => false,
+            CallHierarchyMode::Supertypes | CallHierarchyMode::Subtypes => true,
         }
     }
 }
@@ -107,6 +120,22 @@ pub async fn fetch_calls(
                 .map(|call| (call.to, call.from_ranges))
                 .collect::<Vec<_>>()
         }
+        CallHierarchyMode::Supertypes | CallHierarchyMode::Subtypes => {
+            let task = project.update(cx, |project, cx| {
+                if mode == CallHierarchyMode::Supertypes {
+                    project.supertypes(item.clone(), cx)
+                } else {
+                    project.subtypes(item.clone(), cx)
+                }
+            });
+            task.await
+                .log_err()
+                .flatten()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|item| (item, Vec::new()))
+                .collect::<Vec<_>>()
+        }
     };
 
     let mut calls = cx
@@ -167,24 +196,10 @@ pub struct CallHierarchyView {
 impl CallHierarchyView {
     fn register(editor: &mut Editor, _: Option<&mut Window>, cx: &mut Context<Editor>) {
         if editor.mode().is_full() {
-            let handle = cx.entity().downgrade();
-            editor
-                .register_action({
-                    let handle = handle.clone();
-                    move |_: &ShowIncomingCalls, window, cx| {
-                        if let Some(editor) = handle.upgrade() {
-                            toggle_call_hierarchy(editor, CallHierarchyMode::Incoming, window, cx);
-                        }
-                    }
-                })
-                .detach();
-            editor
-                .register_action(move |_: &ShowOutgoingCalls, window, cx| {
-                    if let Some(editor) = handle.upgrade() {
-                        toggle_call_hierarchy(editor, CallHierarchyMode::Outgoing, window, cx);
-                    }
-                })
-                .detach();
+            register_mode::<ShowIncomingCalls>(editor, CallHierarchyMode::Incoming, cx);
+            register_mode::<ShowOutgoingCalls>(editor, CallHierarchyMode::Outgoing, cx);
+            register_mode::<ShowSupertypes>(editor, CallHierarchyMode::Supertypes, cx);
+            register_mode::<ShowSubtypes>(editor, CallHierarchyMode::Subtypes, cx);
         }
     }
 
@@ -286,10 +301,16 @@ impl CallHierarchyView {
             cx.emit(DismissEvent);
             return;
         }
+        let other_kind = self.mode.shows_types() != mode.shows_types();
         self.mode = mode;
         self.picker.update(cx, |picker, cx| {
             picker.delegate.mode = mode;
-            if let Some(root_item) = picker.delegate.root_item.clone() {
+            if other_kind {
+                picker.delegate.root_item = None;
+                picker.delegate.root_stack.clear();
+                picker.delegate.clear_calls();
+                picker.delegate.fetch_root(window, cx);
+            } else if let Some(root_item) = picker.delegate.root_item.clone() {
                 picker.delegate.load_calls(root_item, None, window, cx);
             }
             picker.set_query("", window, cx);
@@ -329,6 +350,12 @@ impl Render for CallHierarchyView {
             }))
             .on_action(cx.listener(|view, _: &ShowOutgoingCalls, window, cx| {
                 view.set_mode(CallHierarchyMode::Outgoing, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ShowSupertypes, window, cx| {
+                view.set_mode(CallHierarchyMode::Supertypes, window, cx);
+            }))
+            .on_action(cx.listener(|view, _: &ShowSubtypes, window, cx| {
+                view.set_mode(CallHierarchyMode::Subtypes, window, cx);
             }))
             .on_action(cx.listener(|view, _: &ToggleDirection, window, cx| {
                 view.set_mode(view.mode.opposite(), window, cx);
@@ -406,14 +433,18 @@ impl CallHierarchyDelegate {
         cx.notify();
 
         let prepare_task = self.project.update(cx, |project, cx| {
-            project.prepare_call_hierarchy(&buffer, position, cx)
+            if self.mode.shows_types() {
+                project.prepare_type_hierarchy(&buffer, position, cx)
+            } else {
+                project.prepare_call_hierarchy(&buffer, position, cx)
+            }
         });
 
         self.fetch_task = Some(cx.spawn_in(window, async move |picker, mut cx| {
             let root_item = match prepare_task.await {
                 Ok(items) => items.unwrap_or_default().into_iter().next(),
                 Err(error) => {
-                    log::error!("failed to prepare call hierarchy: {error:#}");
+                    log::error!("failed to prepare call or type hierarchy: {error:#}");
                     picker
                         .update_in(cx, |picker, window, cx| {
                             picker
@@ -446,6 +477,12 @@ impl CallHierarchyDelegate {
         }));
     }
 
+    fn clear_calls(&mut self) {
+        self.calls.clear();
+        self.matches.clear();
+        self.selected_index = 0;
+    }
+
     fn load_calls(
         &mut self,
         root_item: CallHierarchyItem,
@@ -454,9 +491,7 @@ impl CallHierarchyDelegate {
         cx: &mut Context<Picker<Self>>,
     ) {
         self.state = FetchState::Loading;
-        self.calls.clear();
-        self.matches.clear();
-        self.selected_index = 0;
+        self.clear_calls();
         cx.notify();
 
         self.fetch_task = Some(cx.spawn_in(window, async move |picker, mut cx| {
@@ -554,6 +589,14 @@ impl PickerDelegate for CallHierarchyDelegate {
             (None, CallHierarchyMode::Outgoing) => {
                 Arc::from(t!("Search outgoing calls...").as_ref())
             }
+            (Some(root), CallHierarchyMode::Supertypes) => {
+                Arc::from(t!("Search supertypes of `{name}`...", name = root.name).as_ref())
+            }
+            (Some(root), CallHierarchyMode::Subtypes) => {
+                Arc::from(t!("Search subtypes of `{name}`...", name = root.name).as_ref())
+            }
+            (None, CallHierarchyMode::Supertypes) => Arc::from(t!("Search supertypes...").as_ref()),
+            (None, CallHierarchyMode::Subtypes) => Arc::from(t!("Search subtypes...").as_ref()),
         }
     }
 
@@ -567,13 +610,17 @@ impl PickerDelegate for CallHierarchyDelegate {
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
         Some(match self.state {
+            FetchState::Loading if self.mode.shows_types() => t!("Fetching type hierarchy…"),
             FetchState::Loading => t!("Fetching call hierarchy…"),
+            FetchState::NoSymbol if self.mode.shows_types() => t!("No type under the cursor"),
             FetchState::NoSymbol => t!("No callable symbol under the cursor"),
             FetchState::Loaded => {
                 if self.calls.is_empty() {
                     match self.mode {
                         CallHierarchyMode::Incoming => t!("No incoming calls found"),
                         CallHierarchyMode::Outgoing => t!("No outgoing calls found"),
+                        CallHierarchyMode::Supertypes => t!("No supertypes found"),
+                        CallHierarchyMode::Subtypes => t!("No subtypes found"),
                     }
                 } else {
                     t!("No matches")
@@ -704,6 +751,8 @@ impl PickerDelegate for CallHierarchyDelegate {
         let expand_label = match self.mode {
             CallHierarchyMode::Incoming => t!("Show Callers"),
             CallHierarchyMode::Outgoing => t!("Show Callees"),
+            CallHierarchyMode::Supertypes => t!("Show Supertypes"),
+            CallHierarchyMode::Subtypes => t!("Show Subtypes"),
         };
         Some(
             h_flex()
@@ -847,6 +896,21 @@ enum FetchState {
 }
 
 struct CallHierarchyPreview;
+
+fn register_mode<A: Action>(
+    editor: &mut Editor,
+    mode: CallHierarchyMode,
+    cx: &mut Context<Editor>,
+) {
+    let handle = cx.entity().downgrade();
+    editor
+        .register_action(move |_: &A, window, cx| {
+            if let Some(editor) = handle.upgrade() {
+                toggle_call_hierarchy(editor, mode, window, cx);
+            }
+        })
+        .detach();
+}
 
 fn toggle_call_hierarchy(
     editor: Entity<Editor>,
@@ -1871,6 +1935,84 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_type_hierarchy(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (workspace, fake_server, test_uri, cx) =
+            setup_modal_test("struct Middle;\nstruct Other;\n", cx).await;
+
+        fake_server.set_request_handler::<lsp::PrepareTypeHierarchy, _, _>({
+            let uri = test_uri.clone();
+            move |_, _| {
+                let uri = uri.clone();
+                async move { Ok(Some(vec![make_lsp_call_hierarchy_item("Middle", uri, 0)])) }
+            }
+        });
+        fake_server.set_request_handler::<lsp::Supertypes, _, _>({
+            let uri = test_uri.clone();
+            move |params, _| {
+                let uri = uri.clone();
+                async move {
+                    let name = format!("Above{}", params.item.name);
+                    Ok(Some(vec![make_lsp_call_hierarchy_item(&name, uri, 1)]))
+                }
+            }
+        });
+        fake_server.set_request_handler::<lsp::Subtypes, _, _>(move |params, _| {
+            let uri = test_uri.clone();
+            async move {
+                let name = format!("Below{}", params.item.name);
+                Ok(Some(vec![make_lsp_call_hierarchy_item(&name, uri, 1)]))
+            }
+        });
+        fake_server.set_request_handler::<lsp::request::CallHierarchyPrepare, _, _>(
+            |_, _| async move { Ok(None) },
+        );
+
+        cx.dispatch_action(ShowSupertypes);
+        cx.run_until_parked();
+        let modal = workspace
+            .update(cx, |workspace, cx| {
+                workspace.active_modal::<CallHierarchyView>(cx)
+            })
+            .expect("modal should be open");
+        let shown = |cx: &mut VisualTestContext| {
+            modal.read_with(cx, |view, cx| {
+                let delegate = &view.picker.read(cx).delegate;
+                let names = delegate
+                    .calls
+                    .iter()
+                    .map(|call| call.item.name.clone())
+                    .collect::<Vec<_>>();
+                (
+                    delegate.root_item.as_ref().map(|item| item.name.clone()),
+                    names,
+                )
+            })
+        };
+        let root = |name: &str| Some(name.to_string());
+        assert_eq!(shown(cx), (root("Middle"), vec!["AboveMiddle".to_string()]));
+
+        cx.dispatch_action(menu::SelectChild);
+        cx.run_until_parked();
+        assert_eq!(
+            shown(cx),
+            (root("AboveMiddle"), vec!["AboveAboveMiddle".to_string()])
+        );
+        cx.dispatch_action(menu::SelectParent);
+        cx.dispatch_action(ToggleDirection);
+        cx.run_until_parked();
+        assert_eq!(shown(cx), (root("Middle"), vec!["BelowMiddle".to_string()]));
+
+        // A type isn't something to look up the calls of.
+        cx.dispatch_action(ShowIncomingCalls);
+        cx.run_until_parked();
+        assert_eq!(shown(cx), (None, Vec::new()));
+        cx.dispatch_action(ShowSubtypes);
+        cx.run_until_parked();
+        assert_eq!(shown(cx), (root("Middle"), vec!["BelowMiddle".to_string()]));
+    }
+
+    #[gpui::test]
     async fn test_call_hierarchy_modal_expand_and_back(cx: &mut TestAppContext) {
         init_test(cx);
         let (workspace, fake_server, test_uri, cx) = setup_modal_test(
@@ -2529,6 +2671,7 @@ mod tests {
                         call_hierarchy_provider: Some(lsp::CallHierarchyServerCapability::Simple(
                             true,
                         )),
+                        experimental: Some(json!({ "typeHierarchyProvider": true })),
                         ..lsp::ServerCapabilities::default()
                     },
                     ..FakeLspAdapter::default()

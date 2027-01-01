@@ -276,6 +276,8 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action(t!("Peek References"), editor::actions::PeekReferences),
                 MenuItem::action(t!("Show Incoming Calls"), call_hierarchy::ShowIncomingCalls),
                 MenuItem::action(t!("Show Outgoing Calls"), call_hierarchy::ShowOutgoingCalls),
+                MenuItem::action(t!("Show Supertypes"), call_hierarchy::ShowSupertypes),
+                MenuItem::action(t!("Show Subtypes"), call_hierarchy::ShowSubtypes),
                 MenuItem::separator(),
                 MenuItem::action(
                     t!("Next Problem"),

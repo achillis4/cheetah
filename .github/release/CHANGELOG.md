@@ -19,6 +19,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - In projects opened over SSH, `projects: show forwarded ports` lists the ports that are open on this computer and the ones that programs listen on over there. Ports can be forwarded and stopped from the list, and a `localhost` link in the terminal forwards its port by itself.
 - Play audio and video files in a tab. Formats that the built-in browser lacks, such as H.264 video, offer to open in the default app. Linux only for now, and it needs the browser to be on (`browser.enabled`).
 - Fetch from the remote every few minutes with `git.auto_fetch`, which is off by default.
+- Show the supertypes and subtypes of a class or interface with `call hierarchy: show supertypes` and `call hierarchy: show subtypes`, when the language server supports it.
 - Finish a rebase that stops on conflicts in the Git panel, which shows "Rebasing 2 of 5" with buttons to continue, skip the commit or abort. It works for a rebase started in a terminal too.
 
 ## 1.9.2 - 2026-12-31

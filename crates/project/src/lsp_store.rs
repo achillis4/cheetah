@@ -7330,6 +7330,117 @@ impl LspStore {
         }
     }
 
+    pub fn prepare_type_hierarchy(
+        &mut self,
+        buffer: &Entity<Buffer>,
+        position: PointUtf16,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Vec<CallHierarchyItem>>>> {
+        let request = PrepareTypeHierarchy { position };
+        if self.upstream_client().is_some() {
+            return self.request_types_remotely(buffer.clone(), None, request, cx);
+        }
+        let task = self.request_multiple_lsp_locally(buffer, Some(position), request, cx);
+        cx.background_spawn(async move {
+            Ok(Some(dedup_call_hierarchy_items(
+                task.await.into_iter().flat_map(|(_, items)| items),
+            )))
+        })
+    }
+
+    pub fn supertypes(
+        &mut self,
+        item: CallHierarchyItem,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Vec<CallHierarchyItem>>>> {
+        let (buffer, server_id) = (item.buffer.clone(), item.server_id);
+        self.related_types(buffer, server_id, GetSupertypes { item }, cx)
+    }
+
+    pub fn subtypes(
+        &mut self,
+        item: CallHierarchyItem,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Vec<CallHierarchyItem>>>> {
+        let (buffer, server_id) = (item.buffer.clone(), item.server_id);
+        self.related_types(buffer, server_id, GetSubtypes { item }, cx)
+    }
+
+    fn related_types<R>(
+        &mut self,
+        buffer: Entity<Buffer>,
+        server_id: LanguageServerId,
+        request: R,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Vec<CallHierarchyItem>>>>
+    where
+        R: LspCommand<Response = Vec<CallHierarchyItem>> + Clone,
+        R::ProtoRequest: proto::LspRequestMessage,
+        <R::ProtoRequest as proto::RequestMessage>::Response:
+            From<<R::ProtoRequest as proto::LspRequestMessage>::Response>,
+        <R::LspRequest as lsp::request::Request>::Result: Send,
+        <R::LspRequest as lsp::request::Request>::Params: Send,
+    {
+        if self.upstream_client().is_some() {
+            return self.request_types_remotely(buffer, Some(server_id), request, cx);
+        }
+        let task = self.request_lsp(buffer, LanguageServerToQuery::Other(server_id), request, cx);
+        cx.background_spawn(async move { Ok(Some(task.await?)) })
+    }
+
+    fn request_types_remotely<R>(
+        &self,
+        buffer: Entity<Buffer>,
+        server_id: Option<LanguageServerId>,
+        request: R,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Vec<CallHierarchyItem>>>>
+    where
+        R: LspCommand<Response = Vec<CallHierarchyItem>> + Clone,
+        R::ProtoRequest: proto::LspRequestMessage,
+        <R::ProtoRequest as proto::RequestMessage>::Response:
+            From<<R::ProtoRequest as proto::LspRequestMessage>::Response>,
+    {
+        let Some((upstream_client, project_id)) = self.upstream_client() else {
+            return Task::ready(Ok(None));
+        };
+        if !self.is_capable_for_proto_request(&buffer, &request, cx) {
+            return Task::ready(Ok(None));
+        }
+        let request_timeout = ProjectSettings::get_global(cx)
+            .global_lsp_settings
+            .get_request_timeout();
+        let request_task = upstream_client.request_lsp(
+            project_id,
+            server_id.map(|server_id| server_id.to_proto()),
+            request_timeout,
+            cx.background_executor().clone(),
+            request.to_proto(project_id, buffer.read(cx)),
+        );
+        cx.spawn(async move |lsp_store, cx| {
+            let Some(lsp_store) = lsp_store.upgrade() else {
+                return Ok(None);
+            };
+            let Some(responses) = request_task.await? else {
+                return Ok(None);
+            };
+            let items = join_all(responses.payload.into_iter().map(|response| {
+                request.clone().response_from_proto(
+                    response.response.into(),
+                    lsp_store.clone(),
+                    buffer.clone(),
+                    cx.clone(),
+                )
+            }))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<Vec<_>>>>()?;
+            Ok(Some(dedup_call_hierarchy_items(
+                items.into_iter().flatten(),
+            )))
+        })
+    }
+
     pub fn incoming_calls(
         &mut self,
         item: CallHierarchyItem,
@@ -10615,6 +10726,43 @@ impl LspStore {
                     sender_id,
                     lsp_request_id,
                     get_outgoing_calls,
+                    None,
+                    &mut cx,
+                )
+                .await?;
+            }
+            Request::PrepareTypeHierarchy(prepare_type_hierarchy) => {
+                let position = prepare_type_hierarchy.position.and_then(deserialize_anchor);
+                Self::query_lsp_locally::<PrepareTypeHierarchy>(
+                    lsp_store,
+                    server_id,
+                    sender_id,
+                    lsp_request_id,
+                    prepare_type_hierarchy,
+                    position,
+                    &mut cx,
+                )
+                .await?;
+            }
+            Request::GetSupertypes(get_supertypes) => {
+                Self::query_lsp_locally::<GetSupertypes>(
+                    lsp_store,
+                    server_id,
+                    sender_id,
+                    lsp_request_id,
+                    get_supertypes,
+                    None,
+                    &mut cx,
+                )
+                .await?;
+            }
+            Request::GetSubtypes(get_subtypes) => {
+                Self::query_lsp_locally::<GetSubtypes>(
+                    lsp_store,
+                    server_id,
+                    sender_id,
+                    lsp_request_id,
+                    get_subtypes,
                     None,
                     &mut cx,
                 )

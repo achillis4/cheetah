@@ -146,6 +146,8 @@
   "Show All": "全部显示",
   "Show Incoming Calls": "显示传入调用",
   "Show Outgoing Calls": "显示传出调用",
+  "Show Subtypes": "显示子类型",
+  "Show Supertypes": "显示父类型",
   "Show Welcome": "显示欢迎页",
   "Shrink Selection": "缩小选区",
   "Skip": "跳过",

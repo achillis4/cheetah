@@ -620,6 +620,245 @@ impl LspCommand for PrepareCallHierarchy {
 }
 
 #[derive(Debug, Clone)]
+pub struct PrepareTypeHierarchy {
+    pub position: PointUtf16,
+}
+
+#[async_trait(?Send)]
+impl LspCommand for PrepareTypeHierarchy {
+    type Response = Vec<CallHierarchyItem>;
+    type LspRequest = lsp::PrepareTypeHierarchy;
+    type ProtoRequest = proto::PrepareTypeHierarchy;
+
+    fn display_name(&self) -> &str {
+        i18n::n!("Prepare type hierarchy")
+    }
+
+    fn check_capabilities(&self, capabilities: AdapterServerCapabilities) -> bool {
+        lsp::supports_type_hierarchy(&capabilities.server_capabilities)
+    }
+
+    fn to_lsp(
+        &self,
+        path: &Path,
+        _: &Buffer,
+        _: &Arc<LanguageServer>,
+        _: &App,
+    ) -> Result<lsp::CallHierarchyPrepareParams> {
+        Ok(lsp::CallHierarchyPrepareParams {
+            text_document_position_params: make_lsp_text_document_position(path, self.position)?,
+            work_done_progress_params: lsp::WorkDoneProgressParams::default(),
+        })
+    }
+
+    async fn response_from_lsp(
+        self,
+        message: Option<Vec<lsp::CallHierarchyItem>>,
+        lsp_store: Entity<LspStore>,
+        _buffer: Entity<Buffer>,
+        server_id: LanguageServerId,
+        mut cx: AsyncApp,
+    ) -> Result<Vec<CallHierarchyItem>> {
+        let mut items = Vec::new();
+        for item in message.unwrap_or_default() {
+            items.push(call_hierarchy_item_from_lsp(item, server_id, &lsp_store, &mut cx).await?);
+        }
+        Ok(items)
+    }
+
+    fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::PrepareTypeHierarchy {
+        proto::PrepareTypeHierarchy {
+            project_id,
+            buffer_id: buffer.remote_id().into(),
+            position: Some(serialize_anchor(&buffer.anchor_before(self.position))),
+            version: serialize_version(&buffer.version()),
+        }
+    }
+
+    async fn from_proto(
+        message: proto::PrepareTypeHierarchy,
+        _: Entity<LspStore>,
+        buffer: Entity<Buffer>,
+        mut cx: AsyncApp,
+    ) -> Result<Self> {
+        let position = message
+            .position
+            .and_then(deserialize_anchor)
+            .context("invalid position")?;
+        buffer
+            .update(&mut cx, |buffer, _| {
+                buffer.wait_for_version(deserialize_version(&message.version))
+            })
+            .await?;
+        Ok(Self {
+            position: buffer.read_with(&cx, |buffer, _| position.to_point_utf16(buffer)),
+        })
+    }
+
+    fn response_to_proto(
+        response: Vec<CallHierarchyItem>,
+        lsp_store: &mut LspStore,
+        peer_id: PeerId,
+        _: &clock::Global,
+        cx: &mut App,
+    ) -> proto::PrepareTypeHierarchyResponse {
+        proto::PrepareTypeHierarchyResponse {
+            items: response
+                .iter()
+                .map(|item| call_hierarchy_item_response_to_proto(item, lsp_store, peer_id, cx))
+                .collect(),
+        }
+    }
+
+    async fn response_from_proto(
+        self,
+        message: proto::PrepareTypeHierarchyResponse,
+        lsp_store: Entity<LspStore>,
+        _: Entity<Buffer>,
+        mut cx: AsyncApp,
+    ) -> Result<Vec<CallHierarchyItem>> {
+        let mut items = Vec::new();
+        for item in message.items {
+            items.push(call_hierarchy_item_from_proto(item, &lsp_store, &mut cx).await?);
+        }
+        Ok(items)
+    }
+
+    fn buffer_id_from_proto(message: &proto::PrepareTypeHierarchy) -> Result<BufferId> {
+        BufferId::new(message.buffer_id)
+    }
+}
+
+macro_rules! related_types_request {
+    ($command:ident, $lsp_request:ty, $response:ident, $display_name:expr) => {
+        #[derive(Debug, Clone)]
+        pub struct $command {
+            pub item: CallHierarchyItem,
+        }
+
+        #[async_trait(?Send)]
+        impl LspCommand for $command {
+            type Response = Vec<CallHierarchyItem>;
+            type LspRequest = $lsp_request;
+            type ProtoRequest = proto::$command;
+
+            fn display_name(&self) -> &str {
+                $display_name
+            }
+
+            fn check_capabilities(&self, capabilities: AdapterServerCapabilities) -> bool {
+                lsp::supports_type_hierarchy(&capabilities.server_capabilities)
+            }
+
+            fn to_lsp(
+                &self,
+                path: &Path,
+                buffer: &Buffer,
+                _: &Arc<LanguageServer>,
+                _: &App,
+            ) -> Result<lsp::RelatedTypesParams> {
+                Ok(lsp::RelatedTypesParams {
+                    item: call_hierarchy_item_to_lsp(&self.item, path, buffer)?,
+                })
+            }
+
+            async fn response_from_lsp(
+                self,
+                message: Option<Vec<lsp::CallHierarchyItem>>,
+                lsp_store: Entity<LspStore>,
+                _: Entity<Buffer>,
+                server_id: LanguageServerId,
+                mut cx: AsyncApp,
+            ) -> Result<Vec<CallHierarchyItem>> {
+                let mut items = Vec::new();
+                for item in message.unwrap_or_default() {
+                    items.push(
+                        call_hierarchy_item_from_lsp(item, server_id, &lsp_store, &mut cx).await?,
+                    );
+                }
+                Ok(items)
+            }
+
+            fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::$command {
+                proto::$command {
+                    project_id,
+                    buffer_id: buffer.remote_id().into(),
+                    item: Some(call_hierarchy_item_to_proto(&self.item, buffer.remote_id())),
+                    version: serialize_version(&buffer.version()),
+                }
+            }
+
+            async fn from_proto(
+                message: proto::$command,
+                _: Entity<LspStore>,
+                buffer: Entity<Buffer>,
+                mut cx: AsyncApp,
+            ) -> Result<Self> {
+                buffer
+                    .update(&mut cx, |buffer, _| {
+                        buffer.wait_for_version(deserialize_version(&message.version))
+                    })
+                    .await?;
+                Ok(Self {
+                    item: call_hierarchy_item_fields_from_proto(
+                        message.item.context("missing item")?,
+                        buffer,
+                    )?,
+                })
+            }
+
+            fn response_to_proto(
+                response: Vec<CallHierarchyItem>,
+                lsp_store: &mut LspStore,
+                peer_id: PeerId,
+                _: &clock::Global,
+                cx: &mut App,
+            ) -> proto::$response {
+                proto::$response {
+                    items: response
+                        .iter()
+                        .map(|item| {
+                            call_hierarchy_item_response_to_proto(item, lsp_store, peer_id, cx)
+                        })
+                        .collect(),
+                }
+            }
+
+            async fn response_from_proto(
+                self,
+                message: proto::$response,
+                lsp_store: Entity<LspStore>,
+                _: Entity<Buffer>,
+                mut cx: AsyncApp,
+            ) -> Result<Vec<CallHierarchyItem>> {
+                let mut items = Vec::new();
+                for item in message.items {
+                    items.push(call_hierarchy_item_from_proto(item, &lsp_store, &mut cx).await?);
+                }
+                Ok(items)
+            }
+
+            fn buffer_id_from_proto(message: &proto::$command) -> Result<BufferId> {
+                BufferId::new(message.buffer_id)
+            }
+        }
+    };
+}
+
+related_types_request!(
+    GetSupertypes,
+    lsp::Supertypes,
+    GetSupertypesResponse,
+    i18n::n!("Get supertypes")
+);
+related_types_request!(
+    GetSubtypes,
+    lsp::Subtypes,
+    GetSubtypesResponse,
+    i18n::n!("Get subtypes")
+);
+
+#[derive(Debug, Clone)]
 pub struct IncomingCall {
     pub from: CallHierarchyItem,
     pub from_ranges: Vec<Location>,
