@@ -183,6 +183,15 @@ jobs:
             target/Cheetah-x86_64.exe
             target/cheetah-remote-server-windows-x86_64.gz
           if-no-files-found: error
+      # A crash dump names functions and lines only with the .pdb of that exact build, which a
+      # rebuild can't recreate. Kept as a workflow artifact, out of the release assets.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-symbols
+          path: |
+            target/x86_64-pc-windows-msvc/release/wu.pdb
+            target/x86_64-pc-windows-msvc/release/remote_server.pdb
+          if-no-files-found: warn
 
   release:
     needs: [bundle_mac, bundle_linux, bundle_windows]
@@ -197,7 +206,7 @@ jobs:
           path: artifacts
           merge-multiple: true
       - name: Keep debug symbols out of the release assets
-        run: find artifacts -name '*.dSYM.zip' -delete
+        run: find artifacts \( -name '*.dSYM.zip' -o -name '*.pdb' \) -delete
       - name: Write the release body
         run: |
           {
