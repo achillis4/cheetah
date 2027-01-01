@@ -117,6 +117,19 @@ video {{ max-width: 100vw; max-height: 100vh }}
 audio {{ width: min(600px, 90vw) }}
 </style>
 <{element} controls src="{source}" onerror="location.replace('#{UNPLAYABLE}')" onloadedmetadata="if (location.hash) location.replace('#')"></{element}>
+<script>
+// The arrow keys skip 5 seconds, wherever the focus is in the page. Captured, so that the
+// engine's own controls don't also move.
+addEventListener("keydown", event => {{
+  const step = {{ ArrowLeft: -5, ArrowRight: 5 }}[event.key];
+  if (step === undefined || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const media = document.querySelector("{element}");
+  event.preventDefault();
+  event.stopPropagation();
+  const end = Number.isFinite(media.duration) ? media.duration : Infinity;
+  media.currentTime = Math.min(Math.max(media.currentTime + step, 0), end);
+}}, true);
+</script>
 "#
         );
         std::fs::write(&path, page).context("writing the page that plays the file")

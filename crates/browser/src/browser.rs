@@ -6860,6 +6860,10 @@ mod tests {
             page.contains(r#"<video controls src="file:///files/a%20&amp;%20b.MP4""#),
             "{page}"
         );
+        assert!(
+            page.contains(r#"ArrowRight: 5"#),
+            "the arrow keys skip: {page}"
+        );
 
         let events = log.borrow().events.clone().unwrap();
         let has_warning = |fragment: &str, cx: &mut VisualTestContext| {
