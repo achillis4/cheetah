@@ -1,7 +1,10 @@
 //! The engine against the installed WebView2 Runtime, in a hidden window whose messages the
 //! tests pump themselves.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
 
 use browser::{
     BrowserEngine as _, BrowserEvent, BrowserRequest, EngineChannels, PageStorage, ScriptResult,
@@ -30,6 +33,10 @@ use crate::engine::{Host, SharedEnvironment, WebView2Engine};
 
 const TIMEOUT: Duration = Duration::from_secs(90);
 
+/// Engines in several threads at once crashed on GitHub's runner. The app runs every page on its
+/// one UI thread, so the tests take turns.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
 /// A hidden window with a DirectComposition tree, standing in for GPUI's.
 struct TestWindow {
     window: HWND,
@@ -38,6 +45,7 @@ struct TestWindow {
     _target: IDCompositionTarget,
     _data: tempfile::TempDir,
     environment: SharedEnvironment,
+    _turn: MutexGuard<'static, ()>,
 }
 
 unsafe extern "system" fn window_procedure(
@@ -51,6 +59,10 @@ unsafe extern "system" fn window_procedure(
 
 impl TestWindow {
     fn new() -> Self {
+        // A test that failed while holding the lock leaves nothing behind for the next.
+        let turn = ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED)
                 .ok()
@@ -97,6 +109,7 @@ impl TestWindow {
                 _target: target,
                 _data: data,
                 environment,
+                _turn: turn,
             }
         }
     }
