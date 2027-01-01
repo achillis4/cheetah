@@ -693,6 +693,9 @@ struct MacWindowState {
     synthetic_drag_counter: usize,
     native_view_holes: Vec<NativeViewHole>,
     traffic_light_position: Option<Point<Pixels>>,
+    /// GPUI's zoom of the window's content. The title bar grows with it, so the buttons
+    /// move down to stay centered in it.
+    zoom: f32,
     traffic_light_frames: Option<TrafficLightFrames>,
     pre_fullscreen_traffic_light_frames: Option<TrafficLightFrames>,
     transparent_titlebar: bool,
@@ -750,6 +753,10 @@ impl MacWindowState {
                 let button_height = Pixels::from(close_frame.size.height);
                 let button_padding = Pixels::from(
                     minimize_frame.origin.x - close_frame.origin.x - close_frame.size.width,
+                );
+                let traffic_light_position = point(
+                    traffic_light_position.x,
+                    traffic_light_position.y * self.zoom + button_height * (self.zoom - 1.) / 2.,
                 );
                 let container_height =
                     button_height + traffic_light_position.y + traffic_light_position.y;
@@ -1143,6 +1150,7 @@ impl MacWindow {
                 traffic_light_position: titlebar
                     .as_ref()
                     .and_then(|titlebar| titlebar.traffic_light_position),
+                zoom: 1.,
                 traffic_light_frames: None,
                 pre_fullscreen_traffic_light_frames: None,
                 transparent_titlebar: titlebar
@@ -1683,6 +1691,12 @@ impl PlatformWindow for MacWindow {
     fn set_traffic_light_position(&self, position: Point<Pixels>) {
         let mut state = self.0.lock();
         state.traffic_light_position = Some(position);
+        state.move_traffic_light();
+    }
+
+    fn set_zoom(&self, zoom: f32) {
+        let mut state = self.0.lock();
+        state.zoom = zoom;
         state.move_traffic_light();
     }
 

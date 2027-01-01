@@ -1571,6 +1571,9 @@ impl Window {
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
 
+        if zoom != 1. {
+            platform_window.set_zoom(zoom);
+        }
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
         platform_window.set_background_appearance(window_background);
@@ -2683,6 +2686,7 @@ impl Window {
             return;
         }
         self.zoom = zoom;
+        self.platform_window.set_zoom(zoom);
         if let Some(inset) = self.client_inset {
             self.platform_window.set_client_inset(inset * zoom);
         }
@@ -2839,7 +2843,8 @@ impl Window {
         self.a11y.set_window_title(title.to_string());
     }
 
-    /// Sets the position of the macOS traffic light buttons.
+    /// Sets the position of the macOS traffic light buttons, in platform points at 100% zoom.
+    /// At other zooms they move down to stay centered in the zoomed title bar.
     #[cfg(target_os = "macos")]
     pub fn set_traffic_light_position(&self, position: Point<Pixels>) {
         self.platform_window.set_traffic_light_position(position);

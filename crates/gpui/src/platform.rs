@@ -878,6 +878,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     #[cfg(target_os = "macos")]
     fn set_traffic_light_position(&self, _position: Point<Pixels>) {}
+    /// Tells the platform how far GPUI zooms the window's content, for the window chrome that
+    /// the platform draws, such as macOS's traffic lights.
+    fn set_zoom(&self, _zoom: f32) {}
     fn show_character_palette(&self) {}
     fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
     fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}

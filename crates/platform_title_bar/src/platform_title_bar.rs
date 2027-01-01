@@ -233,7 +233,8 @@ impl Render for PlatformTitleBar {
                 if window.is_fullscreen() || window.is_simple_fullscreen() {
                     this.pl_2()
                 } else if self.platform_style == PlatformStyle::Mac && show_left_controls {
-                    this.pl(px(TRAFFIC_LIGHT_PADDING))
+                    // The traffic lights are native, so their size in points doesn't zoom.
+                    this.pl(px(TRAFFIC_LIGHT_PADDING / window.zoom()))
                 } else if let Some(controls) = show_left_controls
                     .then(|| {
                         render_left_window_controls(
