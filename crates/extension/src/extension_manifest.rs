@@ -182,6 +182,26 @@ impl ExtensionManifest {
         Ok(())
     }
 
+    /// The origins the extension's web view pages may load from: the `webview:network` hosts
+    /// the manifest lists that `granted` allows.
+    pub fn webview_origins(&self, granted: &[ExtensionCapability]) -> Vec<String> {
+        self.capabilities
+            .iter()
+            .filter_map(|capability| match capability {
+                ExtensionCapability::WebviewNetwork(capability) => Some(&capability.host),
+                _ => None,
+            })
+            .filter(|host| *host != "*")
+            .filter(|host| {
+                granted.iter().any(|capability| match capability {
+                    ExtensionCapability::WebviewNetwork(capability) => capability.allows(host),
+                    _ => false,
+                })
+            })
+            .map(|host| format!("https://{host}"))
+            .collect()
+    }
+
     pub fn allow_remote_load(&self) -> bool {
         self.remote_load().is_some()
     }
@@ -424,7 +444,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use util::rel_path::rel_path_buf;
 
-    use crate::ProcessExecCapability;
+    use crate::{ProcessExecCapability, WebviewNetworkCapability};
 
     use super::*;
 
@@ -547,6 +567,43 @@ mod tests {
                 .is_ok()
         );
         assert!(manifest.allow_exec("docker", &["ps"]).is_err()); // wrong first arg
+    }
+
+    #[test]
+    fn test_webview_origins() {
+        let manifest: ExtensionManifest = toml::from_str(indoc::indoc! {r#"
+            id = "test-manifest"
+            name = "Test Manifest"
+            version = "0.0.1"
+            schema_version = 1
+
+            [[capabilities]]
+            kind = "webview:network"
+            host = "cdn.example.com"
+
+            [[capabilities]]
+            kind = "webview:network"
+            host = "api.example.com"
+
+            [[capabilities]]
+            kind = "webview:network"
+            host = "*"
+        "#})
+        .expect("manifest should parse");
+        let any =
+            ExtensionCapability::WebviewNetwork(WebviewNetworkCapability { host: "*".into() });
+        assert_eq!(
+            manifest.webview_origins(&[any]),
+            ["https://cdn.example.com", "https://api.example.com"]
+        );
+        let one = ExtensionCapability::WebviewNetwork(WebviewNetworkCapability {
+            host: "api.example.com".into(),
+        });
+        assert_eq!(
+            manifest.webview_origins(&[one]),
+            ["https://api.example.com"]
+        );
+        assert!(manifest.webview_origins(&[]).is_empty());
     }
 
     #[test]

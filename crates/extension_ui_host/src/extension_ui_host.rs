@@ -12,11 +12,13 @@ use command_palette_hooks::{CommandPaletteExtraCommands, ExtraCommand};
 use extension::{
     Extension, ExtensionHostProxy, ExtensionManifest, ExtensionUiProxy, WebviewRequest,
 };
+use extension_host::ExtensionSettings;
 use futures::{FutureExt as _, future::BoxFuture};
 use gpui::{Action, App, AppContext as _, Entity, Global, TaskExt as _, WeakEntity};
 use i18n::t;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use settings::Settings as _;
 use ui::IconName;
 use util::ResultExt as _;
 use workspace::{MultiWorkspace, SaveIntent, Toast, Workspace, notifications::NotificationId};
@@ -108,8 +110,18 @@ impl ExtensionCalls for Arc<dyn Extension> {
 }
 
 struct LoadedExtension {
-    name: String,
+    manifest: Arc<ExtensionManifest>,
     calls: Arc<dyn ExtensionCalls>,
+}
+
+/// The origins an extension's pages may load from, besides its own files.
+fn allowed_origins(extension_id: &str, cx: &App) -> Vec<String> {
+    let Some(extension) = cx.global::<ExtensionUi>().extensions.get(extension_id) else {
+        return Vec::new();
+    };
+    extension
+        .manifest
+        .webview_origins(&ExtensionSettings::get_global(cx).granted_capabilities)
 }
 
 #[derive(Default)]
@@ -160,7 +172,7 @@ fn run_command(action: RunCommand, cx: &mut gpui::Context<Workspace>) {
         .global::<ExtensionUi>()
         .extensions
         .get(action.extension.as_str())
-        .map(|extension| (extension.name.clone(), extension.calls.clone()));
+        .map(|extension| (extension.manifest.name.clone(), extension.calls.clone()));
     let Some((name, extension)) = extension else {
         show_error(
             t!(
@@ -242,7 +254,7 @@ fn close_view(view: &Entity<BrowserView>, cx: &mut App) {
     }
 }
 
-fn register(manifest: &ExtensionManifest, calls: Arc<dyn ExtensionCalls>, cx: &mut App) {
+fn register(manifest: Arc<ExtensionManifest>, calls: Arc<dyn ExtensionCalls>, cx: &mut App) {
     let commands = manifest.commands.iter().map(|(id, command)| ExtraCommand {
         name: format!("{}: {}", manifest.name, command.title).into(),
         action: Box::new(RunCommand {
@@ -251,7 +263,7 @@ fn register(manifest: &ExtensionManifest, calls: Arc<dyn ExtensionCalls>, cx: &m
             args: None,
         }),
     });
-    let declarations = panels::declarations(manifest);
+    let declarations = panels::declarations(&manifest);
     let commands = commands
         .chain(declarations.iter().map(|panel| {
             ExtraCommand {
@@ -273,20 +285,15 @@ fn register(manifest: &ExtensionManifest, calls: Arc<dyn ExtensionCalls>, cx: &m
     let ui = cx.global_mut::<ExtensionUi>();
     ui.panels.retain(|panel| panel.extension != manifest.id);
     ui.panels.extend(declarations);
-    ui.extensions.insert(
-        manifest.id.clone(),
-        LoadedExtension {
-            name: manifest.name.clone(),
-            calls,
-        },
-    );
+    ui.extensions
+        .insert(manifest.id.clone(), LoadedExtension { manifest, calls });
 }
 
 struct UiProxy;
 
 impl ExtensionUiProxy for UiProxy {
     fn register_extension_ui(&self, extension: Arc<dyn Extension>, cx: &mut App) {
-        register(&extension.manifest(), Arc::new(extension), cx);
+        register(extension.manifest(), Arc::new(extension), cx);
     }
 
     fn unregister_extension_ui(&self, extension_id: Arc<str>, cx: &mut App) {
@@ -353,7 +360,7 @@ impl ExtensionUiProxy for UiProxy {
             entry: request.entry.unwrap_or_else(|| "index.html".into()),
             enable_scripts: request.enable_scripts,
             embedded_files: &[],
-            allowed_origins: Vec::new(),
+            allowed_origins: allowed_origins(&extension_id, cx),
             retain_when_hidden: request.retain_when_hidden,
         };
         let ui = cx.global_mut::<ExtensionUi>();
@@ -528,8 +535,8 @@ mod tests {
         ) -> Result<Box<dyn BrowserEngine>> {
             let mut log = self.0.lock();
             log.calls.push(format!(
-                "webview {} {} scripts={}",
-                options.owner, options.entry, options.enable_scripts
+                "webview {} {} scripts={} origins={:?}",
+                options.owner, options.entry, options.enable_scripts, options.allowed_origins
             ));
             log.events = Some(channels.events);
             Ok(Box::new(FakeEngine(self.0.clone())))
@@ -612,6 +619,10 @@ mod tests {
             dock = "left"
             entry = "notes.html"
             icon = "file_text"
+
+            [[capabilities]]
+            kind = "webview:network"
+            host = "cdn.example.com"
             "#,
         )
         .unwrap();
@@ -623,7 +634,13 @@ mod tests {
             })
         };
         assert!(!panel_enabled(cx));
-        cx.update(|_, cx| register(&manifest, Arc::new(FakeCalls(extension_log.clone())), cx));
+        cx.update(|_, cx| {
+            register(
+                Arc::new(manifest.clone()),
+                Arc::new(FakeCalls(extension_log.clone())),
+                cx,
+            )
+        });
         assert!(panel_enabled(cx));
         let commands = cx.update(|_, cx| CommandPaletteExtraCommands::commands(cx));
         assert_eq!(commands.len(), 1);
@@ -650,7 +667,7 @@ mod tests {
         assert_eq!(
             take(&engine_log),
             [
-                "webview test notes.html scripts=true",
+                r#"webview test notes.html scripts=true origins=["https://cdn.example.com"]"#,
                 "navigate cheetah-webview://test/notes.html",
             ]
         );
@@ -695,7 +712,13 @@ mod tests {
             "#,
         )
         .unwrap();
-        cx.update(|_, cx| register(&manifest, Arc::new(FakeCalls(extension_log.clone())), cx));
+        cx.update(|_, cx| {
+            register(
+                Arc::new(manifest.clone()),
+                Arc::new(FakeCalls(extension_log.clone())),
+                cx,
+            )
+        });
         let commands = cx.update(|_, cx| CommandPaletteExtraCommands::commands(cx));
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].0.as_ref(), "Test: Say Hello");
@@ -725,7 +748,7 @@ mod tests {
         assert_eq!(
             take(&engine_log),
             [
-                "webview test index.html scripts=true",
+                "webview test index.html scripts=true origins=[]",
                 "navigate cheetah-webview://test/index.html",
             ]
         );

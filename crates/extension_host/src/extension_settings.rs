@@ -1,6 +1,7 @@
 use collections::HashMap;
 use extension::{
-    DownloadFileCapability, ExtensionCapability, NpmInstallPackageCapability, ProcessExecCapability,
+    DownloadFileCapability, ExtensionCapability, NpmInstallPackageCapability,
+    ProcessExecCapability, WebviewNetworkCapability,
 };
 use settings::{RegisterSetting, Settings};
 use std::sync::Arc;
@@ -61,6 +62,9 @@ impl Settings for ExtensionSettings {
                         ExtensionCapability::NpmInstallPackage(NpmInstallPackageCapability {
                             package,
                         })
+                    }
+                    settings::ExtensionCapabilityContent::WebviewNetwork { host } => {
+                        ExtensionCapability::WebviewNetwork(WebviewNetworkCapability { host })
                     }
                 })
                 .collect(),

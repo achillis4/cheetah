@@ -289,7 +289,7 @@ impl<S: Side> ExtensionPanel<S> {
             entry: declaration.entry.clone(),
             enable_scripts: declaration.enable_scripts,
             embedded_files: &[],
-            allowed_origins: Vec::new(),
+            allowed_origins: crate::allowed_origins(&declaration.extension, cx),
             retain_when_hidden: true,
         };
         let ui = cx.global_mut::<ExtensionUi>();

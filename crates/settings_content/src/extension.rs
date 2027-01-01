@@ -56,4 +56,10 @@ pub enum ExtensionCapabilityContent {
     NpmInstallPackage {
         package: String,
     },
+    #[serde(rename = "webview:network")]
+    WebviewNetwork {
+        /// A host extensions' web view pages may load from, when the extension lists it too,
+        /// or `*` for any host an extension lists.
+        host: String,
+    },
 }

@@ -1,4 +1,5 @@
 {
+  "A host extensions' web view pages may load from, when the extension lists it too,\nor `*` for any host an extension lists.": "扩展的 Web 视图页面可以从中加载内容的主机（扩展也需列出该主机），或用 `*` 表示扩展列出的任何主机。",
   "Give agents tools that open and use pages in Cheetah's built-in browser, as tabs in the\nchat's window. Needs `browser.enabled`.\n\nDefault: true": "为智能体提供在 Cheetah 内置浏览器中打开并使用网页的工具，网页以标签页形式显示在对话所在的窗口中。需要 `browser.enabled`。\n\n默认值：true",
   "Let agents run their own JavaScript in the pages they open, which can do anything the\npage can.\n\nDefault: false": "允许智能体在其打开的页面中运行自己的 JavaScript，这些脚本可以执行页面能做的任何操作。\n\n默认值：false",
   "No pages.": "不重新加载任何页面。",

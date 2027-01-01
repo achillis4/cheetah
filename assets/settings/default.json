@@ -2068,6 +2068,7 @@
     { "kind": "process:exec", "command": "*", "args": ["**"] },
     { "kind": "download_file", "host": "*", "path": ["**"] },
     { "kind": "npm:install", "package": "*" },
+    { "kind": "webview:network", "host": "*" },
   ],
   // Controls how completions are processed for this language.
   "completions": {
