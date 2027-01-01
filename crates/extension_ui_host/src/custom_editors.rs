@@ -25,6 +25,7 @@ use workspace::{
 };
 
 use crate::{ExtensionCalls, ExtensionUi, OpenWebview, WebviewKind, watch};
+use extension_host::ExtensionSettings;
 
 /// How long a custom editor's file must stay unchanged before the extension hears of a
 /// change, so that typing in another editor doesn't call it on every key.
@@ -95,13 +96,59 @@ pub(crate) fn declarations(manifest: &ExtensionManifest) -> Vec<Arc<CustomEditor
         .collect()
 }
 
-/// The custom editor that opens `path` unless the user picks another, if any.
+/// Whether `pattern` matches `path`: its file name when the pattern has no `/`, otherwise its
+/// path in the project folder.
+fn pattern_matches(pattern: &str, path: &RelPath) -> bool {
+    let Ok(glob) = Glob::new(pattern) else {
+        return false;
+    };
+    let glob = glob.compile_matcher();
+    if pattern.contains('/') {
+        glob.is_match(path.as_unix_str())
+    } else {
+        path.file_name().is_some_and(|name| glob.is_match(name))
+    }
+}
+
+/// The custom editor that opens `path` unless the user picks another, if any: the one
+/// `custom_editor_associations` names for it, or else the first `default` editor whose
+/// patterns match.
 pub(crate) fn default_editor(path: &RelPath, cx: &App) -> Option<Arc<CustomEditorDeclaration>> {
-    cx.try_global::<ExtensionUi>()?
-        .custom_editors
+    let editors = &cx.try_global::<ExtensionUi>()?.custom_editors;
+    let associated = ExtensionSettings::get_global(cx)
+        .custom_editor_associations
+        .iter()
+        .filter(|(pattern, _)| pattern_matches(pattern, path))
+        .max_by_key(|(pattern, _)| pattern.len())
+        .map(|(_, view_type)| view_type.as_str());
+    match associated {
+        Some("default") => return None,
+        Some(view_type) => {
+            if let Some(editor) = editors
+                .iter()
+                .find(|editor| *editor.view_type == *view_type)
+            {
+                return Some(editor.clone());
+            }
+        }
+        None => {}
+    }
+    editors
         .iter()
         .find(|editor| editor.priority == CustomEditorPriority::Default && editor.matches(path))
         .cloned()
+}
+
+/// Every custom editor that can open `path`, for Reopen With.
+pub(crate) fn editors_for(path: &RelPath, cx: &App) -> Vec<Arc<CustomEditorDeclaration>> {
+    let Some(ui) = cx.try_global::<ExtensionUi>() else {
+        return Vec::new();
+    };
+    ui.custom_editors
+        .iter()
+        .filter(|editor| editor.matches(path))
+        .cloned()
+        .collect()
 }
 
 /// The file a custom editor shows.
@@ -366,6 +413,10 @@ impl CustomEditor {
 
     fn buffer(&self, cx: &App) -> Option<Entity<Buffer>> {
         self.document.read(cx).buffer.clone()
+    }
+
+    pub(crate) fn view_type(&self, cx: &App) -> Arc<str> {
+        self.document.read(cx).editor.view_type.clone()
     }
 }
 

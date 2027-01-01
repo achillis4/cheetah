@@ -34,6 +34,13 @@ pub struct ExtensionSettingsContent {
     pub suggest_extensions: Option<bool>,
     /// The capabilities granted to extensions.
     pub granted_extension_capabilities: Option<Vec<ExtensionCapabilityContent>>,
+    /// Which editor opens files, by glob: the view type of an extension's custom editor, or
+    /// `default` for the text editor. A glob without `/` matches the file name; one with `/`
+    /// matches the path in the project folder. When several match, the longest wins.
+    ///
+    /// Default: {}
+    #[serde(default)]
+    pub custom_editor_associations: HashMap<String, String>,
 }
 
 /// A capability for an extension.

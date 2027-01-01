@@ -3,6 +3,7 @@
 
 mod custom_editors;
 mod panels;
+mod reopen_with;
 
 use std::{path::Path, sync::Arc};
 
@@ -40,6 +41,15 @@ pub struct RunCommand {
     pub args: Option<serde_json::Value>,
 }
 
+gpui::actions!(
+    extension_ui,
+    [
+        /// Opens the active file in the text editor or in one of the extensions' custom
+        /// editors that can open it.
+        ReopenWith,
+    ]
+);
+
 /// Shows a panel that an extension declares.
 #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = extension_ui)]
@@ -57,6 +67,9 @@ pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, window, cx| {
         workspace.register_action(|_, action: &RunCommand, _, cx| {
             run_command(action.clone(), cx);
+        });
+        workspace.register_action(|workspace, _: &ReopenWith, window, cx| {
+            reopen_with::toggle(workspace, window, cx);
         });
         workspace.register_action(|workspace, action: &ShowPanel, window, cx| {
             let extension: Arc<str> = action.extension.as_str().into();
@@ -598,7 +611,7 @@ mod tests {
         ScriptWorld, WebviewBootstrap,
     };
     use futures::channel::{mpsc, oneshot};
-    use gpui::{Bounds, Pixels, TestAppContext, VisualTestContext, Window};
+    use gpui::{BorrowAppContext as _, Bounds, Pixels, TestAppContext, VisualTestContext, Window};
     use parking_lot::Mutex;
     use project::{FakeFs, Project};
     use util::{path, rel_path::rel_path};
@@ -748,6 +761,7 @@ mod tests {
             serde_json::json!({
                 "notes": { "a.shout": "quiet words" },
                 "b.txt": "plain text",
+                "pic.bin": "\u{1}\u{2}\u{3}",
             }),
         )
         .await;
@@ -898,6 +912,178 @@ mod tests {
         assert_eq!(take(&extension_log), ["closed 1 shout"]);
         let text_item = open("notes/a.shout", cx).await.unwrap();
         assert!(text_item.downcast::<editor::Editor>().is_some());
+    }
+
+    #[gpui::test]
+    async fn test_reopen_with_and_associations(cx: &mut TestAppContext) {
+        let (_engine_log, extension_log, workspace, mut cx) = setup(cx).await;
+        let cx = &mut cx;
+        let manifest: ExtensionManifest = toml::from_str(
+            r#"
+            id = "test"
+            name = "Test"
+            version = "0.1.0"
+            schema_version = 1
+
+            [custom_editors.shout]
+            title = "Shouting Editor"
+            file_patterns = ["*.shout"]
+
+            [custom_editors.upper]
+            title = "Upper Case"
+            file_patterns = ["*.txt"]
+            priority = "option"
+
+            [custom_editors.hex]
+            title = "Hex"
+            file_patterns = ["*.bin"]
+            priority = "option"
+            binary = true
+            "#,
+        )
+        .unwrap();
+        cx.update(|_, cx| {
+            register(
+                Arc::new(manifest),
+                Arc::new(FakeCalls(extension_log.clone())),
+                cx,
+            )
+        });
+        let worktree_id = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .project()
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .unwrap()
+                .read(cx)
+                .id()
+        });
+        let open = |path: &'static str, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_path((worktree_id, rel_path(path)), None, true, window, cx)
+            })
+        };
+        let associate = |associations: &[(&str, &str)], cx: &mut VisualTestContext| {
+            let associations = associations
+                .iter()
+                .map(|(pattern, view_type)| (pattern.to_string(), view_type.to_string()))
+                .collect();
+            cx.update(|_, cx| {
+                cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.extension.custom_editor_associations = associations;
+                    })
+                })
+            });
+        };
+        let find = |path: &'static str, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_pane()
+                    .read(cx)
+                    .items()
+                    .filter(|item| {
+                        item.project_path(cx).is_some_and(|project_path| {
+                            project_path.path.as_ref() == rel_path(path)
+                        })
+                    })
+                    .map(|item| item.boxed_clone())
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        // A `default` association opens the text editor; one naming an `option` editor opens
+        // that editor; the longest matching glob wins.
+        associate(&[("*.shout", "default")], cx);
+        let item = open("notes/a.shout", cx).await.unwrap();
+        assert!(item.downcast::<editor::Editor>().is_some());
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        pane.update_in(cx, |pane, window, cx| {
+            pane.close_item_by_id(item.item_id(), workspace::SaveIntent::Skip, window, cx)
+        })
+        .await
+        .unwrap();
+        associate(&[("*.txt", "default"), ("b.txt", "upper")], cx);
+        let item = open("b.txt", cx).await.unwrap();
+        let custom = item
+            .downcast::<custom_editors::CustomEditor>()
+            .expect("the association should pick the custom editor");
+        assert_eq!(
+            cx.update(|_, cx| custom.read(cx).view_type(cx)),
+            "upper".into()
+        );
+
+        // Reopening in the text editor replaces the tab.
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                reopen_with::reopen(
+                    workspace,
+                    pane.clone(),
+                    (worktree_id, rel_path("b.txt")).into(),
+                    reopen_with::Choice::Text,
+                    item.item_id(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let items = find("b.txt", cx);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].downcast::<editor::Editor>().is_some());
+
+        // A binary editor reads the file's bytes.
+        let bin = open("pic.bin", cx).await.unwrap();
+        assert!(bin.downcast::<editor::Editor>().is_some());
+        let hex = cx.update(|_, cx| {
+            custom_editors::editors_for(rel_path("pic.bin"), cx)
+                .into_iter()
+                .find(|editor| &*editor.view_type == "hex")
+                .unwrap()
+        });
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                reopen_with::reopen(
+                    workspace,
+                    pane.clone(),
+                    (worktree_id, rel_path("pic.bin")).into(),
+                    reopen_with::Choice::Custom(hex),
+                    bin.item_id(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let items = find("pic.bin", cx);
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0]
+                .downcast::<custom_editors::CustomEditor>()
+                .is_some()
+        );
+        let handle = cx.update(|_, cx| {
+            cx.global::<ExtensionUi>()
+                .webviews
+                .iter()
+                .find(|(_, webview)| webview.id == "hex")
+                .map(|(handle, _)| *handle)
+                .unwrap()
+        });
+        let bytes = cx
+            .cx
+            .update(|cx| UiProxy.document_bytes("test".into(), handle, cx))
+            .await
+            .unwrap();
+        assert_eq!(bytes, [1, 2, 3]);
+        let error = cx
+            .cx
+            .update(|cx| UiProxy.document_text("test".into(), handle, cx))
+            .unwrap_err();
+        assert!(error.to_string().contains("binary"), "{error}");
     }
 
     #[gpui::test]

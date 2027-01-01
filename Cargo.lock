@@ -3875,6 +3875,7 @@ dependencies = [
  "language",
  "log",
  "parking_lot",
+ "picker",
  "project",
  "schemars",
  "serde",
