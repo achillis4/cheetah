@@ -1,9 +1,12 @@
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use collections::HashMap;
 use serde::Deserialize;
 use util::ResultExt;
 
-use crate::{EnvVariableReplacer, TaskTemplate, TaskTemplates, VariableName};
+use crate::{
+    EnvVariableReplacer, TaskTemplate, TaskTemplates, VariableName,
+    problem_matcher::deserialize_problem_matchers,
+};
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -133,6 +136,17 @@ impl VsCodeTaskDefinition {
             }
             template.env = options.env;
         }
+        if let Some(problem_matcher) = self.other_attributes.get("problemMatcher") {
+            template.problem_matcher = deserialize_problem_matchers(problem_matcher)
+                .with_context(|| format!("problem matcher of the task `{}`", template.label))
+                .log_err()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|matcher| {
+                    matcher.with_directory_mapped(|directory| Some(replacer.replace(directory)))
+                })
+                .collect();
+        }
         Ok(Some(template))
     }
 }
@@ -178,7 +192,8 @@ mod tests {
     use std::collections::HashMap;
 
     use crate::{
-        TaskTemplate, TaskTemplates, VsCodeTaskFile,
+        ProblemMatcherTemplate, TaskTemplate, TaskTemplates, VsCodeTaskFile,
+        problem_matcher::{CustomProblemMatcher, FileLocation},
         vscode_format::{Command, VsCodeTaskDefinition},
     };
 
@@ -393,6 +408,7 @@ mod tests {
             TaskTemplate {
                 label: "Without args".to_string(),
                 command: "cargo build --package rust-analyzer".to_string(),
+                problem_matcher: vec![ProblemMatcherTemplate::Named("$rustc".to_string())],
                 ..Default::default()
             },
             TaskTemplate {
@@ -481,12 +497,25 @@ mod tests {
             .iter()
             .zip(expected)
             .for_each(|(lhs, rhs)| compare_without_other_attributes(lhs.clone(), rhs));
+        let in_extension = |base: &str| {
+            vec![ProblemMatcherTemplate::Custom(Box::new(
+                CustomProblemMatcher {
+                    base: Some(base.to_string()),
+                    file_location: Some(FileLocation::Directory(
+                        "relative".to_string(),
+                        "${ZED_WORKTREE_ROOT}/editors/code/".to_string(),
+                    )),
+                    ..CustomProblemMatcher::default()
+                },
+            ))]
+        };
         let expected = vec![
             TaskTemplate {
                 label: "Build Extension in Background".to_string(),
                 command: "npm".to_string(),
                 args: vec!["run".to_string(), "watch".to_string()],
                 cwd: Some("$ZED_WORKTREE_ROOT/editors/code/".to_string()),
+                problem_matcher: in_extension("$tsc-watch"),
                 ..Default::default()
             },
             TaskTemplate {
@@ -494,16 +523,19 @@ mod tests {
                 command: "npm".to_string(),
                 args: vec!["run".to_string(), "build".to_string()],
                 cwd: Some("$ZED_WORKTREE_ROOT/editors/code/".to_string()),
+                problem_matcher: in_extension("$tsc"),
                 ..Default::default()
             },
             TaskTemplate {
                 label: "Build Server".to_string(),
                 command: "cargo build --package rust-analyzer".to_string(),
+                problem_matcher: vec![ProblemMatcherTemplate::Named("$rustc".to_string())],
                 ..Default::default()
             },
             TaskTemplate {
                 label: "Build Server (Release)".to_string(),
                 command: "cargo build --release --package rust-analyzer".to_string(),
+                problem_matcher: vec![ProblemMatcherTemplate::Named("$rustc".to_string())],
                 ..Default::default()
             },
             TaskTemplate {
@@ -511,6 +543,7 @@ mod tests {
                 command: "npm".to_string(),
                 args: vec!["run".to_string(), "pretest".to_string()],
                 cwd: Some("$ZED_WORKTREE_ROOT/editors/code/".to_string()),
+                problem_matcher: in_extension("$tsc"),
                 ..Default::default()
             },
         ];

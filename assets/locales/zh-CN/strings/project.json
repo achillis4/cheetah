@@ -1,4 +1,5 @@
 {
+  "Can't look for problems in the output of {task}: {error}": "无法在 {task} 的输出中查找问题：{error}",
   "Code Lens": "CodeLens",
   "Document color": "文档颜色",
   "Document links": "文档链接",

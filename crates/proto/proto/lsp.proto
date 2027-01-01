@@ -2,6 +2,7 @@ syntax = "proto3";
 package zed.messages;
 
 import "buffer.proto";
+import "worktree.proto";
 
 message GetDefinition {
   uint64 project_id = 1;
@@ -1169,6 +1170,23 @@ message LspDiagnostic {
     Information = 3;
     Hint = 4;
   }
+}
+
+message SetTaskProblems {
+  uint64 project_id = 1;
+  string owner = 2;
+  bool only_closed_files = 3;
+  repeated TaskProblem problems = 4;
+}
+
+message TaskProblem {
+  ProjectPath path = 1;
+  PointUtf16 start = 2;
+  PointUtf16 end = 3;
+  LspDiagnostic.Severity severity = 4;
+  optional string code = 5;
+  optional string source = 6;
+  string message = 7;
 }
 
 message GetDocumentDiagnostics {

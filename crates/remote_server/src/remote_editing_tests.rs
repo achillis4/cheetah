@@ -41,7 +41,10 @@ use project::{
     CompletionSource, LanguageServerLogType, ProgressToken, Project, ProjectPath,
     buffer_store::BufferStoreEvent,
     image_store,
-    lsp_store::log_store::{LanguageServerKind, LanguageServerLogKey, LogStore},
+    lsp_store::{
+        TaskProblem,
+        log_store::{LanguageServerKind, LanguageServerLogKey, LogStore},
+    },
     search::{SearchQuery, SearchResult},
 };
 use remote::{ConnectionState, RemoteClient, RemoteClientEvent};
@@ -4908,6 +4911,76 @@ async fn test_remote_apply_code_action_skips_unadvertised_command(
         .await
         .expect("Unadvertised command must not be forwarded to executeCommand");
     assert_eq!(transaction.0.len(), 0);
+}
+
+#[gpui::test]
+async fn test_remote_task_problems(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                "lib.rs": "fn one() -> usize { 1 }\nfn two() {}",
+            },
+        }),
+    )
+    .await;
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let worktree_id = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap()
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+    cx.run_until_parked();
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("lib.rs")), cx)
+        })
+        .await
+        .unwrap();
+
+    let show = |problems: Vec<TaskProblem>, cx: &mut TestAppContext| {
+        project.update(cx, |project, cx| {
+            project.lsp_store().update(cx, |lsp_store, cx| {
+                lsp_store.set_task_problems("rustc", problems, false, cx)
+            })
+        })
+    };
+    show(
+        vec![TaskProblem {
+            path: (worktree_id, rel_path("lib.rs")).into(),
+            range: PointUtf16::new(1, 3)..PointUtf16::new(1, 6),
+            severity: lsp::DiagnosticSeverity::WARNING,
+            code: Some("dead_code".to_string()),
+            source: Some("rustc".to_string()),
+            message: "never used".to_string(),
+        }],
+        cx,
+    )
+    .await
+    .unwrap();
+    cx.run_until_parked();
+
+    let warnings = |cx: &mut TestAppContext| {
+        let summary = project.read_with(cx, |project, cx| project.diagnostic_summary(true, cx));
+        assert_eq!(summary.error_count, 0);
+        let in_buffer = buffer.read_with(cx, |buffer, _| {
+            buffer
+                .snapshot()
+                .diagnostics_in_range::<_, usize>(0..buffer.len(), false)
+                .map(|entry| (entry.range, entry.diagnostic.message.as_str().to_string()))
+                .collect::<Vec<_>>()
+        });
+        (summary.warning_count, in_buffer)
+    };
+    assert_eq!(warnings(cx), (1, vec![(27..30, "never used".to_string())]));
+
+    show(Vec::new(), cx).await.unwrap();
+    cx.run_until_parked();
+    assert_eq!(warnings(cx), (0, Vec::new()));
 }
 
 #[gpui::test]

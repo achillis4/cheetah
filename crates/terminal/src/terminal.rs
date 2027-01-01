@@ -3242,6 +3242,7 @@ impl Terminal {
             // After the task summary is output once, no more text is appended to the terminal.
             unsafe { append_text_to_term(&mut self.term.lock(), &lines_to_show) };
         }
+        cx.emit(Event::Wakeup);
 
         match hide {
             HideStrategy::Never => {}

@@ -9,8 +9,10 @@ use util::serde::default_true;
 use util::{ResultExt, truncate_and_remove_front};
 
 use crate::{
-    AttachRequest, ResolvedTask, RevealTarget, Shell, SpawnInTerminal, TaskContext, TaskId,
-    VariableName, ZED_VARIABLE_NAME_PREFIX, serde_helpers::non_empty_string_vec,
+    AttachRequest, ProblemMatcherTemplate, ResolvedTask, RevealTarget, Shell, SpawnInTerminal,
+    TaskContext, TaskId, VariableName, ZED_VARIABLE_NAME_PREFIX,
+    problem_matcher::{OneOrMany, deserialize_problem_matchers},
+    serde_helpers::non_empty_string_vec,
 };
 
 /// A template definition of a Zed task to run.
@@ -78,6 +80,16 @@ pub struct TaskTemplate {
     /// Hooks that this task runs when emitted.
     #[serde(default)]
     pub hooks: HashSet<TaskHook>,
+    /// How to find errors and warnings in the output, to show them in the Problems list:
+    /// the name of a built-in matcher, such as `$rustc`, `$gcc`, `$tsc`, `$eslint-stylish` or `$go`,
+    /// a matcher in the format of VS Code's `problemMatcher`, or a list of these.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_problem_matchers",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    #[schemars(with = "OneOrMany")]
+    pub problem_matcher: Vec<ProblemMatcherTemplate>,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Clone, Debug)]
@@ -240,6 +252,21 @@ impl TaskTemplate {
             &mut substituted_variables,
         )?;
 
+        let problem_matchers = self
+            .problem_matcher
+            .iter()
+            .map(|matcher| {
+                matcher.clone().with_directory_mapped(|directory| {
+                    substitute_all_template_variables_in_str(
+                        directory,
+                        &task_variables,
+                        &variable_names,
+                        &mut substituted_variables,
+                    )
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+
         let task_hash = to_hex_hash(self)
             .context("hashing task template")
             .log_err()?;
@@ -299,6 +326,7 @@ impl TaskTemplate {
                 show_command: self.show_command,
                 show_rerun: true,
                 save: self.save,
+                problem_matchers,
             },
         })
     }
@@ -524,6 +552,57 @@ mod tests {
     use super::*;
 
     const TEST_ID_BASE: &str = "test_base";
+
+    #[test]
+    fn test_problem_matchers() {
+        let resolve = |json: serde_json::Value| {
+            let template: TaskTemplate = serde_json::from_value(json).unwrap();
+            let task_context = TaskContext {
+                task_variables: TaskVariables::from_iter([(
+                    VariableName::WorktreeRoot,
+                    "/demo".to_string(),
+                )]),
+                ..TaskContext::default()
+            };
+            template
+                .resolve_task(TEST_ID_BASE, &task_context)
+                .unwrap()
+                .resolved
+                .problem_matchers
+        };
+        let named = |name: &str| ProblemMatcherTemplate::Named(name.to_string());
+
+        let task = |problem_matcher: serde_json::Value| {
+            serde_json::json!({
+                "label": "build",
+                "command": "make",
+                "problem_matcher": problem_matcher,
+            })
+        };
+        assert_eq!(resolve(task("$gcc".into())), [named("$gcc")]);
+        assert_eq!(
+            resolve(task(serde_json::json!(["$gcc", "$tsc"]))),
+            [named("$gcc"), named("$tsc")]
+        );
+        assert_eq!(
+            resolve(serde_json::json!({ "label": "build", "command": "make" })),
+            []
+        );
+        let in_directory = |directory: &str| {
+            task(serde_json::json!({
+                "base": "$gcc",
+                "file_location": ["relative", directory],
+            }))
+        };
+        for (directory, expected) in [
+            ("${ZED_WORKTREE_ROOT}/app", "/demo/app"),
+            ("${cwd}/app", "./app"),
+        ] {
+            let matchers = resolve(in_directory(directory));
+            let matcher = crate::ProblemMatcher::new(&matchers[0]).unwrap();
+            assert_eq!(matcher.directory.as_deref(), Some(expected));
+        }
+    }
 
     #[test]
     fn test_resolving_templates_with_blank_command_and_label() {

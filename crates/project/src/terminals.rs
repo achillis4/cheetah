@@ -3,6 +3,7 @@ use collections::HashMap;
 use gpui::{App, AppContext as _, Context, Entity, Task, WeakEntity};
 
 use futures::{FutureExt, future::Shared};
+use i18n::t;
 use itertools::Itertools as _;
 use language::LanguageName;
 use remote::{Interactive, RemoteClient};
@@ -14,7 +15,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use task::{Shell, ShellBuilder, ShellKind, SpawnInTerminal};
+use task::{ProblemMatcher, Shell, ShellBuilder, ShellKind, SpawnInTerminal};
 use terminal::{
     Terminal, TerminalBuilder, TerminalMode, insert_zed_terminal_env,
     terminal_settings::TerminalSettings,
@@ -23,7 +24,7 @@ use util::{
     command::new_std_command, get_default_system_shell, get_system_shell, maybe, rel_path::RelPath,
 };
 
-use crate::{Project, ProjectPath};
+use crate::{Event, Project, ProjectPath};
 
 pub struct Terminals {
     pub(crate) local_handles: Vec<WeakEntity<terminal::Terminal>>,
@@ -68,6 +69,22 @@ impl Project {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Terminal>>> {
         let is_via_remote = self.remote_client.is_some();
+        let mut problem_matchers = Vec::new();
+        for matcher in &spawn_task.problem_matchers {
+            match ProblemMatcher::new(matcher) {
+                Ok(matcher) => problem_matchers.push(matcher),
+                Err(error) => cx.emit(Event::Toast {
+                    notification_id: "problem-matcher".into(),
+                    message: t!(
+                        "Can't look for problems in the output of {task}: {error}",
+                        task = spawn_task.label,
+                        error = format!("{error:#}")
+                    )
+                    .to_string(),
+                    link: None,
+                }),
+            }
+        }
 
         let path: Option<Arc<Path>> = if let Some(cwd) = &spawn_task.cwd {
             if is_via_remote {
@@ -96,6 +113,7 @@ impl Project {
         let terminal_mode = TerminalMode::task(spawn_task.clone());
 
         let local_path = if is_via_remote { None } else { path.clone() };
+        let task_directory = path.clone();
         let remote_client = self.remote_client.clone();
         let shell = match &remote_client {
             Some(remote_client) => remote_client
@@ -276,6 +294,15 @@ impl Project {
                     }
                 })
                 .detach();
+
+                if !problem_matchers.is_empty() {
+                    this.collect_task_problems(
+                        &terminal_handle,
+                        problem_matchers,
+                        task_directory,
+                        cx,
+                    );
+                }
 
                 terminal_handle
             })

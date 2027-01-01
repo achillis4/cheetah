@@ -1384,6 +1384,7 @@ impl RunningState {
             show_command: false,
             show_rerun: false,
             save: task::SaveStrategy::default(),
+            problem_matchers: Vec::new(),
         };
 
         let workspace = self.workspace.clone();

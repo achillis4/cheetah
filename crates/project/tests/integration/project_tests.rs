@@ -10173,6 +10173,149 @@ async fn test_rename_that_also_renames_file(cx: &mut gpui::TestAppContext) {
     });
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn test_problems_of_tasks(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let dir = TempTree::new(json!({
+        "app": {
+            "src": {
+                "main.c": "int main() {\n    return y;\n}\n",
+                "other.c": "int other;\n",
+            },
+        },
+        "lib.py": "a\nb\n",
+    }));
+    let project = Project::test(Arc::new(RealFs::new(None, cx.executor())), [dir.path()], cx).await;
+    cx.executor().run_until_parked();
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let _subscription = cx.update(|cx| {
+        cx.subscribe(&project, {
+            let messages = messages.clone();
+            move |_, event, _| {
+                if let Event::Toast { message, .. } = event {
+                    messages.lock().push(message.clone());
+                }
+            }
+        })
+    });
+
+    let run = |output: &str, matchers: &[&str], cx: &mut gpui::TestAppContext| {
+        let task = task::SpawnInTerminal {
+            label: "build".to_string(),
+            command: Some("printf".to_string()),
+            args: vec![output.to_string()],
+            cwd: Some(dir.path().join("app").join("src")),
+            problem_matchers: matchers
+                .iter()
+                .map(|name| task::ProblemMatcherTemplate::Named(name.to_string()))
+                .collect(),
+            ..task::SpawnInTerminal::default()
+        };
+        project.update(cx, |project, cx| project.create_terminal_task(task, cx))
+    };
+    let problems = |cx: &mut gpui::TestAppContext| {
+        project.read_with(cx, |project, cx| {
+            let mut problems = project
+                .diagnostic_summaries(true, cx)
+                .map(|(path, _, summary)| {
+                    (
+                        path.path.as_unix_str().to_string(),
+                        summary.error_count,
+                        summary.warning_count,
+                    )
+                })
+                .collect::<Vec<_>>();
+            problems.sort();
+            problems
+        })
+    };
+
+    // The output comes from a real process, but it is looked at on the clock of the test.
+    let wait_for = async |files: usize, errors: usize, cx: &mut gpui::TestAppContext| {
+        for _ in 0..200 {
+            smol::unblock(|| std::thread::sleep(Duration::from_millis(20))).await;
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.executor().run_until_parked();
+            let problems = problems(cx);
+            if problems.len() == files
+                && problems.iter().map(|(_, errors, _)| errors).sum::<usize>() == errors
+            {
+                return;
+            }
+        }
+        panic!("{:?}", problems(cx));
+    };
+
+    // The names are relative to the task's directory, to one above it, or to nothing.
+    let _terminal = run(
+        &format!(
+            "main.c:2:12: error: y undeclared\nsrc/other.c:1:5: warning: unused\n{}:2: error: bad\n/elsewhere/a.c:1:1: error: no\n",
+            dir.path().join("lib.py").display(),
+        ),
+        &["$gcc", "$nothing"],
+        cx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        messages.lock().as_slice(),
+        ["Can't look for problems in the output of build: unknown problem matcher \"$nothing\""]
+    );
+    wait_for(3, 2, cx).await;
+    assert_eq!(
+        problems(cx),
+        [
+            ("app/src/main.c".to_string(), 1, 0),
+            ("app/src/other.c".to_string(), 0, 1),
+            ("lib.py".to_string(), 1, 0),
+        ]
+    );
+
+    let worktree_id = project.read_with(cx, |project, cx| {
+        project.worktrees(cx).next().unwrap().read(cx).id()
+    });
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_buffer((worktree_id, rel_path("app/src/main.c")), cx)
+        })
+        .await
+        .unwrap();
+    let in_buffer = |cx: &mut gpui::TestAppContext| {
+        buffer.read_with(cx, |buffer, _| {
+            buffer
+                .snapshot()
+                .diagnostics_in_range::<_, Point>(0..buffer.len(), false)
+                .map(|entry| {
+                    (
+                        entry.range.start,
+                        entry.diagnostic.source.clone().unwrap(),
+                        entry.diagnostic.message.as_str().to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(
+        in_buffer(cx),
+        [(
+            Point::new(1, 11),
+            "gcc".to_string(),
+            "y undeclared".to_string()
+        )]
+    );
+
+    // A second run replaces what the first one found.
+    let _terminal = run("other.c:1:1: error: new\n", &["$gcc"], cx)
+        .await
+        .unwrap();
+    wait_for(1, 1, cx).await;
+    assert_eq!(problems(cx), [("app/src/other.c".to_string(), 1, 0)]);
+    assert_eq!(in_buffer(cx), []);
+}
+
 #[gpui::test]
 async fn test_preview_rename_changes_nothing(cx: &mut gpui::TestAppContext) {
     init_test(cx);
