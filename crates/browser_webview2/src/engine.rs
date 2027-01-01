@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use browser::{
     BrowserEngine, BrowserEvent, BrowserInput, EngineChannels, PageStorage, ScriptResult,
-    ScriptWorld,
+    ScriptWorld, SnapshotResult,
 };
 use futures::channel::{mpsc, oneshot};
 use gpui::{
@@ -14,13 +14,14 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use webview2_com::{
-    AcceleratorKeyPressedEventHandler, ContentLoadingEventHandler,
-    CreateCoreWebView2CompositionControllerCompletedHandler,
+    AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    CallDevToolsProtocolMethodCompletedHandler, ClearBrowsingDataCompletedHandler,
+    ContentLoadingEventHandler, CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
-    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler,
-    HistoryChangedEventHandler, Microsoft::Web::WebView2::Win32::*,
-    NavigationCompletedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler,
-    SourceChangedEventHandler, take_pwstr,
+    DocumentTitleChangedEventHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
+    Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
+    NavigationStartingEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+    take_pwstr,
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
@@ -143,6 +144,9 @@ struct Page {
     /// What to do once the controller exists.
     pending_url: Option<String>,
     pending_focus: bool,
+    settings: PageSettings,
+    /// The engine's own user agent, restored when emulation ends.
+    default_user_agent: Option<String>,
     pressed_buttons: COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS,
 }
 
@@ -175,6 +179,8 @@ impl WebView2Engine {
             pending_url: None,
             pending_focus: false,
             pressed_buttons: COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE,
+            settings: PageSettings::default(),
+            default_user_agent: None,
         }));
         let weak_page = Rc::downgrade(&page);
         environment.with(Box::new(move |environment| {
@@ -358,16 +364,34 @@ fn attach(
     page_rc.borrow().visual.commit()?;
     add_event_handlers(&controller, page, events)?;
 
-    let (bounds, visible, url, focus) = {
+    let default_user_agent = unsafe {
+        let settings: ICoreWebView2Settings2 = controller.webview.Settings()?.cast()?;
+        read_string(|value| settings.UserAgent(value))?
+    };
+    let (bounds, visible, url, focus, settings) = {
         let mut page = page_rc.borrow_mut();
         page.controller = Some(controller.clone());
+        page.default_user_agent = Some(default_user_agent.clone());
         (
             page.bounds,
             page.visible,
             page.pending_url.take(),
             std::mem::take(&mut page.pending_focus),
+            page.settings.clone(),
         )
     };
+    if let Some(zoom) = settings.zoom {
+        apply_zoom(&controller, zoom)?;
+    }
+    if let Some(user_agent) = &settings.user_agent {
+        apply_user_agent(&controller, user_agent.as_deref(), &default_user_agent)?;
+    }
+    if let Some(dark) = settings.dark_mode {
+        apply_dark_mode(&controller, dark)?;
+    }
+    for script in &settings.startup_scripts {
+        apply_startup_script(&controller, script)?;
+    }
     unsafe {
         if let Some(bounds) = bounds {
             controller.controller.SetBounds(rect(bounds))?;
@@ -611,6 +635,114 @@ fn goes_to_app(key: u32, control: bool, alt: bool) -> bool {
     !editing
 }
 
+/// What was asked of the page, applied again once WebView2 has created it.
+#[derive(Clone, Default)]
+struct PageSettings {
+    zoom: Option<f32>,
+    /// `Some(None)` goes back to the engine's own user agent.
+    user_agent: Option<Option<String>>,
+    dark_mode: Option<Option<bool>>,
+    startup_scripts: Vec<String>,
+}
+
+fn apply_zoom(controller: &Controller, zoom: f32) -> windows_core::Result<()> {
+    unsafe { controller.controller.SetZoomFactor(zoom as f64) }
+}
+
+fn apply_user_agent(
+    controller: &Controller,
+    user_agent: Option<&str>,
+    default_user_agent: &str,
+) -> windows_core::Result<()> {
+    let user_agent = HSTRING::from(user_agent.unwrap_or(default_user_agent));
+    unsafe {
+        let settings: ICoreWebView2Settings2 = controller.webview.Settings()?.cast()?;
+        settings.SetUserAgent(PCWSTR(user_agent.as_ptr()))
+    }
+}
+
+fn apply_dark_mode(controller: &Controller, dark: Option<bool>) -> windows_core::Result<()> {
+    let scheme = match dark {
+        None => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+        Some(true) => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+        Some(false) => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+    };
+    unsafe {
+        let webview: ICoreWebView2_13 = controller.webview.cast()?;
+        webview.Profile()?.SetPreferredColorScheme(scheme)
+    }
+}
+
+fn apply_startup_script(controller: &Controller, script: &str) -> windows_core::Result<()> {
+    // WebView2 runs these in every frame; Cheetah's are for the main frame only.
+    let script = HSTRING::from(format!("if (window === window.top) {{\n{script}\n}}"));
+    let handler =
+        AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|result, _| {
+            result.log_webview2_error("adding a startup script");
+            Ok(())
+        }));
+    unsafe {
+        controller
+            .webview
+            .AddScriptToExecuteOnDocumentCreated(PCWSTR(script.as_ptr()), &handler)
+    }
+}
+
+/// Calls a Chrome DevTools Protocol method of the page, answering `done` with its result.
+fn call_devtools(
+    webview: &ICoreWebView2,
+    method: &str,
+    parameters: serde_json::Value,
+    done: impl FnOnce(Result<serde_json::Value>) + 'static,
+) {
+    let method_name = HSTRING::from(method);
+    let parameters = HSTRING::from(parameters.to_string());
+    let handler =
+        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, json| {
+            done(
+                status
+                    .map_err(anyhow::Error::from)
+                    .and_then(|()| serde_json::from_str(&json).map_err(anyhow::Error::from)),
+            );
+            Ok(())
+        }));
+    // When the call fails, `done` is dropped with the handler and its receiver is canceled.
+    unsafe {
+        webview.CallDevToolsProtocolMethod(
+            PCWSTR(method_name.as_ptr()),
+            PCWSTR(parameters.as_ptr()),
+            &handler,
+        )
+    }
+    .log_webview2_error(method);
+}
+
+/// What `Runtime.evaluate` answered: the script's value, or what it threw.
+fn script_value(response: serde_json::Value) -> Result<serde_json::Value> {
+    if let Some(details) = response.get("exceptionDetails") {
+        let message = details
+            .pointer("/exception/description")
+            .or_else(|| details.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("the script failed");
+        anyhow::bail!("{message}");
+    }
+    Ok(response
+        .pointer("/result/value")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null))
+}
+
+/// The PNG in what `Page.captureScreenshot` answered.
+fn screenshot_png(response: serde_json::Value) -> Result<Vec<u8>> {
+    use base64::Engine as _;
+    let data = response
+        .get("data")
+        .and_then(serde_json::Value::as_str)
+        .context("WebView2 sent no screenshot")?;
+    Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
+}
+
 fn read_string(
     read: impl FnOnce(*mut PWSTR) -> windows_core::Result<()>,
 ) -> windows_core::Result<String> {
@@ -839,21 +971,160 @@ impl BrowserEngine for WebView2Engine {
             done.send(Err(anyhow!("the page hasn't started yet"))).ok();
             return result;
         };
-        // WebView2 has no isolated world, so every script runs among the page's own.
-        let script = HSTRING::from(script);
-        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |status, json| {
-            let value = status
-                .map_err(anyhow::Error::from)
-                .and_then(|()| serde_json::from_str(&json).map_err(anyhow::Error::from));
-            done.send(value).ok();
+        // WebView2 has no isolated world of its own, so every script runs among the page's.
+        let expression = format!("(async () => {{\n{script}\n}})()");
+        call_devtools(
+            &controller.webview,
+            "Runtime.evaluate",
+            serde_json::json!({
+                "expression": expression,
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            move |response| {
+                done.send(response.and_then(script_value)).ok();
+            },
+        );
+        result
+    }
+
+    fn snapshot(&mut self, area: Option<Bounds<f32>>) -> SnapshotResult {
+        let (done, result) = oneshot::channel();
+        let Some(controller) = self.controller() else {
+            done.send(Err(anyhow!("the page hasn't started yet"))).ok();
+            return result;
+        };
+        let Some(area) = area else {
+            call_devtools(
+                &controller.webview,
+                "Page.captureScreenshot",
+                serde_json::json!({ "format": "png" }),
+                move |response| {
+                    done.send(response.and_then(screenshot_png)).ok();
+                },
+            );
+            return result;
+        };
+        // The clip is in page coordinates, the area in the viewport's.
+        let webview = controller.webview.clone();
+        call_devtools(
+            &controller.webview,
+            "Page.getLayoutMetrics",
+            serde_json::json!({}),
+            move |metrics| {
+                let metrics = match metrics {
+                    Ok(metrics) => metrics,
+                    Err(error) => {
+                        done.send(Err(error)).ok();
+                        return;
+                    }
+                };
+                let offset = |name: &str| {
+                    metrics
+                        .pointer(&format!("/cssVisualViewport/{name}"))
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0)
+                };
+                call_devtools(
+                    &webview,
+                    "Page.captureScreenshot",
+                    serde_json::json!({
+                        "format": "png",
+                        "clip": {
+                            "x": offset("pageX") + area.origin.x as f64,
+                            "y": offset("pageY") + area.origin.y as f64,
+                            "width": area.size.width,
+                            "height": area.size.height,
+                            "scale": 1,
+                        },
+                    }),
+                    move |response| {
+                        done.send(response.and_then(screenshot_png)).ok();
+                    },
+                );
+            },
+        );
+        result
+    }
+
+    fn reload_from_origin(&mut self) {
+        let Some(controller) = self.controller() else {
+            return;
+        };
+        call_devtools(
+            &controller.webview,
+            "Page.reload",
+            serde_json::json!({ "ignoreCache": true }),
+            |response| {
+                if let Err(error) = response {
+                    log::error!("WebView2, reloading from the server: {error:#}");
+                }
+            },
+        );
+    }
+
+    fn set_zoom(&mut self, zoom: f32) {
+        self.page.borrow_mut().settings.zoom = Some(zoom);
+        if let Some(controller) = self.controller() {
+            apply_zoom(&controller, zoom).log_webview2_error("zooming");
+        }
+    }
+
+    fn set_user_agent(&mut self, user_agent: Option<&str>) {
+        let default_user_agent = {
+            let mut page = self.page.borrow_mut();
+            page.settings.user_agent = Some(user_agent.map(str::to_string));
+            page.default_user_agent.clone()
+        };
+        if let (Some(controller), Some(default_user_agent)) =
+            (self.controller(), default_user_agent)
+        {
+            apply_user_agent(&controller, user_agent, &default_user_agent)
+                .log_webview2_error("setting the user agent");
+        }
+    }
+
+    fn can_emulate_devices(&self) -> bool {
+        true
+    }
+
+    fn set_dark_mode(&mut self, dark: Option<bool>) {
+        self.page.borrow_mut().settings.dark_mode = Some(dark);
+        if let Some(controller) = self.controller() {
+            apply_dark_mode(&controller, dark).log_webview2_error("setting the color scheme");
+        }
+    }
+
+    fn add_startup_script(&mut self, script: &str) {
+        self.page
+            .borrow_mut()
+            .settings
+            .startup_scripts
+            .push(script.to_string());
+        if let Some(controller) = self.controller() {
+            apply_startup_script(&controller, script).log_webview2_error("adding a startup script");
+        }
+    }
+
+    fn clear_storage(&mut self) -> oneshot::Receiver<Result<()>> {
+        let (done, result) = oneshot::channel();
+        let Some(controller) = self.controller() else {
+            done.send(Err(anyhow!("the page hasn't started yet"))).ok();
+            return result;
+        };
+        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |status| {
+            done.send(status.map_err(anyhow::Error::from)).ok();
             Ok(())
         }));
-        unsafe {
+        let cleared = unsafe {
             controller
                 .webview
-                .ExecuteScript(PCWSTR(script.as_ptr()), &handler)
-        }
-        .log_webview2_error("running a script");
+                .cast::<ICoreWebView2_13>()
+                .and_then(|webview| webview.Profile())
+                .and_then(|profile| profile.cast::<ICoreWebView2Profile2>())
+                .and_then(|profile| profile.ClearBrowsingDataAll(&handler))
+        };
+        cleared.log_webview2_error("clearing storage");
         result
     }
 }
@@ -923,6 +1194,35 @@ mod tests {
         assert!(!goes_to_app(key('L'), false, false));
         assert!(!goes_to_app(key('Q'), true, true), "AltGr-Q types @");
         assert!(!goes_to_app(0x11, true, false), "Control alone");
+    }
+
+    #[test]
+    fn test_script_results_and_errors() {
+        let value = script_value(serde_json::json!({
+            "result": { "type": "object", "value": { "answer": 42 } }
+        }))
+        .unwrap();
+        assert_eq!(value, serde_json::json!({ "answer": 42 }));
+
+        let undefined = script_value(serde_json::json!({ "result": { "type": "undefined" } }));
+        assert_eq!(undefined.unwrap(), serde_json::Value::Null);
+
+        let error = script_value(serde_json::json!({
+            "result": { "type": "object" },
+            "exceptionDetails": {
+                "text": "Uncaught",
+                "exception": { "description": "Error: nope" }
+            }
+        }))
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Error: nope");
+    }
+
+    #[test]
+    fn test_screenshots_decode_from_base64() {
+        let png = screenshot_png(serde_json::json!({ "data": "iVBORw0KGgo=" })).unwrap();
+        assert_eq!(png, b"\x89PNG\r\n\x1a\n");
+        assert!(screenshot_png(serde_json::json!({})).is_err());
     }
 
     #[test]
