@@ -43,6 +43,7 @@ const HOST_BINARY: &str = "cheetah-chromium-host";
 const HOST_DIRECTORY: &str = "cheetah-chromium-host";
 
 const PROFILE_VARIABLE: &str = "CHEETAH_BROWSER_PROFILE";
+const CLEAR_ARGUMENT: &str = "--clear-data";
 const DOWNLOADS_VARIABLE: &str = "CHEETAH_BROWSER_DOWNLOADS";
 
 pub fn init(cx: &mut App) {
@@ -376,6 +377,10 @@ fn host_binary() -> Result<PathBuf> {
     ))
 }
 
+fn profile_directory() -> PathBuf {
+    paths::data_dir().join("browser")
+}
+
 fn downloads_directory() -> PathBuf {
     dirs::download_dir().unwrap_or_else(|| paths::home_dir().join("Downloads"))
 }
@@ -398,7 +403,7 @@ impl Host {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .env(PROFILE_VARIABLE, paths::data_dir().join("browser"))
+            .env(PROFILE_VARIABLE, profile_directory())
             .env(DOWNLOADS_VARIABLE, downloads_directory())
             .spawn()
             .with_context(|| format!("starting {}", binary.display()))?;
@@ -752,6 +757,27 @@ impl BrowserEngineProvider for ChromiumProvider {
         let engine = ChromiumEngine::new(self.host(cx)?, channels);
         engine.send(HostCommand::Create);
         Ok(Box::new(engine))
+    }
+
+    fn stops_to_clear_storage(&self) -> bool {
+        true
+    }
+
+    fn clear_storage(&self, cx: &mut App) -> Task<Result<()>> {
+        cx.background_spawn(async move {
+            // It waits for the host that is stopping to let go of the profile.
+            let output = smol::process::Command::new(host_binary()?)
+                .arg(CLEAR_ARGUMENT)
+                .env(PROFILE_VARIABLE, profile_directory())
+                .output()
+                .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            Ok(())
+        })
     }
 }
 

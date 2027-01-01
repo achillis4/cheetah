@@ -689,6 +689,41 @@ pub trait BrowserEngineProvider {
             ),
         }
     }
+    /// Whether `clear_storage` is used in place of [`BrowserEngine::clear_storage`].
+    fn stops_to_clear_storage(&self) -> bool {
+        false
+    }
+    /// Removes the cookies, caches and site data of all tabs. There is no engine until it is done.
+    fn clear_storage(&self, _cx: &mut App) -> Task<Result<()>> {
+        Task::ready(Ok(()))
+    }
+}
+
+/// How many times storage is being cleared right now, without any engine.
+#[derive(Default)]
+struct StorageClearing(usize);
+
+impl Global for StorageClearing {}
+
+impl StorageClearing {
+    fn is_running(cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .is_some_and(|clearing| clearing.0 > 0)
+    }
+}
+
+fn clear_storage_without_engines(
+    provider: Rc<dyn BrowserEngineProvider>,
+    cx: &mut App,
+) -> Task<Result<()>> {
+    cx.default_global::<StorageClearing>().0 += 1;
+    // By the time this runs, the tabs have given up their engines.
+    cx.spawn(async move |cx| {
+        let cleared = cx.update(|cx| provider.clear_storage(cx));
+        let result = cleared.await;
+        cx.update(|cx| cx.default_global::<StorageClearing>().0 -= 1);
+        result
+    })
 }
 
 /// Where a tab keeps its cookies, caches and site data.
@@ -1757,6 +1792,7 @@ impl BrowserView {
                     _ => {}
                 },
             ),
+            cx.observe_global_in::<StorageClearing>(window, Self::storage_clearing_changed),
             cx.observe_global::<SettingsStore>(Self::update_dark_mode),
             cx.observe_global::<SettingsStore>(Self::update_auto_reload),
             cx.observe_global::<SettingsStore>(Self::update_webview_theme),
@@ -1830,6 +1866,9 @@ impl BrowserView {
         cx: &mut Context<Self>,
     ) -> (Result<Box<dyn BrowserEngine>, SharedString>, EngineStreams) {
         let (channels, streams) = engine_channels();
+        if StorageClearing::is_running(cx) {
+            return (Err(t!("Clearing browsing data…")), streams);
+        }
         let engine = match cx.try_global::<GlobalEngineProvider>() {
             Some(provider) => {
                 let provider = provider.0.clone();
@@ -2654,15 +2693,30 @@ impl BrowserView {
         let Some(engine) = self.engine.as_mut() else {
             return;
         };
-        let cleared = engine.clear_storage();
+        let provider = cx
+            .try_global::<GlobalEngineProvider>()
+            .map(|provider| provider.0.clone())
+            .filter(|provider| provider.stops_to_clear_storage());
+        let reloads = provider.is_none();
+        let cleared = match provider {
+            Some(provider) => clear_storage_without_engines(provider, cx),
+            None => {
+                let cleared = engine.clear_storage();
+                cx.background_spawn(async move {
+                    cleared
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("the page closed")))
+                })
+            }
+        };
         cx.spawn_in(window, async move |this, cx| {
-            let result = cleared
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("the page closed")));
+            let result = cleared.await;
             this.update_in(cx, |this, window, cx| {
                 let message = match result {
                     Ok(()) => {
-                        this.reload(&Reload, window, cx);
+                        if reloads {
+                            this.reload(&Reload, window, cx);
+                        }
                         t!("Cleared the cookies, caches and site data this tab's storage held.")
                     }
                     Err(error) => t!(
@@ -2674,6 +2728,23 @@ impl BrowserView {
             })
         })
         .detach_and_log_err(cx);
+    }
+
+    fn storage_clearing_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if StorageClearing::is_running(cx) {
+            self.engine = None;
+            self.engine_error = Some(t!("Clearing browsing data…"));
+            if self.is_dev_tools {
+                cx.emit(BrowserViewEvent::Closed);
+            }
+        } else if !self.is_dev_tools && self.restart_stopped_engine(window, cx) {
+            self.crash = None;
+            self.load_error = None;
+            if self.deferred_url.is_none() && !self.url.is_empty() {
+                self.deferred_url = Some(self.url.to_string());
+            }
+        }
+        cx.notify();
     }
 
     fn hard_reload(&mut self, _: &HardReload, window: &mut Window, cx: &mut Context<Self>) {
@@ -4527,6 +4598,7 @@ mod tests {
         cannot_zoom: bool,
         /// Makes the engine leave finding to the pane's search bar, as WebKit does.
         cannot_find: bool,
+        stops_to_clear_storage: bool,
         tools_events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         requests: Option<mpsc::UnboundedSender<BrowserRequest>>,
@@ -4700,6 +4772,15 @@ mod tests {
             log.stopped = false;
             drop(log);
             Ok(Box::new(FakeEngine(self.0.clone())))
+        }
+
+        fn stops_to_clear_storage(&self) -> bool {
+            self.0.borrow().stops_to_clear_storage
+        }
+
+        fn clear_storage(&self, _: &mut App) -> Task<Result<()>> {
+            self.0.borrow_mut().calls.push("clear storage".into());
+            Task::ready(Ok(()))
         }
 
         fn create_private(
@@ -6478,6 +6559,38 @@ mod tests {
             chosen.try_recv().unwrap(),
             Some(Some(vec![PathBuf::from("/tmp/a.png")]))
         );
+    }
+
+    #[gpui::test]
+    async fn test_pages_load_again_once_storage_is_cleared(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        log.borrow_mut().stops_to_clear_storage = true;
+        for url in ["https://hidden.example/", "https://shown.example/"] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                open(workspace, Some(url.into()), window, cx);
+            });
+        }
+        cx.run_until_parked();
+        take_calls(&log);
+
+        cx.dispatch_action(ClearBrowsingData);
+        cx.run_until_parked();
+        let loads = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            let mut calls = take_calls(&log);
+            calls.retain(|call| call.starts_with("navigate") || call == "clear storage");
+            calls
+        };
+        assert_eq!(
+            loads(cx),
+            ["clear storage", "navigate https://shown.example/"]
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            let hidden = workspace.items_of_type::<BrowserView>(cx).next().unwrap();
+            workspace.activate_item(&hidden, true, true, window, cx);
+        });
+        assert_eq!(loads(cx), ["navigate https://hidden.example/"]);
     }
 
     #[gpui::test]

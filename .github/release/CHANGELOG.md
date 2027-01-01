@@ -21,6 +21,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Inspect web pages in the browser on Linux: `browser: toggle dev tools` (F12) or "Inspect" in the page's menu opens Chromium's developer tools beside the page.
 - Let pages in the browser on Linux use your camera, microphone and clipboard once you allow it.
 - Say why a page could not be opened in the browser on Linux too, and add the page to the favorites with `Ctrl+D` (`Cmd+D` on macOS).
+- Clear cookies, caches and site data with "Clear Browsing Data" in the browser on Linux too. Open pages are loaded again.
 - Open links from files, terminals and previews in Cheetah's own browser: set `browser.open_links` to `"local"` for pages on this computer, or to `"always"`.
 - Keep browser tabs when a workspace reopens, with history (`browser: show history`), favorites (the star in the address bar, `browser: show favorites`) and address bar suggestions from both.
 - Reload pages opened from files when a file in their folder changes (`browser.auto_reload`), hard reload, zoom, and find text in pages, on macOS.

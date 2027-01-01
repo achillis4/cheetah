@@ -319,6 +319,8 @@ fn send(tab: u64, event: &Event) {
 
 /// The directory for cookies, site data and the cache.
 const PROFILE_VARIABLE: &str = "CHEETAH_BROWSER_PROFILE";
+/// Removes what sites left in the profile, instead of showing pages.
+const CLEAR_ARGUMENT: &str = "--clear-data";
 const DOWNLOADS_VARIABLE: &str = "CHEETAH_BROWSER_DOWNLOADS";
 /// The temporary profile's directory.
 static CACHE_PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -2504,6 +2506,93 @@ fn open_profile(directory: &Path) -> Result<(PathBuf, File)> {
     Ok((directory.to_path_buf(), lock))
 }
 
+/// Chromium has commands to remove some of this, but none for its history, and only while a page is
+/// open.
+const SAVED_BY_PAGES: &[&str] = &[
+    "Cache",
+    "Code Cache",
+    "Cookies",
+    "Cookies-journal",
+    "DIPS",
+    "DIPS-shm",
+    "DIPS-wal",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "Favicons",
+    "Favicons-journal",
+    "File System",
+    "GPUCache",
+    "History",
+    "History-journal",
+    "IndexedDB",
+    "Local Storage",
+    "Network Action Predictor",
+    "Network Action Predictor-journal",
+    "Network Persistent State",
+    "Reporting and NEL",
+    "Reporting and NEL-journal",
+    "Segmentation Platform",
+    "Service Worker",
+    "Session Storage",
+    "Sessions",
+    "Shared Dictionary",
+    "Site Characteristics Database",
+    "Top Sites",
+    "Top Sites-journal",
+    "TransportSecurity",
+    "Trust Tokens",
+    "Trust Tokens-journal",
+    "Visited Links",
+    "WebStorage",
+    "blob_storage",
+    "databases",
+    "shared_proto_db",
+];
+
+fn clear_profile(directory: &Path) -> Result<()> {
+    let (_, _lock) = open_profile(directory).context("the browser's profile is in use")?;
+    let directory = directory.join("Default");
+    for name in SAVED_BY_PAGES {
+        let path = directory.join(name);
+        let removed = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match removed {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error).with_context(|| format!("removing {}", path.display()));
+            }
+            _ => {}
+        }
+    }
+    forget_site_settings(&directory.join("Preferences"))
+}
+
+fn forget_site_settings(preferences: &Path) -> Result<()> {
+    if !preferences.exists() {
+        return Ok(());
+    }
+    let mut contents: serde_json::Value = serde_json::from_slice(&std::fs::read(preferences)?)?;
+    let Some(saved) = contents
+        .pointer_mut("/profile/content_settings/exceptions")
+        .and_then(|saved| saved.as_object_mut())
+    else {
+        return Ok(());
+    };
+    saved.retain(|name, _| {
+        !matches!(
+            name.as_str(),
+            "client_hints" | "media_engagement" | "site_engagement"
+        )
+    });
+    // Chromium starts over without any settings if it finds half a file.
+    let replacement = preferences.with_extension("new");
+    std::fs::write(&replacement, serde_json::to_vec(&contents)?)?;
+    std::fs::rename(replacement, preferences)?;
+    Ok(())
+}
+
 /// Where hosts without a profile of their own keep temporary ones: the user's cache directory,
 /// which other users can't read.
 fn cache_directory() -> Result<PathBuf> {
@@ -2585,6 +2674,10 @@ fn check_sandbox() -> Result<()> {
 fn main() -> Result<()> {
     if std::env::args().any(|argument| argument == "--check-sandbox") {
         return check_sandbox();
+    }
+    if std::env::args().any(|argument| argument == CLEAR_ARGUMENT) {
+        let profile = std::env::var_os(PROFILE_VARIABLE).context("there is no profile")?;
+        return clear_profile(Path::new(&profile));
     }
     let result = run();
     if let Err(error) = &result {
@@ -2708,6 +2801,32 @@ mod tests {
         assert_eq!(path("LICENSE", &["LICENSE"]), "/d/LICENSE (1)");
         assert_eq!(path("../../etc/passwd", &[]), "/d/passwd");
         assert_eq!(path("", &[]), "/d/download");
+    }
+
+    #[test]
+    fn test_clear_profile() {
+        let profile = std::env::temp_dir().join(format!("cheetah-clear-{}", std::process::id()));
+        let data = profile.join("Default");
+        std::fs::create_dir_all(data.join("Local Storage/leveldb")).unwrap();
+        for name in ["Cookies", "History", "Bookmarks"] {
+            std::fs::write(data.join(name), name).unwrap();
+        }
+        let settings = |saved| serde_json::json!({ "profile": { "content_settings": { "exceptions": saved } } });
+        let preferences = data.join("Preferences");
+        let before = settings(serde_json::json!({ "site_engagement": {}, "sound": {} }));
+        std::fs::write(&preferences, before.to_string()).unwrap();
+
+        clear_profile(&profile).unwrap();
+        let mut left = std::fs::read_dir(&data)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(left, ["Bookmarks", "Preferences"]);
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&preferences).unwrap()).unwrap();
+        assert_eq!(after, settings(serde_json::json!({ "sound": {} })));
+        std::fs::remove_dir_all(&profile).unwrap();
     }
 
     #[test]
