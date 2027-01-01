@@ -524,7 +524,9 @@ mod tests {
         fn reload(&mut self) {}
         fn stop(&mut self) {}
         fn set_bounds(&mut self, _: Bounds<Pixels>, _: &mut Window) {}
-        fn set_visible(&mut self, _: bool) {}
+        fn set_visible(&mut self, visible: bool) {
+            self.0.lock().calls.push(format!("visible {visible}"));
+        }
         fn focus(&mut self, _: &mut Window) {}
         fn evaluate(&mut self, script: &str, _: ScriptWorld) -> ScriptResult {
             self.0.lock().calls.push(format!("evaluate {script}"));
@@ -694,6 +696,7 @@ mod tests {
             [
                 r#"webview test notes.html scripts=true origins=["https://cdn.example.com"]"#,
                 "navigate cheetah-webview://test/notes.html",
+                "visible true",
             ]
         );
         assert!(workspace.read_with(cx, |workspace, cx| workspace.left_dock().read(cx).is_open()));
@@ -707,6 +710,12 @@ mod tests {
             take(&extension_log),
             [format!(r#"message {handle} notes {{"n":1}}"#)]
         );
+
+        take(&engine_log);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_panel::<panels::ExtensionPanel<panels::Left>>(window, cx)
+        });
+        assert_eq!(take(&engine_log), ["visible false"]);
 
         cx.cx
             .update(|cx| UiProxy.close_webview("test".into(), handle, cx));
@@ -775,6 +784,7 @@ mod tests {
             [
                 "webview test index.html scripts=true origins=[]",
                 "navigate cheetah-webview://test/index.html",
+                "visible true",
             ]
         );
         let view = workspace

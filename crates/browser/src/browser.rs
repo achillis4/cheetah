@@ -1267,6 +1267,14 @@ impl BrowserView {
     }
 
     /// Closes a hidden web view's page after a while, if its owner doesn't keep it.
+    /// Hides the page of a view shown inside something other than a pane, such as a panel,
+    /// which must call this when it stops showing the view: only a tab's pane tells the view
+    /// itself.
+    pub fn hide_embedded(&mut self, cx: &mut Context<Self>) {
+        self.hide();
+        self.schedule_webview_release(cx);
+    }
+
     fn schedule_webview_release(&mut self, cx: &mut Context<Self>) {
         let Some(webview) = self.webview.as_mut() else {
             return;

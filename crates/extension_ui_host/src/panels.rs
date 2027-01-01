@@ -186,8 +186,7 @@ fn show<S: Side>(
         .ok_or_else(|| anyhow::anyhow!("the workspace has no extension panels"))?;
     workspace.open_panel::<ExtensionPanel<S>>(window, cx);
     panel.update(cx, |panel, cx| {
-        panel.selected = Some(key);
-        cx.notify();
+        panel.select(key, cx);
         panel
             .view(window, cx)
             .map(|(handle, _)| handle)
@@ -257,6 +256,26 @@ impl<S: Side> ExtensionPanel<S> {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn select(&mut self, key: PanelKey, cx: &mut Context<Self>) {
+        if let Some(active) = self.active_declaration(cx)
+            && (active.extension != key.0 || active.id != key.1)
+        {
+            self.hide_active(cx);
+        }
+        self.selected = Some(key);
+        cx.notify();
+    }
+
+    /// Hides the active panel's page, which its native view would otherwise keep showing.
+    fn hide_active(&self, cx: &mut Context<Self>) {
+        let Some(active) = self.active_declaration(cx) else {
+            return;
+        };
+        if let Some((_, view)) = self.views.get(&(active.extension, active.id)) {
+            view.update(cx, |view, cx| view.hide_embedded(cx));
+        }
     }
 
     fn active_declaration(&self, cx: &App) -> Option<PanelDeclaration> {
@@ -354,8 +373,7 @@ impl<S: Side> Render for ExtensionPanel<S> {
                         .style(ButtonStyle::Subtle)
                         .toggle_state(selected)
                         .on_click(cx.listener(move |panel, _, _, cx| {
-                            panel.selected = Some(key.clone());
-                            cx.notify();
+                            panel.select(key.clone(), cx);
                         }))
                 }))
         });
@@ -398,6 +416,12 @@ impl<S: Side> Panel for ExtensionPanel<S> {
     }
 
     fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if !active {
+            self.hide_active(cx);
+        }
+    }
 
     fn default_size(&self, _: &Window, _: &App) -> Pixels {
         px(360.)
