@@ -10,8 +10,8 @@ use browser::{
 };
 use futures::channel::{mpsc, oneshot};
 use gpui::{
-    Bounds, CursorStyle, DevicePixels, ForegroundExecutor, MouseButton, NativeViewVisual, Pixels,
-    Point, Window, point,
+    App, BackgroundExecutor, Bounds, CursorStyle, DevicePixels, ForegroundExecutor, MouseButton,
+    NativeViewVisual, Pixels, Point, Window, point,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use webview2_com::{
@@ -153,15 +153,17 @@ pub(crate) struct Host {
     pub visual: Box<dyn NativeViewVisual>,
     pub scale_factor: f32,
     pub executor: ForegroundExecutor,
+    pub background_executor: BackgroundExecutor,
 }
 
 impl Host {
-    pub(crate) fn for_window(window: &mut Window, executor: ForegroundExecutor) -> Result<Self> {
+    pub(crate) fn for_window(window: &mut Window, cx: &App) -> Result<Self> {
         Ok(Self {
             window: window_handle(window)?,
             visual: window.create_native_view_visual()?,
             scale_factor: window.scale_factor(),
-            executor,
+            executor: cx.foreground_executor().clone(),
+            background_executor: cx.background_executor().clone(),
         })
     }
 }
@@ -215,6 +217,7 @@ impl Page {
         scale_factor: f32,
         profile: Option<Profile>,
         executor: ForegroundExecutor,
+        background_executor: BackgroundExecutor,
     ) -> Rc<RefCell<Self>> {
         Rc::new(RefCell::new(Self {
             events: channels.events.clone(),
@@ -235,6 +238,7 @@ impl Page {
                 events: channels.events,
                 requests: channels.requests,
                 executor,
+                background_executor,
                 open_dialog: Rc::default(),
                 credentials_host: Rc::default(),
                 downloads: Rc::default(),
@@ -323,6 +327,7 @@ impl WebView2Engine {
             host.scale_factor,
             profile.clone(),
             host.executor,
+            host.background_executor,
         );
         let weak_page = Rc::downgrade(&page);
         environment.with(Box::new(move |environment| {
@@ -538,7 +543,16 @@ fn open_popup(
             .ok();
         return Ok(());
     }
-    let (environment, profile, window, visual, scale_factor, executor, requests) = {
+    let (
+        environment,
+        profile,
+        window,
+        visual,
+        scale_factor,
+        executor,
+        background_executor,
+        requests,
+    ) = {
         let page = page.borrow();
         let Some(environment) = page.environment.clone() else {
             return Ok(());
@@ -550,6 +564,7 @@ fn open_popup(
             page.visual.create_sibling()?,
             page.scale_factor,
             page.requests.executor.clone(),
+            page.requests.background_executor.clone(),
             page.requests.requests.clone(),
         )
     };
@@ -565,6 +580,7 @@ fn open_popup(
         scale_factor,
         profile.clone(),
         executor,
+        background_executor,
     );
     popup.borrow_mut().opener = Some(NewWindowRequest {
         arguments,
@@ -616,17 +632,16 @@ fn attach(
     page_rc.borrow().visual.commit()?;
     add_event_handlers(&controller, page, events)?;
     page_requests::add_request_handlers(&controller.webview, requests)?;
-    let (webview_options, environment) = {
+    let (webview_options, environment, requests) = {
         let page = page_rc.borrow();
-        (page.webview.clone(), page.environment.clone())
+        (
+            page.webview.clone(),
+            page.environment.clone(),
+            page.requests.clone(),
+        )
     };
     if let (Some(options), Some(environment)) = (webview_options, environment) {
-        webview::add_webview_handlers(
-            &controller.webview,
-            &environment,
-            options,
-            page_rc.borrow().events.clone(),
-        )?;
+        webview::add_webview_handlers(&controller.webview, &environment, options, &requests)?;
     }
     // A popup's page must be handed to its opener before it loads anything.
     let opener = page_rc.borrow_mut().opener.take();
@@ -1122,7 +1137,7 @@ pub(crate) fn describe_web_error(status: COREWEBVIEW2_WEB_ERROR_STATUS) -> Strin
     }
 }
 
-trait LogWebView2Error {
+pub(crate) trait LogWebView2Error {
     fn log_webview2_error(self, doing: &str);
 }
 

@@ -13,7 +13,7 @@ use browser::{
     ScriptDialogKind,
 };
 use futures::channel::{mpsc, oneshot};
-use gpui::ForegroundExecutor;
+use gpui::{BackgroundExecutor, ForegroundExecutor};
 use sha2::{Digest as _, Sha256};
 use webview2_com::{
     BasicAuthenticationRequestedEventHandler, BytesReceivedChangedEventHandler,
@@ -32,6 +32,7 @@ pub(crate) struct RequestContext {
     pub events: mpsc::UnboundedSender<BrowserEvent>,
     pub requests: mpsc::UnboundedSender<BrowserRequest>,
     pub executor: ForegroundExecutor,
+    pub background_executor: BackgroundExecutor,
     /// The script dialog the page waits on, answered by [`answer_dialog`].
     pub open_dialog: Rc<RefCell<Option<OpenDialog>>>,
     /// The host a user name and password were last given for, to tell a refusal from a first

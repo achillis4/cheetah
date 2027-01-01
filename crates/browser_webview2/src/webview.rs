@@ -4,8 +4,7 @@
 use std::rc::Rc;
 
 use anyhow::Result;
-use browser::{BrowserEvent, WEBVIEW_SCHEME, WebviewOptions, parse_message};
-use futures::channel::mpsc;
+use browser::{WEBVIEW_SCHEME, WebviewOptions, parse_message};
 use webview2_com::{
     CoreWebView2CustomSchemeRegistration, Microsoft::Web::WebView2::Win32::*,
     WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
@@ -13,7 +12,10 @@ use webview2_com::{
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows_core::{HSTRING, PCWSTR};
 
-use crate::engine::read_string;
+use crate::{
+    engine::{LogWebView2Error as _, read_string},
+    page_requests::RequestContext,
+};
 
 /// How the bridge script sends a string to Cheetah.
 pub(crate) const HOST_POST: &str = "message => window.chrome.webview.postMessage(message)";
@@ -34,8 +36,9 @@ pub(crate) fn add_webview_handlers(
     webview: &ICoreWebView2,
     environment: &ICoreWebView2Environment,
     options: Rc<WebviewOptions>,
-    events: mpsc::UnboundedSender<BrowserEvent>,
+    requests: &RequestContext,
 ) -> Result<()> {
+    let events = requests.events.clone();
     let mut token = 0i64;
     let filter = HSTRING::from(format!("{WEBVIEW_SCHEME}://*"));
     unsafe {
@@ -47,9 +50,10 @@ pub(crate) fn add_webview_handlers(
             &WebResourceRequestedEventHandler::create(Box::new({
                 let environment = environment.clone();
                 let options = options.clone();
+                let requests = requests.clone();
                 move |_, arguments| {
                     if let Some(arguments) = arguments
-                        && let Err(error) = serve(&environment, &options, &arguments)
+                        && let Err(error) = serve(&environment, &options, &requests, arguments)
                     {
                         log::error!("WebView2, serving a web view's file: {error}");
                     }
@@ -83,14 +87,46 @@ pub(crate) fn add_webview_handlers(
     Ok(())
 }
 
-unsafe fn serve(
+/// Answers a request for one of the web view's files. The file is read on a background thread,
+/// since a large one would otherwise stall the UI, and the request waits on a deferral meanwhile.
+fn serve(
+    environment: &ICoreWebView2Environment,
+    options: &Rc<WebviewOptions>,
+    requests: &RequestContext,
+    arguments: ICoreWebView2WebResourceRequestedEventArgs,
+) -> windows_core::Result<()> {
+    let url = unsafe { read_string(|value| arguments.Request()?.Uri(value)) }?;
+    let deferral = unsafe { arguments.GetDeferral() }?;
+    let read = requests.background_executor.spawn({
+        let options = WebviewOptions::clone(options);
+        let url = url.clone();
+        async move { options.read_file(&url) }
+    });
+    let environment = environment.clone();
+    let options = options.clone();
+    requests
+        .executor
+        .spawn(async move {
+            let file = read.await;
+            if let Err(error) = unsafe { respond(&environment, &options, &arguments, &url, file) } {
+                log::error!("WebView2, serving a web view's file: {error}");
+            }
+            // Completed even without a response, or the page would wait for it forever.
+            unsafe { deferral.Complete() }.log_webview2_error("answering a web view's request");
+        })
+        .detach();
+    Ok(())
+}
+
+unsafe fn respond(
     environment: &ICoreWebView2Environment,
     options: &WebviewOptions,
     arguments: &ICoreWebView2WebResourceRequestedEventArgs,
+    url: &str,
+    file: Result<(Vec<u8>, &'static str)>,
 ) -> windows_core::Result<()> {
     unsafe {
-        let url = read_string(|value| arguments.Request()?.Uri(value))?;
-        let (status, reason, body, headers) = match options.read_file(&url) {
+        let (status, reason, body, headers) = match file {
             Ok((contents, mime_type)) => (
                 200,
                 "OK",

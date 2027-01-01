@@ -120,6 +120,7 @@ impl TestWindow {
             visual: TestVisual::add(&self.device, &self.root),
             scale_factor: 1.,
             executor: cx.foreground_executor().clone(),
+            background_executor: cx.background_executor.clone(),
         }
     }
 }
@@ -440,6 +441,23 @@ fn test_webviews_serve_their_files_and_post_messages(cx: &mut TestAppContext) {
         BrowserEvent::WebviewMessage(json!({
             "hello": "cheetah-webview://builtin-test/index.html"
         }))
+    );
+
+    // Files are read off the UI thread, large ones included, and a missing one is refused.
+    let large_size = 32 << 20;
+    std::fs::write(folder.path().join("large.bin"), vec![b'x'; large_size])
+        .expect("the large file is written");
+    assert_eq!(
+        page.evaluate(
+            cx,
+            "const response = await fetch('large.bin'); \
+             return (await response.arrayBuffer()).byteLength"
+        ),
+        json!(large_size)
+    );
+    assert_eq!(
+        page.evaluate(cx, "return (await fetch('missing.txt')).status"),
+        json!(404)
     );
 
     // Pages elsewhere open in a browser tab instead.

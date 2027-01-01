@@ -52,7 +52,7 @@ impl BrowserEngineProvider for WebView2Provider {
     ) -> Result<Box<dyn BrowserEngine>> {
         #[cfg(target_os = "windows")]
         {
-            let host = engine::Host::for_window(window, cx.foreground_executor().clone())?;
+            let host = engine::Host::for_window(window, cx)?;
             Ok(Box::new(engine::WebView2Engine::new_webview(
                 channels,
                 &self.environment,
@@ -90,7 +90,7 @@ impl BrowserEngineProvider for WebView2Provider {
     ) -> Result<Box<dyn BrowserEngine>> {
         #[cfg(target_os = "windows")]
         {
-            let host = engine::Host::for_window(window, cx.foreground_executor().clone())?;
+            let host = engine::Host::for_window(window, cx)?;
             Ok(Box::new(engine::WebView2Engine::new(
                 channels,
                 &self.environment,
