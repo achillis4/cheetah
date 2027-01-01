@@ -2957,7 +2957,7 @@ impl BrowserView {
 
     /// Whether this is a tab the user browses in: not a web view or an agent's tab.
     pub fn is_browsing_tab(&self) -> bool {
-        self.webview.is_none() && self.agent.is_none()
+        self.webview.is_none() && self.agent.is_none() && self.file.is_none()
     }
 
     /// Whether the pages this tab visits go in the history: not in ephemeral storage.
@@ -2966,7 +2966,7 @@ impl BrowserView {
     }
 
     fn records_history(&self) -> bool {
-        self.keeps_history() && self.is_browsing_tab() && self.file.is_none()
+        self.keeps_history() && self.is_browsing_tab()
     }
 
     /// Lets the user drag a rectangle over the page. Answers with the rectangle in the page's
@@ -6925,6 +6925,9 @@ mod tests {
             })
         };
         assert_eq!(describe(cx), ("a b.pdf".into(), true, false));
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(tabs_picker::open_tabs(workspace, cx).is_empty());
+        });
 
         let wait = |cx: &mut VisualTestContext| {
             cx.run_until_parked();
