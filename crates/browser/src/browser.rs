@@ -4520,6 +4520,8 @@ mod tests {
         stopped: bool,
         /// Makes the engine leave zooming to the tab, as WebKit does.
         cannot_zoom: bool,
+        /// Makes the engine leave finding to the pane's search bar, as WebKit does.
+        cannot_find: bool,
         tools_events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         events: Option<mpsc::UnboundedSender<BrowserEvent>>,
         requests: Option<mpsc::UnboundedSender<BrowserRequest>>,
@@ -4619,7 +4621,7 @@ mod tests {
             self.0.borrow_mut().calls.push(format!("zoom {change:?}"));
         }
         fn can_find(&self) -> bool {
-            true
+            !self.0.borrow().cannot_find
         }
         fn find(&mut self, text: &str, from_match: bool, forward: bool) {
             self.0
@@ -6845,6 +6847,28 @@ mod tests {
         assert_eq!(next_zoom_level(0.25, false), 0.25);
         assert_eq!(next_zoom_level(5., true), 5.);
         assert_eq!(next_zoom_level(1.05, true), 1.1);
+    }
+
+    #[gpui::test]
+    async fn test_find_opens_the_pane_search_when_the_engine_cannot_find(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let deployed = Rc::new(RefCell::new(0));
+        cx.update(|_, cx| {
+            let deployed = deployed.clone();
+            cx.on_action(move |_: &wu_actions::buffer_search::Deploy, _| {
+                *deployed.borrow_mut() += 1;
+            });
+        });
+        log.borrow_mut().cannot_find = true;
+        let view = open_page("example.com", &workspace, cx);
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.focus_handle, cx);
+        });
+        cx.dispatch_action(Find);
+        cx.run_until_parked();
+        assert_eq!(*deployed.borrow(), 1);
+        view.read_with(cx, |view, _| assert!(view.find_bar.is_none()));
     }
 
     #[gpui::test]

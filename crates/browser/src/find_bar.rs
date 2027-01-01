@@ -15,10 +15,14 @@ pub(crate) struct FindBar {
 impl BrowserView {
     pub(crate) fn open_find_bar(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
         // Developer tools have their own search for these keys.
-        let can_find =
-            !self.is_dev_tools && self.engine.as_ref().is_some_and(|engine| engine.can_find());
-        if !can_find {
+        if self.is_dev_tools {
             cx.propagate();
+            return;
+        }
+        // Without the engine's own search, the pane's search bar finds with the find script.
+        // macOS reaches it through the Find menu item; other platforms have no menu bar.
+        if !self.engine.as_ref().is_some_and(|engine| engine.can_find()) {
+            window.dispatch_action(Box::new(wu_actions::buffer_search::Deploy::find()), cx);
             return;
         }
         let find_bar = self.find_bar.get_or_insert_with(|| {
