@@ -3499,14 +3499,15 @@ impl Workspace {
                 })
             })?;
             if let Some(still_open) = still_open {
-                return this
+                let is_prepared = this
                     .update_in(cx, |this, window, cx| {
                         this.save_all_internal(SaveIntent::Close, false, still_open, window, cx)
                     })?
-                    .await;
-            }
-            if !Self::prepare_tab_windows_to_close(&this, cx).await? {
-                return Ok(false);
+                    .await?;
+                if is_prepared && close_intent == CloseIntent::CloseWindow {
+                    this.update(cx, |this, cx| this.forget_tab_window(cx))?;
+                }
+                return Ok(is_prepared);
             }
 
             let (remaining_workspaces, closing_last_window_quits) = cx.update(|window, cx| {
@@ -3553,6 +3554,9 @@ impl Workspace {
                             .is_some()
                     })
                     .unwrap_or(false);
+            if !Self::prepare_tab_windows_to_close(&this, allow_hot_exit_serialization, cx).await? {
+                return Ok(false);
+            }
             let save_result = this
                 .update_in(cx, |this, window, cx| {
                     this.save_all_internal(
@@ -6405,9 +6409,6 @@ impl Workspace {
     }
 
     fn save_window_bounds(&self, window: &mut Window, cx: &mut App) -> Task<()> {
-        if self.is_tab_window() {
-            return Task::ready(());
-        }
         let Some(display) = window.display(cx) else {
             return Task::ready(());
         };
@@ -6417,6 +6418,7 @@ impl Workspace {
 
         let window_bounds = window.inner_window_bounds();
         let database_id = self.database_id;
+        let is_tab_window = self.is_tab_window();
         let db = WorkspaceDb::global(cx);
         let kvp = db::kvp::KeyValueStore::global(cx);
         let native_window_state = if database_id.is_some() {
@@ -6426,9 +6428,11 @@ impl Workspace {
         };
 
         cx.background_executor().spawn(async move {
-            persistence::write_default_window_bounds(&kvp, window_bounds, display_uuid)
-                .await
-                .log_err();
+            if !is_tab_window {
+                persistence::write_default_window_bounds(&kvp, window_bounds, display_uuid)
+                    .await
+                    .log_err();
+            }
             if let Some(database_id) = database_id {
                 db.set_window_open_status(
                     database_id,
@@ -6617,6 +6621,16 @@ impl Workspace {
             }
         }
 
+        if let Some(main_id) = self.main_window.as_ref().and_then(|main| main.workspace_id) {
+            let center_group = build_serialized_pane_group(&self.center.root, window, cx);
+            let db = WorkspaceDb::global(cx);
+            return cx.background_spawn(async move {
+                db.save_tab_window(database_id, main_id, center_group)
+                    .await
+                    .log_err();
+            });
+        }
+
         fn build_serialized_docks(
             this: &Workspace,
             window: &mut Window,
@@ -6712,7 +6726,7 @@ impl Workspace {
         let Some(id) = self.database_id() else {
             return;
         };
-        if !self.project.read(cx).is_local() {
+        if !self.project.read(cx).is_local() || self.is_tab_window() {
             return;
         }
         if let Some(manager) = HistoryManager::global(cx) {
@@ -6781,7 +6795,9 @@ impl Workspace {
                 workspace.persisted_recent_navigation_history = recent_navigation_history;
                 workspace.restoring_workspace = true;
             })?;
-            let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
+            let (project, is_tab_window) = workspace.read_with(cx, |workspace, _| {
+                (workspace.project().clone(), workspace.is_tab_window())
+            })?;
 
             let mut center_group = None;
             let mut center_items = None;
@@ -6859,25 +6875,31 @@ impl Workspace {
                 cx.notify();
             })?;
 
-            project
-                .update(cx, |project, cx| {
-                    project.bookmark_store().update(cx, |bookmark_store, cx| {
-                        bookmark_store.load_serialized_bookmarks(serialized_workspace.bookmarks, cx)
-                    })
-                })
-                .await
-                .log_err();
-
-            let _ = project
-                .update(cx, |project, cx| {
-                    project
-                        .breakpoint_store()
-                        .update(cx, |breakpoint_store, cx| {
-                            breakpoint_store
-                                .with_serialized_breakpoints(serialized_workspace.breakpoints, cx)
+            // These belong to the project, so they came with its main window.
+            if !is_tab_window {
+                project
+                    .update(cx, |project, cx| {
+                        project.bookmark_store().update(cx, |bookmark_store, cx| {
+                            bookmark_store
+                                .load_serialized_bookmarks(serialized_workspace.bookmarks, cx)
                         })
-                })
-                .await;
+                    })
+                    .await
+                    .log_err();
+
+                let _ = project
+                    .update(cx, |project, cx| {
+                        project
+                            .breakpoint_store()
+                            .update(cx, |breakpoint_store, cx| {
+                                breakpoint_store.with_serialized_breakpoints(
+                                    serialized_workspace.breakpoints,
+                                    cx,
+                                )
+                            })
+                    })
+                    .await;
+            }
 
             // Clean up all the items that have _not_ been loaded. Our ItemIds aren't stable. That means
             // after loading the items, we might have different items and in order to avoid
@@ -6909,6 +6931,8 @@ impl Workspace {
 
                     // Ensure that we mark the window as edited if we did load dirty items
                     workspace.update_window_edited(window, cx);
+
+                    workspace.restore_tab_windows(window, cx);
                 })
                 .ok();
 
@@ -8444,6 +8468,7 @@ impl Render for Workspace {
             .items_start()
             .text_color(colors.text)
             .overflow_hidden()
+            .child(tab_window::tab_drag_listener(&self.weak_self))
             // Expose the title bar as an ARIA toolbar so region navigation
             // (FocusNextPart) can reach the top bar's controls and assistive
             // technology announces it as a toolbar. The contained controls form
@@ -10122,7 +10147,9 @@ pub async fn restart_and_restore_workspaces(
                     .update(cx, |multi_workspace, _window, cx| {
                         multi_workspace
                             .workspaces()
-                            .filter_map(|workspace| workspace.read(cx).database_id())
+                            .map(|workspace| workspace.read(cx))
+                            .filter(|workspace| !workspace.is_tab_window())
+                            .filter_map(|workspace| workspace.database_id())
                             .collect::<Vec<_>>()
                     })
                     .ok()
@@ -11760,6 +11787,146 @@ mod tests {
         cx.run_until_parked();
         assert!(test.main_window.read_with(cx, |_, _| ()).is_ok());
         assert!(only.read_with(cx, |_, _| ()).is_ok());
+    }
+
+    #[gpui::test]
+    async fn test_drag_tabs_between_windows(cx: &mut TestAppContext) {
+        fn drag_last_tab(
+            window: WindowHandle<MultiWorkspace>,
+            to: Point<Pixels>,
+            cx: &mut TestAppContext,
+        ) {
+            let mut cx = VisualTestContext::from_window(window.into(), cx);
+            cx.run_until_parked();
+            let workspace = window
+                .read_with(&cx, |multi_workspace, _| {
+                    multi_workspace.workspace().clone()
+                })
+                .unwrap();
+            let last_tab = workspace.read_with(&cx, |workspace, cx| {
+                workspace.active_pane().read(cx).items_len() - 1
+            });
+            let selector: &'static str = ["TAB-0", "TAB-1"][last_tab];
+            let tab = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_mouse_down(tab, MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_mouse_move(
+                tab + point(px(20.), px(0.)),
+                MouseButton::Left,
+                gpui::Modifiers::default(),
+            );
+            cx.simulate_mouse_move(to, MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_mouse_up(to, MouseButton::Left, gpui::Modifiers::default());
+            cx.run_until_parked();
+        }
+
+        let test = TabWindowTest::new(cx).await;
+        test.add_item("a", false, cx);
+        test.add_item("bb", false, cx);
+        let windows = cx.windows();
+        drag_last_tab(test.main_window, point(px(5000.), px(50.)), cx);
+        assert_eq!(tab_names(&test.main, cx), ["a"]);
+        let tabs_window = cx
+            .windows()
+            .into_iter()
+            .find(|window| !windows.contains(window))
+            .and_then(|window| window.downcast::<MultiWorkspace>())
+            .expect("a new window");
+        let tabs = tabs_window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        assert_eq!(tab_names(&tabs, cx), ["bb"]);
+
+        // Above the middle of the main window
+        let origins = [test.main_window, tabs_window].map(|window| {
+            window
+                .update(cx, |_, window, _| (window.bounds(), window.viewport_size()))
+                .unwrap()
+        });
+        let target = origins[0].0.origin + point(origins[0].1.width / 2., origins[0].1.height / 2.)
+            - origins[1].0.origin;
+        drag_last_tab(tabs_window, target, cx);
+        assert_eq!(tab_names(&test.main, cx), ["bb", "a"]);
+        assert!(tabs_window.read_with(cx, |_, _| ()).is_err());
+    }
+
+    #[gpui::test]
+    async fn test_tab_windows_open_again_with_the_project(cx: &mut TestAppContext) {
+        let test = TabWindowTest::new(cx).await;
+        cx.update(register_serializable_item::<TestItem>);
+        let db = cx.update(|cx| WorkspaceDb::global(cx));
+        let id = db.next_id().await.unwrap();
+        test.main
+            .update(cx, |workspace, _| workspace.set_database_id(id));
+        let (project, app_state) = test
+            .main
+            .read_with(cx, |main, _| (main.project.clone(), main.app_state.clone()));
+        test.add_item("a", false, cx);
+        test.add_item("bb", false, cx);
+        let (_, kept) = test.open_tab_window(false, cx);
+        let (closed, _) = test.open_tab_window(true, cx);
+        kept.read_with(cx, |kept, _| assert!(kept.database_id().is_some()));
+        drop(kept);
+        cx.executor()
+            .advance_clock(SERIALIZATION_THROTTLE_TIME + Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(db.tab_windows(id).unwrap().len(), 2);
+        TabWindowTest::close(closed, cx);
+        assert_eq!(db.tab_windows(id).unwrap().len(), 1);
+
+        let TabWindowTest { main_window, main } = test;
+        drop(main);
+        TabWindowTest::close(main_window, cx);
+        assert!(cx.windows().is_empty());
+        assert_eq!(db.tab_windows(id).unwrap().len(), 1);
+
+        let main_window = cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| Workspace::new(Some(id), project, app_state, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        main_window
+            .update(cx, |multi_workspace, window, cx| {
+                let serialized = SerializedWorkspace {
+                    id,
+                    location: SerializedWorkspaceLocation::Local,
+                    paths: PathList::default(),
+                    identity_paths: None,
+                    center_group: SerializedPaneGroup::Pane(Default::default()),
+                    window_bounds: None,
+                    centered_layout: false,
+                    display: None,
+                    docks: DockStructure::default(),
+                    session_id: None,
+                    bookmarks: Default::default(),
+                    breakpoints: Default::default(),
+                    user_toolchains: Default::default(),
+                    window_id: None,
+                    recent_navigation_history: Vec::new(),
+                };
+                multi_workspace.workspace().update(cx, |_, cx| {
+                    Workspace::load_workspace(serialized, Vec::new(), window, cx)
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        // Test items take a second to load.
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        let tab_windows = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast::<MultiWorkspace>())
+            .filter(|window| *window != main_window)
+            .collect::<Vec<_>>();
+        assert_eq!(tab_windows.len(), 1);
+        tab_windows[0]
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                assert!(workspace.is_tab_window());
+                assert_eq!(workspace.items(cx).count(), 1);
+            })
+            .unwrap();
     }
 
     #[gpui::test]

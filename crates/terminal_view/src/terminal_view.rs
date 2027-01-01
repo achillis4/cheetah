@@ -1599,6 +1599,10 @@ impl Item for TerminalView {
             };
 
             if item.downcast::<TerminalView>().is_some() {
+                if tab.pane != this_pane && !tab.pane.read(cx).shares_window_with(active_pane) {
+                    return false;
+                }
+
                 let Some(split_direction) = active_pane.drag_split_direction() else {
                     return false;
                 };

@@ -4034,6 +4034,13 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if dragged_tab.pane != cx.entity()
+            && !dragged_tab.pane.read(cx).shares_window_with(self)
+        {
+            self.receive_tab_from_other_window(dragged_tab, ix, window, cx);
+            return;
+        }
+
         if is_pane_target
             && ix == self.active_item_index
             && let Some(active_item) = self.active_item()

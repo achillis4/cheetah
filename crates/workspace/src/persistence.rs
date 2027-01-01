@@ -1065,6 +1065,10 @@ impl Domain for WorkspaceDb {
         sql!(
             ALTER TABLE workspaces ADD COLUMN native_window_state BLOB;
         ),
+        sql!(
+            ALTER TABLE workspaces ADD COLUMN main_workspace_id INTEGER
+                REFERENCES workspaces(workspace_id) ON DELETE CASCADE;
+        ),
     ];
 
     // Allow recovering from bad migration that was initially shipped to nightly
@@ -1687,6 +1691,52 @@ impl WorkspaceDb {
         })
         .await
         .log_err();
+    }
+
+    /// Saves what a window for tabs shows. It has no paths, so that it isn't taken for a project.
+    pub(crate) async fn save_tab_window(
+        &self,
+        id: WorkspaceId,
+        main_workspace_id: WorkspaceId,
+        center_group: SerializedPaneGroup,
+    ) -> Result<()> {
+        self.write(move |conn| {
+            conn.with_savepoint("save_tab_window", || {
+                conn.exec_bound(sql!(
+                    DELETE FROM pane_groups WHERE workspace_id = ?1;
+                    DELETE FROM panes WHERE workspace_id = ?1;
+                ))?(id)?;
+                let is_open = conn.select_row_bound::<_, WorkspaceId>(sql!(
+                    UPDATE workspaces SET main_workspace_id = ?2 WHERE workspace_id = ?1
+                    RETURNING workspace_id
+                ))?((id, main_workspace_id))?
+                .is_some();
+                if is_open {
+                    Self::save_pane_group(conn, id, &center_group, None)?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    pub(crate) fn tab_windows(
+        &self,
+        main_workspace_id: WorkspaceId,
+    ) -> Result<Vec<(WorkspaceId, Option<SerializedWindowBounds>, Option<Uuid>)>> {
+        self.select_bound(sql!(
+            SELECT
+                workspace_id,
+                window_state,
+                window_x,
+                window_y,
+                window_width,
+                window_height,
+                display
+            FROM workspaces
+            WHERE main_workspace_id = ?
+            ORDER BY workspace_id
+        ))?(main_workspace_id)
     }
 
     pub(crate) async fn get_or_create_remote_connection(
@@ -2325,7 +2375,10 @@ impl WorkspaceDb {
         Ok(workspaces)
     }
 
-    fn get_center_pane_group(&self, workspace_id: WorkspaceId) -> Result<SerializedPaneGroup> {
+    pub(crate) fn get_center_pane_group(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<SerializedPaneGroup> {
         Ok(self
             .get_pane_group(workspace_id, None)?
             .into_iter()
