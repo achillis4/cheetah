@@ -1531,6 +1531,12 @@ pub struct BrowserSettingsContent {
     ///
     /// Default: global
     pub data_storage: Option<BrowserDataStorage>,
+    /// How many visited pages the history keeps, for the History picker and the address
+    /// bar's suggestions; 0 keeps none. Tabs in ephemeral storage and agents' tabs are never
+    /// kept.
+    ///
+    /// Default: 10000
+    pub max_history_entries: Option<u32>,
 }
 
 /// Where browser tabs keep cookies, caches and site data.

@@ -15,6 +15,10 @@
     "name": "清除浏览数据",
     "description": "删除此标签页存储中的 Cookie、缓存和网站数据（共用该存储的标签页也会失去这些数据），并重新加载页面。"
   },
+  "browser::ClearHistory": {
+    "name": "清除历史记录",
+    "description": "忘记浏览器标签页访问过的所有页面。"
+  },
   "browser::EmulateDevice": {
     "name": "模拟设备",
     "description": "以手机或平板电脑的方式显示页面：使用其视口大小和其浏览器的用户代理。"
@@ -22,6 +26,10 @@
   "browser::ManageSitePermissions": {
     "name": "管理网站权限",
     "description": "列出你允许或阻止使用摄像头或麦克风的网站，以及你接受的不受信任证书，以便忘记它们。"
+  },
+  "browser::ShowHistory": {
+    "name": "显示历史记录",
+    "description": "列出浏览器标签页访问过的页面。按 Enter 在当前标签页中打开，按 Cmd-Enter 在新标签页中打开。"
   },
   "browser::ToggleAutoReload": {
     "name": "切换自动重新加载",

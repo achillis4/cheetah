@@ -2,6 +2,7 @@
   "A host extensions' web view pages may load from, when the extension lists it too,\nor `*` for any host an extension lists.": "扩展的 Web 视图页面可以从中加载内容的主机（扩展也需列出该主机），或用 `*` 表示扩展列出的任何主机。",
   "A store for each workspace, kept between runs.": "每个工作区一个存储，在多次运行之间保留。",
   "Give agents tools that open and use pages in Cheetah's built-in browser, as tabs in the\nchat's window. Needs `browser.enabled`.\n\nDefault: true": "为智能体提供在 Cheetah 内置浏览器中打开并使用网页的工具，网页以标签页形式显示在对话所在的窗口中。需要 `browser.enabled`。\n\n默认值：true",
+  "How many visited pages the history keeps, for the History picker and the address\nbar's suggestions; 0 keeps none. Tabs in ephemeral storage and agents' tabs are never\nkept.\n\nDefault: 10000": "历史记录保留多少个已访问页面，供历史记录选择器和地址栏建议使用；0 表示不保留。临时存储中的标签页和代理的标签页从不保留。\n\n默认值：10000",
   "Let agents run their own JavaScript in the pages they open, which can do anything the\npage can.\n\nDefault: false": "允许智能体在其打开的页面中运行自己的 JavaScript，这些脚本可以执行页面能做的任何操作。\n\n默认值：false",
   "No pages.": "不重新加载任何页面。",
   "One store for every workspace, kept between runs.": "所有工作区共用一个存储，在多次运行之间保留。",

@@ -12,6 +12,7 @@ mod downloads;
 #[cfg(target_os = "macos")]
 mod emulation;
 mod find_bar;
+mod history;
 pub mod native_view;
 mod page_dialog;
 mod page_menu;
@@ -111,6 +112,11 @@ actions!(
         AddElementToChat,
         /// Adds the console messages an agent's page has logged to the chat.
         AddConsoleLogsToChat,
+        /// Lists the pages browser tabs visited. Enter opens one in the active tab, and
+        /// Cmd-Enter in a new tab.
+        ShowHistory,
+        /// Forgets every page browser tabs visited.
+        ClearHistory,
         /// Shows the page as a phone or tablet would: at its viewport size and with its
         /// browser's user agent.
         EmulateDevice,
@@ -676,6 +682,7 @@ pub struct BrowserSettings {
     pub search_url: String,
     pub auto_reload: BrowserAutoReload,
     pub data_storage: BrowserDataStorage,
+    pub max_history_entries: u32,
 }
 
 const DEFAULT_SEARCH_URL: &str = "https://duckduckgo.com/?q={query}";
@@ -694,6 +701,7 @@ impl Settings for BrowserSettings {
                 .unwrap_or_else(|| DEFAULT_SEARCH_URL.to_string()),
             auto_reload: browser.auto_reload.unwrap_or_default(),
             data_storage: browser.data_storage.unwrap_or_default(),
+            max_history_entries: browser.max_history_entries.unwrap_or(10_000),
         }
     }
 }
@@ -809,6 +817,10 @@ pub fn init(cx: &mut App) {
                     open(workspace, None, window, cx);
                 }
             })
+            .register_action(|workspace, _: &ShowHistory, window, cx| {
+                history::toggle_modal(workspace, window, cx);
+            })
+            .register_action(|_, _: &ClearHistory, _, cx| history::clear(cx))
             .register_action(|workspace, _: &ManageSitePermissions, window, cx| {
                 site_permissions::toggle_modal(workspace, window, cx);
             })
@@ -1728,6 +1740,9 @@ impl BrowserView {
     fn handle_event(&mut self, event: BrowserEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             BrowserEvent::TitleChanged(title) => {
+                if self.records_history() {
+                    history::set_title(&self.url, &title, cx);
+                }
                 self.title = title.into();
                 cx.emit(BrowserViewEvent::TitleChanged);
             }
@@ -1737,6 +1752,10 @@ impl BrowserView {
                     self._favicon_task = Task::ready(());
                 }
                 self.show_url(url, window, cx);
+                if self.records_history() {
+                    // The title comes with its own event, once the page has one.
+                    history::record_visit(&self.url, "", cx);
+                }
                 self.update_auto_reload(cx);
             }
             BrowserEvent::LoadProgress(progress) => self.progress = progress.clamp(0., 1.),
@@ -2512,6 +2531,20 @@ impl BrowserView {
             Some(engine) if engine.can_zoom() => 100,
             _ => zoom_percent(BrowserSettings::get_global(cx).default_zoom),
         }
+    }
+
+    /// Whether this is a tab the user browses in: not a web view or an agent's tab.
+    pub fn is_browsing_tab(&self) -> bool {
+        self.webview.is_none() && self.agent.is_none()
+    }
+
+    /// Whether the pages this tab visits go in the history: not in ephemeral storage.
+    fn keeps_history(&self) -> bool {
+        !matches!(self.storage, PageStorage::Ephemeral(_))
+    }
+
+    fn records_history(&self) -> bool {
+        self.keeps_history() && self.is_browsing_tab()
     }
 
     /// The engine's zoom: the tab's, times how much an emulated device is shrunk to fit.
@@ -3411,6 +3444,15 @@ mod persistence {
                     PRIMARY KEY(host, fingerprint)
                 ) STRICT;
             ),
+            sql!(
+                CREATE TABLE browser_history (
+                    url TEXT NOT NULL PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    last_visit INTEGER NOT NULL,
+                    visit_count INTEGER NOT NULL
+                ) STRICT;
+                CREATE INDEX browser_history_by_last_visit ON browser_history(last_visit);
+            ),
         ];
     }
 
@@ -3426,6 +3468,47 @@ mod persistence {
             ) -> Result<()> {
                 INSERT OR REPLACE INTO browser_tabs(item_id, workspace_id, url, title)
                 VALUES (?, ?, ?, ?)
+            }
+        }
+
+        query! {
+            pub async fn record_visit(url: String, title: String, time: i64) -> Result<()> {
+                INSERT INTO browser_history(url, title, last_visit, visit_count)
+                VALUES (?1, ?2, ?3, 1)
+                ON CONFLICT(url) DO UPDATE SET
+                    last_visit = excluded.last_visit,
+                    visit_count = visit_count + 1
+            }
+        }
+
+        query! {
+            pub async fn set_history_title(url: String, title: String, time: i64) -> Result<()> {
+                INSERT INTO browser_history(url, title, last_visit, visit_count)
+                VALUES (?1, ?2, ?3, 0)
+                ON CONFLICT(url) DO UPDATE SET title = excluded.title
+            }
+        }
+
+        query! {
+            pub async fn trim_history(max_entries: i64) -> Result<()> {
+                DELETE FROM browser_history WHERE url NOT IN (
+                    SELECT url FROM browser_history ORDER BY last_visit DESC LIMIT ?
+                )
+            }
+        }
+
+        query! {
+            pub fn search_history(pattern: String, limit: i64) -> Result<Vec<(String, String)>> {
+                SELECT url, title FROM browser_history
+                WHERE lower(url) LIKE ?1 ESCAPE '!' OR lower(title) LIKE ?1 ESCAPE '!'
+                ORDER BY last_visit DESC
+                LIMIT ?2
+            }
+        }
+
+        query! {
+            pub async fn clear_history() -> Result<()> {
+                DELETE FROM browser_history
             }
         }
 
@@ -4666,6 +4749,68 @@ mod tests {
         set_storage(BrowserDataStorage::Workspace, cx);
         let calls = opened(cx);
         assert!(calls[0].starts_with("private workspace:"), "{calls:?}");
+    }
+
+    #[gpui::test]
+    async fn test_history_keeps_visited_pages(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        open_page("example.com", &workspace, cx);
+        let events = log.borrow().events.clone().unwrap();
+        for event in [
+            BrowserEvent::UrlChanged("https://example.com/".into()),
+            BrowserEvent::TitleChanged("Example Domain".into()),
+            BrowserEvent::UrlChanged("https://example.com/100%_done".into()),
+            BrowserEvent::UrlChanged("about:blank".into()),
+        ] {
+            events.unbounded_send(event).unwrap();
+            cx.run_until_parked();
+        }
+        let urls = |entries: Vec<history::HistoryEntry>| {
+            entries
+                .into_iter()
+                .map(|entry| entry.url)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            urls(cx.update(|_, cx| history::search("", cx)).await),
+            ["https://example.com/100%_done", "https://example.com/"]
+        );
+        assert_eq!(
+            cx.update(|_, cx| history::search("domain", cx)).await,
+            [history::HistoryEntry {
+                url: "https://example.com/".into(),
+                title: "Example Domain".into(),
+            }]
+        );
+        assert_eq!(
+            urls(cx.update(|_, cx| history::search("%_", cx)).await),
+            ["https://example.com/100%_done"]
+        );
+
+        // Nothing is kept from ephemeral storage.
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.browser.get_or_insert_default().data_storage =
+                        Some(BrowserDataStorage::Ephemeral);
+                })
+            })
+        });
+        open_page("private.test", &workspace, cx);
+        let events = log.borrow().events.clone().unwrap();
+        events
+            .unbounded_send(BrowserEvent::UrlChanged("https://private.test/".into()))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            urls(cx.update(|_, cx| history::search("private", cx)).await),
+            Vec::<String>::new()
+        );
+
+        cx.dispatch_action(ClearHistory);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| history::search("", cx)).await, []);
     }
 
     #[gpui::test]

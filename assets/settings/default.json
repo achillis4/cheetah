@@ -190,6 +190,9 @@
     // Where new tabs keep cookies, caches and site data: "global" (shared by all workspaces),
     // "workspace" (apart for each workspace) or "ephemeral" (in memory until Cheetah quits).
     "data_storage": "global",
+    // How many visited pages the history keeps, for the History picker and the address bar's
+    // suggestions; 0 keeps none. Tabs in ephemeral storage and agents' tabs are never kept.
+    "max_history_entries": 10000,
   },
   // Image viewer settings
   "image_viewer": {
