@@ -237,6 +237,7 @@ struct DownloadingFile {
     chunks: Vec<u8>,
     total_size: u64,
     file_id: Option<u64>, // Set when we receive the State message
+    written: futures::channel::oneshot::Sender<Result<()>>,
 }
 
 #[derive(Default)]
@@ -2379,18 +2380,20 @@ impl Project {
 
         // Register BEFORE sending request to avoid race condition
         let key = (worktree_id, path_str.clone());
+        let (written, file_written) = futures::channel::oneshot::channel();
         log::debug!(
             "download_file: pre-registering download with key={:?}, file_id={}",
             key,
             file_id
         );
         downloading_files.lock().insert(
-            key,
+            key.clone(),
             DownloadingFile {
                 destination_path: destination_path,
                 chunks: Vec::new(),
                 total_size: 0,
                 file_id: Some(file_id),
+                written,
             },
         );
         log::debug!(
@@ -2407,11 +2410,20 @@ impl Project {
                     path: path_str.clone(),
                     file_id,
                 })
-                .await?;
+                .await;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    downloading_files.lock().remove(&key);
+                    return Err(error);
+                }
+            };
 
             log::debug!("download_file: got response, file_id={}", response.file_id);
-            // The file_id is set from the State message, we just confirm the request succeeded
-            Ok(())
+            // The contents come in messages of their own, which can still be on their way.
+            file_written
+                .await
+                .context("the file was downloaded again meanwhile")?
         })
     }
 
@@ -4686,7 +4698,7 @@ impl Project {
                     let key = (worktree_id, path);
                     log::debug!("handle_create_file_for_peer: looking up key={:?}", key);
 
-                    let empty_file_destination: Option<PathBuf> = {
+                    let empty_file: Option<DownloadingFile> = {
                         let mut files = downloading_files.lock();
                         log::trace!(
                             "handle_create_file_for_peer: current downloading_files keys: {:?}",
@@ -4710,18 +4722,24 @@ impl Project {
 
                         if state.content_size == 0 {
                             // No chunks will arrive for an empty file; write it now.
-                            files.remove(&key).map(|entry| entry.destination_path)
+                            files.remove(&key)
                         } else {
                             None
                         }
                     };
 
-                    if let Some(destination) = empty_file_destination {
+                    if let Some(DownloadingFile {
+                        destination_path: destination,
+                        written,
+                        ..
+                    }) = empty_file
+                    {
                         log::debug!(
                             "handle_create_file_for_peer: writing empty file to {:?}",
                             destination
                         );
-                        match smol::fs::write(&destination, &[] as &[u8]).await {
+                        let result = smol::fs::write(&destination, &[] as &[u8]).await;
+                        match &result {
                             Ok(_) => log::info!(
                                 "handle_create_file_for_peer: successfully wrote file to {:?}",
                                 destination
@@ -4731,6 +4749,8 @@ impl Project {
                                 e
                             ),
                         }
+                        // Nobody waits anymore if the download was cancelled.
+                        written.send(result.map_err(Into::into)).ok();
                     }
                 } else {
                     log::warn!("handle_create_file_for_peer: State has no file field");
@@ -4743,46 +4763,40 @@ impl Project {
                     chunk.data.len()
                 );
 
-                // Extract data while holding the lock, then release it before await
-                let (key_to_remove, write_info): (
-                    Option<(WorktreeId, String)>,
-                    Option<(PathBuf, Vec<u8>)>,
-                ) = {
+                // Take the finished file while holding the lock, then release it before await
+                let finished_file = {
                     let mut files = downloading_files.lock();
-                    let mut found_key: Option<(WorktreeId, String)> = None;
-                    let mut write_data: Option<(PathBuf, Vec<u8>)> = None;
-
-                    for (key, file_entry) in files.iter_mut() {
-                        if file_entry.file_id == Some(chunk.file_id) {
+                    let finished_key = files
+                        .iter_mut()
+                        .find(|(_, file_entry)| file_entry.file_id == Some(chunk.file_id))
+                        .and_then(|(key, file_entry)| {
                             file_entry.chunks.extend_from_slice(&chunk.data);
                             log::debug!(
                                 "handle_create_file_for_peer: accumulated {} bytes, total_size={}",
                                 file_entry.chunks.len(),
                                 file_entry.total_size
                             );
+                            (file_entry.chunks.len() as u64 >= file_entry.total_size
+                                && file_entry.total_size > 0)
+                                .then(|| key.clone())
+                        });
+                    finished_key.and_then(|key| files.remove(&key))
+                };
 
-                            if file_entry.chunks.len() as u64 >= file_entry.total_size
-                                && file_entry.total_size > 0
-                            {
-                                let destination = file_entry.destination_path.clone();
-                                let content = std::mem::take(&mut file_entry.chunks);
-                                found_key = Some(key.clone());
-                                write_data = Some((destination, content));
-                            }
-                            break;
-                        }
-                    }
-                    (found_key, write_data)
-                }; // MutexGuard is dropped here
-
-                // Perform the async write outside the lock
-                if let Some((destination, content)) = write_info {
+                if let Some(DownloadingFile {
+                    destination_path: destination,
+                    chunks: content,
+                    written,
+                    ..
+                }) = finished_file
+                {
                     log::debug!(
                         "handle_create_file_for_peer: writing {} bytes to {:?}",
                         content.len(),
                         destination
                     );
-                    match smol::fs::write(&destination, &content).await {
+                    let result = smol::fs::write(&destination, &content).await;
+                    match &result {
                         Ok(_) => log::info!(
                             "handle_create_file_for_peer: successfully wrote file to {:?}",
                             destination
@@ -4792,12 +4806,8 @@ impl Project {
                             e
                         ),
                     }
-                }
-
-                // Remove the completed entry
-                if let Some(key) = key_to_remove {
-                    downloading_files.lock().remove(&key);
-                    log::debug!("handle_create_file_for_peer: removed completed download entry");
+                    // Nobody waits anymore if the download was cancelled.
+                    written.send(result.map_err(Into::into)).ok();
                 }
             }
             None => {

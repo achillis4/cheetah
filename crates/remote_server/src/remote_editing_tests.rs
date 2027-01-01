@@ -2883,6 +2883,49 @@ async fn test_remote_reload(cx: &mut TestAppContext, server_cx: &mut TestAppCont
 }
 
 #[gpui::test]
+async fn test_remote_download(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    // The file is written to this computer's disk.
+    cx.executor().allow_parking();
+    let contents = "0123456789".repeat(250_000);
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code/project1"),
+        json!({ "big.pdf": contents, "empty.pdf": "" }),
+    )
+    .await;
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    let worktree_id = cx.update(|cx| worktree.read(cx).id());
+
+    let directory = tempfile::tempdir().unwrap();
+    for (name, expected) in [("big.pdf", contents.as_str()), ("empty.pdf", "")] {
+        let destination = directory.path().join(name);
+        project
+            .update(cx, |project, cx| {
+                project.download_file(worktree_id, rel_path(name).into(), destination.clone(), cx)
+            })
+            .await
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(&destination).unwrap() == expected,
+            "{name} is complete once the download is done"
+        );
+    }
+    project
+        .update(cx, |project, cx| {
+            let destination = directory.path().join("missing.pdf");
+            project.download_file(worktree_id, rel_path("missing.pdf").into(), destination, cx)
+        })
+        .await
+        .unwrap_err();
+}
+
+#[gpui::test]
 async fn test_remote_resolve_path_in_buffer(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
