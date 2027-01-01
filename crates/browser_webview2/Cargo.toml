@@ -30,3 +30,7 @@ url.workspace = true
 webview2-com.workspace = true
 windows.workspace = true
 windows-core.workspace = true
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

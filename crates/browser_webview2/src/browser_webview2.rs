@@ -4,6 +4,8 @@
 
 #[cfg(target_os = "windows")]
 mod engine;
+#[cfg(all(test, target_os = "windows"))]
+mod engine_tests;
 #[cfg(target_os = "windows")]
 mod page_requests;
 #[cfg(target_os = "windows")]
@@ -50,13 +52,13 @@ impl BrowserEngineProvider for WebView2Provider {
     ) -> Result<Box<dyn BrowserEngine>> {
         #[cfg(target_os = "windows")]
         {
+            let host = engine::Host::for_window(window, cx.foreground_executor().clone())?;
             Ok(Box::new(engine::WebView2Engine::new_webview(
                 channels,
                 &self.environment,
                 options,
                 bootstrap,
-                cx.foreground_executor().clone(),
-                window,
+                host,
             )?))
         }
         #[cfg(not(target_os = "windows"))]
@@ -88,13 +90,13 @@ impl BrowserEngineProvider for WebView2Provider {
     ) -> Result<Box<dyn BrowserEngine>> {
         #[cfg(target_os = "windows")]
         {
+            let host = engine::Host::for_window(window, cx.foreground_executor().clone())?;
             Ok(Box::new(engine::WebView2Engine::new(
                 channels,
                 &self.environment,
                 storage,
-                cx.foreground_executor().clone(),
-                window,
-            )?))
+                host,
+            )))
         }
         #[cfg(not(target_os = "windows"))]
         {

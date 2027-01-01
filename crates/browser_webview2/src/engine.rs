@@ -44,7 +44,11 @@ type EnvironmentWaiter = Box<dyn FnOnce(EnvironmentResult)>;
 /// The WebView2 environment all tabs share, created with the first tab. It owns the browser
 /// process and the profile folder.
 #[derive(Clone, Default)]
-pub(crate) struct SharedEnvironment(Rc<RefCell<EnvironmentState>>);
+pub(crate) struct SharedEnvironment {
+    state: Rc<RefCell<EnvironmentState>>,
+    /// Where WebView2 keeps its data; `paths::data_dir()/webview2` when unset.
+    folder: Option<std::path::PathBuf>,
+}
 
 #[derive(Default)]
 enum EnvironmentState {
@@ -56,9 +60,17 @@ enum EnvironmentState {
 }
 
 impl SharedEnvironment {
+    #[cfg(test)]
+    pub(crate) fn in_folder(folder: std::path::PathBuf) -> Self {
+        Self {
+            state: Rc::default(),
+            folder: Some(folder),
+        }
+    }
+
     /// Calls `waiter` with the environment once it exists, on the main thread.
     fn with(&self, waiter: EnvironmentWaiter) {
-        let mut state = self.0.borrow_mut();
+        let mut state = self.state.borrow_mut();
         match &mut *state {
             EnvironmentState::Ready(environment) => {
                 let environment = environment.clone();
@@ -82,7 +94,11 @@ impl SharedEnvironment {
     }
 
     fn start(&self) -> windows_core::Result<()> {
-        let folder = HSTRING::from(paths::data_dir().join("webview2").as_os_str());
+        let folder = self
+            .folder
+            .clone()
+            .unwrap_or_else(|| paths::data_dir().join("webview2"));
+        let folder = HSTRING::from(folder.as_os_str());
         let this = self.clone();
         let handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
             move |result, environment| {
@@ -107,7 +123,7 @@ impl SharedEnvironment {
 
     fn finish(&self, result: EnvironmentResult) {
         let previous = std::mem::replace(
-            &mut *self.0.borrow_mut(),
+            &mut *self.state.borrow_mut(),
             match &result {
                 Ok(environment) => EnvironmentState::Ready(environment.clone()),
                 Err(error) => EnvironmentState::Failed(error.clone()),
@@ -128,6 +144,25 @@ fn describe_environment_error(error: &windows_core::Error) -> String {
             .to_string()
     } else {
         format!("WebView2 couldn't start: {error}")
+    }
+}
+
+/// Where a page is shown: a window, and a visual in it that WebView2 draws in.
+pub(crate) struct Host {
+    pub window: HWND,
+    pub visual: Box<dyn NativeViewVisual>,
+    pub scale_factor: f32,
+    pub executor: ForegroundExecutor,
+}
+
+impl Host {
+    pub(crate) fn for_window(window: &mut Window, executor: ForegroundExecutor) -> Result<Self> {
+        Ok(Self {
+            window: window_handle(window)?,
+            visual: window.create_native_view_visual()?,
+            scale_factor: window.scale_factor(),
+            executor,
+        })
     }
 }
 
@@ -238,19 +273,17 @@ impl WebView2Engine {
         channels: EngineChannels,
         environment: &SharedEnvironment,
         storage: &PageStorage,
-        executor: ForegroundExecutor,
-        window: &mut Window,
-    ) -> Result<Self> {
+        host: Host,
+    ) -> Self {
         let profile = Profile::for_storage(storage);
-        let hwnd = window_handle(window)?;
-        let visual = window.create_native_view_visual()?;
+        let hwnd = host.window;
         let page = Page::new(
             channels,
             hwnd,
-            visual,
-            window.scale_factor(),
+            host.visual,
+            host.scale_factor,
             profile.clone(),
-            executor,
+            host.executor,
         );
         let weak_page = Rc::downgrade(&page);
         environment.with(Box::new(move |environment| {
@@ -263,7 +296,7 @@ impl WebView2Engine {
                 fail(&weak_page, error);
             }
         }));
-        Ok(Self { page })
+        Self { page }
     }
 
     /// A web view: `options.entry` from its owner's folder, in a profile of the owner's, with
@@ -273,12 +306,11 @@ impl WebView2Engine {
         environment: &SharedEnvironment,
         options: &WebviewOptions,
         bootstrap: &WebviewBootstrap,
-        executor: ForegroundExecutor,
-        window: &mut Window,
+        host: Host,
     ) -> Result<Self> {
         options.validate()?;
         let storage = PageStorage::Named(format!("webview-{}", options.owner));
-        let engine = Self::new(channels, environment, &storage, executor, window)?;
+        let engine = Self::new(channels, environment, &storage, host);
         {
             let mut page = engine.page.borrow_mut();
             page.webview = Some(Rc::new(options.clone()));
