@@ -1,0 +1,51 @@
+name: windows-browser
+
+# The browser's Windows engine (WebView2) is built on the browser/webview2 branch. This runs
+# its tests on Windows for that branch only, or by hand: it adds nothing to pull requests.
+on:
+  push:
+    branches: [browser/webview2]
+  workflow_dispatch:
+
+concurrency:
+  group: windows-browser-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test the browser crates
+        shell: pwsh
+        run: |
+          cargo test -p browser -p browser_tools -p extension_ui_host 2>&1 | Tee-Object -FilePath test-browser.log
+          exit $LASTEXITCODE
+
+      - name: Test the WebView2 engine
+        if: hashFiles('crates/browser_webview2/Cargo.toml') != ''
+        shell: pwsh
+        run: |
+          cargo test -p browser_webview2 2>&1 | Tee-Object -FilePath test-webview2.log
+          exit $LASTEXITCODE
+
+      - name: Check the app
+        run: cargo check -p wu
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-browser-test-logs
+          path: test-*.log
+          if-no-files-found: ignore
