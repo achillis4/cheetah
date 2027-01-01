@@ -37,7 +37,7 @@ use workspace::{
 
 use crate::{
     Autoscroll, DefaultDiffHunkRenderer, DiffHunkRenderer, Editor, EditorEvent, EditorSettings,
-    ToggleSoftWrap,
+    SelectionEffects, ToggleSoftWrap,
     actions::{DisableBreakpoint, EditLogBreakpoint, EnableBreakpoint, ToggleBreakpoint},
     display_map::Companion,
 };
@@ -585,6 +585,28 @@ struct LhsEditor {
 }
 
 impl SplittableEditor {
+    /// Puts the cursor where it is in `other`, which shows the same.
+    pub fn show_position_of(
+        &self,
+        other: &Entity<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rhs_editor = other.read(cx).rhs_editor.clone();
+        let position = rhs_editor.update(cx, |editor, cx| {
+            let snapshot = editor.display_snapshot(cx);
+            editor.selections.newest::<Point>(&snapshot).head()
+        });
+        self.rhs_editor.update(cx, |editor, cx| {
+            editor.change_selections(
+                SelectionEffects::scroll(Autoscroll::center()),
+                window,
+                cx,
+                |selections| selections.select_ranges([position..position]),
+            )
+        });
+    }
+
     pub fn rhs_editor(&self) -> &Entity<Editor> {
         &self.rhs_editor
     }

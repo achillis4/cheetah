@@ -47,6 +47,10 @@
     "description": "关闭窗格中所有非活动的项。",
     "name": "关闭其他项"
   },
+  "pane::CopyTabToNewWindow": {
+    "name": "窗格：将标签页复制到新窗口",
+    "description": "在此项目的新窗口中打开当前标签页的副本。"
+  },
   "pane::DeploySearch": {
     "description": "按指定配置打开搜索界面。",
     "name": "打开搜索"
@@ -74,6 +78,14 @@
   "pane::JoinIntoNext": {
     "description": "将此窗格合并到下一个窗格。",
     "name": "合并到下一个窗格"
+  },
+  "pane::MoveTabToMainWindow": {
+    "name": "窗格：将标签页移到主窗口",
+    "description": "将当前标签页移回此项目的主窗口。"
+  },
+  "pane::MoveTabToNewWindow": {
+    "name": "窗格：将标签页移到新窗口",
+    "description": "将当前标签页移到此项目的新窗口。"
   },
   "pane::ReopenClosedItem": {
     "description": "重新打开最近关闭的项。",

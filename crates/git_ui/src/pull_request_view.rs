@@ -37,7 +37,7 @@ use ui::{
 use util::{ResultExt as _, truncate_and_trailoff};
 use workspace::{
     Item, ItemNavHistory, Workspace,
-    item::{ItemEvent, TabTooltipContent},
+    item::{ItemEvent, TabTooltipContent, WindowTransfer},
     notifications::DetachAndPromptErr as _,
     searchable::SearchableItemHandle,
 };
@@ -1573,6 +1573,36 @@ impl Item for PullRequestView {
     ) -> bool {
         self.editor
             .update(cx, |editor, cx| editor.navigate(data, window, cx))
+    }
+
+    fn window_transfer(&self, _: &App) -> WindowTransfer {
+        // What is being written is only here. Two of these would save over each other's comments.
+        if self.composer.is_some() || self.review.is_some() || self.is_sending {
+            WindowTransfer::None
+        } else {
+            WindowTransfer::Move
+        }
+    }
+
+    fn open_in_window(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        Task::ready(Some(cx.new(|cx| {
+            let mut view = Self::new(
+                self.github.clone(),
+                self.pull_request.clone(),
+                self.project.clone(),
+                self.repository.clone(),
+                workspace,
+                window,
+                cx,
+            );
+            view.load(window, cx);
+            view
+        })))
     }
 
     fn added_to_workspace(

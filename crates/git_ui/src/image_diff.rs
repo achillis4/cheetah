@@ -22,7 +22,7 @@ use ui::{Tooltip, prelude::*};
 use util::size::format_file_size;
 use workspace::{
     Item, Workspace,
-    item::{ItemEvent, TabTooltipContent},
+    item::{ItemEvent, TabTooltipContent, WindowTransfer},
 };
 
 use crate::solo_diff_view::SoloDiffBase;
@@ -186,34 +186,52 @@ impl ImageDiffView {
                 return;
             }
             let view = cx.new(|cx| {
-                let subscription = cx.subscribe(repository, |this: &mut Self, _, event, cx| {
-                    if matches!(
-                        event,
-                        RepositoryEvent::StatusesChanged | RepositoryEvent::HeadChanged
-                    ) {
-                        this.load(cx);
-                    }
-                });
-                let mut view = Self {
+                Self::new(
                     project,
-                    repository: repository.clone(),
-                    repo_path: repo_path.clone(),
+                    repository.clone(),
+                    repo_path.clone(),
                     project_path,
                     base,
-                    old: None,
-                    new: None,
-                    error: None,
-                    focus_handle: cx.focus_handle(),
-                    _load: Task::ready(()),
-                    _repository_subscription: subscription,
-                    _image_subscription: None,
-                };
-                view.load(cx);
-                view
+                    cx,
+                )
             });
             workspace.add_item_to_active_pane(Box::new(view), None, focus, window, cx);
         });
         true
+    }
+
+    fn new(
+        project: Entity<Project>,
+        repository: Entity<Repository>,
+        repo_path: RepoPath,
+        project_path: ProjectPath,
+        base: SoloDiffBase,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscription = cx.subscribe(&repository, |this: &mut Self, _, event, cx| {
+            if matches!(
+                event,
+                RepositoryEvent::StatusesChanged | RepositoryEvent::HeadChanged
+            ) {
+                this.load(cx);
+            }
+        });
+        let mut view = Self {
+            project,
+            repository,
+            repo_path,
+            project_path,
+            base,
+            old: None,
+            new: None,
+            error: None,
+            focus_handle: cx.focus_handle(),
+            _load: Task::ready(()),
+            _repository_subscription: subscription,
+            _image_subscription: None,
+        };
+        view.load(cx);
+        view
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -325,6 +343,28 @@ impl Render for ImageDiffView {
 
 impl Item for ImageDiffView {
     type Event = ItemEvent;
+
+    fn window_transfer(&self, _: &App) -> WindowTransfer {
+        WindowTransfer::Copy
+    }
+
+    fn open_in_window(
+        &mut self,
+        _: Entity<Workspace>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        Task::ready(Some(cx.new(|cx| {
+            Self::new(
+                self.project.clone(),
+                self.repository.clone(),
+                self.repo_path.clone(),
+                self.project_path.clone(),
+                self.base,
+                cx,
+            )
+        })))
+    }
 
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
         Some(Icon::new(IconName::Diff).color(Color::Muted))

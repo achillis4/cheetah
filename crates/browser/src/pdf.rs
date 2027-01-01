@@ -246,23 +246,7 @@ impl ProjectItem for BrowserView {
         // The tab gets its workspace once it is added to one.
         let workspace = WeakEntity::new_invalid();
         let mut this = Self::new(url, PageStorage::Shared, workspace, window, cx);
-        let subscription = cx.subscribe(&file, |this, file, _: &PdfFileEvent, cx| {
-            let url = file.read(cx).url();
-            let was_shown = is_same_page(&this.url, &url);
-            if let Some(engine) = this.engine.as_mut() {
-                if was_shown {
-                    engine.reload();
-                } else {
-                    engine.navigate(&url);
-                }
-            }
-            if !was_shown {
-                this.url = url.into();
-            }
-            cx.emit(crate::BrowserViewEvent::TitleChanged);
-            cx.notify();
-        });
-        this.pdf = Some((file, subscription));
+        this.show_pdf_file(file, cx);
         this
     }
 
@@ -283,6 +267,27 @@ fn is_same_page(url: &str, other: &str) -> bool {
 }
 
 impl BrowserView {
+    /// Follows the file, whose page is already open.
+    pub(crate) fn show_pdf_file(&mut self, file: Entity<PdfFile>, cx: &mut Context<Self>) {
+        let subscription = cx.subscribe(&file, |this, file, _: &PdfFileEvent, cx| {
+            let url = file.read(cx).url();
+            let was_shown = is_same_page(&this.url, &url);
+            if let Some(engine) = this.engine.as_mut() {
+                if was_shown {
+                    engine.reload();
+                } else {
+                    engine.navigate(&url);
+                }
+            }
+            if !was_shown {
+                this.url = url.into();
+            }
+            cx.emit(crate::BrowserViewEvent::TitleChanged);
+            cx.notify();
+        });
+        self.pdf = Some((file, subscription));
+    }
+
     /// The viewer has a toolbar of its own, but a link in the file may lead elsewhere.
     pub(crate) fn shows_pdf(&self, cx: &App) -> bool {
         self.pdf

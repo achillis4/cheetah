@@ -38,7 +38,7 @@ use util::paths::{PathExt as _, PathStyle};
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
-    item::{ItemEvent, SaveOptions},
+    item::{ItemEvent, SaveOptions, WindowTransfer},
     notifications::NotifyTaskExt,
     searchable::SearchableItemHandle,
 };
@@ -635,12 +635,43 @@ impl Item for SoloDiffView {
         ))
     }
 
+    fn window_transfer(&self, _: &App) -> WindowTransfer {
+        WindowTransfer::Copy
+    }
+
+    fn open_in_window(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        Task::ready(Some(cx.new(|cx| {
+            let mut view = Self::new(
+                self.project.clone(),
+                self.repository.clone(),
+                self.repo_path.clone(),
+                self.base,
+                self.buffer.clone(),
+                self.diff.clone(),
+                workspace,
+                window,
+                cx,
+            );
+            view.set_showing_full_file(self.showing_full_file, cx);
+            view.editor.update(cx, |editor, cx| {
+                editor.show_position_of(&self.editor, window, cx)
+            });
+            view
+        })))
+    }
+
     fn added_to_workspace(
         &mut self,
         workspace: &mut Workspace,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.workspace = workspace.weak_handle();
         self.editor.update(cx, |editor, cx| {
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.added_to_workspace(workspace, window, cx)

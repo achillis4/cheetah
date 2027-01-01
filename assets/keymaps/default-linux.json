@@ -316,6 +316,7 @@
       "ctrl-alt-shift-x": "search::ToggleRegex",
       "alt-r": "search::ToggleRegex",
       "ctrl-k shift-enter": "pane::TogglePinTab",
+      "ctrl-k o": "pane::CopyTabToNewWindow",
     },
   },
   // Bindings from VS Code

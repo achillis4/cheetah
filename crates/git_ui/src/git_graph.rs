@@ -64,7 +64,7 @@ use ui::{
 use util::{ResultExt, debug_panic};
 use workspace::{
     ItemNavHistory, ModalView, Workspace,
-    item::{Item, ItemEvent, TabTooltipContent},
+    item::{Item, ItemEvent, TabTooltipContent, WindowTransfer},
     notifications::DetachAndPromptErr as _,
 };
 
@@ -4295,6 +4295,47 @@ impl Focusable for GitGraph {
 
 impl Item for GitGraph {
     type Event = ItemEvent;
+
+    fn window_transfer(&self, _: &App) -> WindowTransfer {
+        WindowTransfer::Copy
+    }
+
+    fn open_in_window(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        let selected_commit = self
+            .selected_entry_idx
+            .and_then(|index| self.graph_data.commits.get(index))
+            .map(|commit| commit.data.sha);
+        let query = self.search_state.editor.read(cx).text(cx);
+        Task::ready(Some(cx.new(|cx| {
+            let mut graph = Self::new(
+                self.repo_id,
+                self.git_store.clone(),
+                workspace.downgrade(),
+                Some(self.log_source.clone()),
+                window,
+                cx,
+            );
+            graph.log_order = self.log_order;
+            graph.column_visibility = self.column_visibility.clone();
+            if let Some(commit) = selected_commit {
+                graph.select_commit_by_sha(commit, cx);
+            }
+            graph.search_state.case_sensitive = self.search_state.case_sensitive;
+            if !query.is_empty() {
+                graph
+                    .search_state
+                    .editor
+                    .update(cx, |editor, cx| editor.set_text(query.as_str(), window, cx));
+                graph.search(query.into(), cx);
+            }
+            graph
+        })))
+    }
 
     fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
         Some(Icon::new(IconName::GitGraph))

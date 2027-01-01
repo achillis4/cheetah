@@ -32,7 +32,7 @@ use ui::{Tooltip, prelude::*};
 use util::ResultExt as _;
 use workspace::{
     Item, ItemHandle as _, ItemNavHistory, SaveIntent, Workspace,
-    item::{ItemEvent, SaveOptions},
+    item::{ItemEvent, SaveOptions, WindowTransfer},
     notifications::DetachAndPromptErr as _,
     searchable::SearchableItemHandle,
 };
@@ -982,6 +982,32 @@ impl Item for MergeEditor {
     ) -> bool {
         self.result
             .update(cx, |editor, cx| editor.navigate(data, window, cx))
+    }
+
+    fn window_transfer(&self, _: &App) -> WindowTransfer {
+        WindowTransfer::Copy
+    }
+
+    fn open_in_window(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        let sides = [&self.theirs, &self.ours].map(|side| side.editor.read(cx).buffer().clone());
+        Task::ready(Some(cx.new(|cx| {
+            Self::new(
+                self.project.clone(),
+                self.repository.clone(),
+                self.repo_path.clone(),
+                workspace.downgrade(),
+                sides,
+                self.buffer.clone(),
+                self.conflict_set.clone(),
+                window,
+                cx,
+            )
+        })))
     }
 
     fn added_to_workspace(

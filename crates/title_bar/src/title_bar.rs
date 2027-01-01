@@ -376,8 +376,14 @@ impl Render for TitleBar {
                 .h_full()
                 .gap_0p5()
                 .map(|title_bar| {
-                    let mut render_project_items = title_bar_settings.show_branch_name
-                        || title_bar_settings.show_project_items;
+                    // These switch what the whole window shows, which a window for tabs can't.
+                    let is_tab_window = self
+                        .workspace
+                        .upgrade()
+                        .is_some_and(|workspace| workspace.read(cx).is_tab_window());
+                    let mut render_project_items = !is_tab_window
+                        && (title_bar_settings.show_branch_name
+                            || title_bar_settings.show_project_items);
                     title_bar
                         .when_some(
                             self.application_menu.clone().filter(|_| !show_menus),

@@ -24,7 +24,7 @@ use util::paths::PathStyle;
 use util::rel_path::RelPath;
 use workspace::{
     Item, ItemHandle as _, ItemNavHistory, ToolbarItemLocation, Workspace,
-    item::{ItemEvent, SaveOptions},
+    item::{ItemEvent, SaveOptions, WindowTransfer},
     searchable::SearchableItemHandle,
 };
 
@@ -348,6 +348,27 @@ impl Item for MultiDiffView {
 
     fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<Font>)> {
         self.editor.breadcrumbs(cx)
+    }
+
+    fn window_transfer(&self, _: &App) -> WindowTransfer {
+        WindowTransfer::Copy
+    }
+
+    fn open_in_window(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        let project = workspace.read(cx).project().clone();
+        let multibuffer = self.editor.read(cx).rhs_editor().read(cx).buffer().clone();
+        Task::ready(Some(cx.new(|cx| {
+            let view = Self::new(multibuffer, project, self.file_count, window, workspace, cx);
+            view.editor.update(cx, |editor, cx| {
+                editor.show_position_of(&self.editor, window, cx)
+            });
+            view
+        })))
     }
 
     fn added_to_workspace(

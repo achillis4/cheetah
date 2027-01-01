@@ -916,6 +916,7 @@ impl Item for ProjectDiagnosticsEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.workspace = workspace.weak_handle();
         self.editor.update(cx, |editor, cx| {
             editor.added_to_workspace(workspace, window, cx)
         });

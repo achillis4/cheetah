@@ -1924,6 +1924,7 @@ impl Item for MarkdownPreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.workspace = workspace.weak_handle();
         if self.mode != MarkdownPreviewMode::Default {
             return;
         }

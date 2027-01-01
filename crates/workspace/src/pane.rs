@@ -7,6 +7,7 @@ use crate::{
         ActivateOnClose, CloseConfirmation, ClosePosition, Item, ItemBufferKind, ItemHandle,
         ItemSettings, PreviewTabsSettings, ProjectItemKind, SaveOptions, ShowCloseButton,
         ShowDiagnostics, TabContentParams, TabTooltipContent, WeakItemHandle,
+        WindowTransfer,
     },
     move_item,
     notifications::NotifyResultExt,
@@ -307,6 +308,12 @@ actions!(
         SplitAndMoveRight,
         /// Splits the pane downward, moving the current item.
         SplitAndMoveDown,
+        /// Moves the current tab into a new window of the project.
+        MoveTabToNewWindow,
+        /// Opens a copy of the current tab in a new window of the project.
+        CopyTabToNewWindow,
+        /// Moves the current tab back into the main window of the project.
+        MoveTabToMainWindow,
         /// Swaps the current item with the one to the left.
         SwapItemLeft,
         /// Swaps the current item with the one to the right.
@@ -1935,6 +1942,18 @@ impl Pane {
     // save it. That said, if you still have the buffer open in a different pane
     // we can close this one without fear of losing data.
     pub fn skip_save_on_close(item: &dyn ItemHandle, workspace: &Workspace, cx: &App) -> bool {
+        let other_windows = workspace.other_windows(cx);
+        let items_in_other_windows = other_windows
+            .iter()
+            .flat_map(|(_, workspace)| workspace.read(cx).items(cx));
+        Self::is_dirty_content_open_in(item, workspace.items(cx).chain(items_in_other_windows), cx)
+    }
+
+    pub(crate) fn is_dirty_content_open_in<'a>(
+        item: &dyn ItemHandle,
+        open_items: impl Iterator<Item = &'a Box<dyn ItemHandle>>,
+        cx: &App,
+    ) -> bool {
         let mut dirty_project_item_ids = Vec::new();
         item.for_each_project_item(cx, &mut |project_item_id, project_item| {
             if project_item.is_dirty() {
@@ -1945,7 +1964,7 @@ impl Pane {
             return !(item.buffer_kind(cx) == ItemBufferKind::Singleton && item.is_dirty(cx));
         }
 
-        for open_item in workspace.items(cx) {
+        for open_item in open_items {
             if open_item.item_id() == item.item_id() {
                 continue;
             }
@@ -3326,6 +3345,49 @@ impl Pane {
                             })
                         };
 
+                        let window_transfer = pane
+                            .read(cx)
+                            .item_for_index(ix)
+                            .map_or(WindowTransfer::None, |item| item.window_transfer(cx));
+                        let is_tab_window = pane
+                            .read(cx)
+                            .workspace
+                            .upgrade()
+                            .is_some_and(|workspace| workspace.read(cx).is_tab_window());
+                        menu = menu.when(window_transfer != WindowTransfer::None, |menu| {
+                            menu.separator()
+                                .entry(
+                                    t!("Move into New Window"),
+                                    Some(MoveTabToNewWindow.boxed_clone()),
+                                    window.handler_for(&pane, move |pane, window, cx| {
+                                        pane.open_in_new_window(Some(item_id), false, window, cx)
+                                    }),
+                                )
+                                .when(window_transfer == WindowTransfer::Copy, |menu| {
+                                    menu.entry(
+                                        t!("Copy into New Window"),
+                                        Some(CopyTabToNewWindow.boxed_clone()),
+                                        window.handler_for(&pane, move |pane, window, cx| {
+                                            pane.open_in_new_window(
+                                                Some(item_id),
+                                                true,
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                    )
+                                })
+                                .when(is_tab_window, |menu| {
+                                    menu.entry(
+                                        t!("Move to Main Window"),
+                                        Some(MoveTabToMainWindow.boxed_clone()),
+                                        window.handler_for(&pane, move |pane, window, cx| {
+                                            pane.move_to_main_window(Some(item_id), window, cx)
+                                        }),
+                                    )
+                                })
+                        });
+
                         if capability != Capability::ReadOnly {
                             let read_only_label = if capability.editable() {
                                 t!("Make Tab Read-Only")
@@ -4570,6 +4632,15 @@ impl Render for Pane {
             }))
             .on_action(cx.listener(|pane, _: &SplitAndMoveRight, window, cx| {
                 pane.split(SplitDirection::Right, SplitMode::MovePane, window, cx)
+            }))
+            .on_action(cx.listener(|pane, _: &MoveTabToNewWindow, window, cx| {
+                pane.open_in_new_window(None, false, window, cx)
+            }))
+            .on_action(cx.listener(|pane, _: &CopyTabToNewWindow, window, cx| {
+                pane.open_in_new_window(None, true, window, cx)
+            }))
+            .on_action(cx.listener(|pane, _: &MoveTabToMainWindow, window, cx| {
+                pane.move_to_main_window(None, window, cx)
             }))
             .on_action(cx.listener(|_, _: &JoinIntoNext, _, cx| {
                 cx.emit(Event::JoinIntoNext);

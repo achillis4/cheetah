@@ -570,6 +570,7 @@ impl Item for BranchDiff {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.workspace = workspace.weak_handle();
         self.diff.update(cx, |diff, cx| {
             diff.added_to_workspace(workspace, window, cx)
         });

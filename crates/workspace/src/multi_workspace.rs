@@ -1030,6 +1030,9 @@ impl MultiWorkspace {
     }
 
     pub fn serialize(&mut self, cx: &mut Context<Self>) {
+        if self.workspace().read(cx).is_tab_window() {
+            return;
+        }
         self._serialize_task = Some(cx.spawn(async move |this, cx| {
             let Ok(task) = this.update(cx, |this, cx| this.serialize_now(cx)) else {
                 return;
@@ -1039,6 +1042,9 @@ impl MultiWorkspace {
     }
 
     fn serialize_now(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        if self.workspace().read(cx).is_tab_window() {
+            return Task::ready(());
+        }
         let state = MultiWorkspaceState {
             active_workspace_id: self.workspace().read(cx).database_id(),
             project_groups: self

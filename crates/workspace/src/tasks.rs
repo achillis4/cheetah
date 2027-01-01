@@ -182,7 +182,13 @@ impl Workspace {
         let save_action = match save_strategy {
             SaveStrategy::All => {
                 let save_all = workspace.update_in(cx, |workspace, window, cx| {
-                    let task = workspace.save_all_internal(SaveIntent::SaveAll, true, window, cx);
+                    let task = workspace.save_all_internal(
+                        SaveIntent::SaveAll,
+                        true,
+                        Vec::new(),
+                        window,
+                        cx,
+                    );
                     cx.background_spawn(async { task.await.map(|_| ()) })
                 });
                 save_all.ok()
@@ -209,6 +215,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_tab_window() {
+            self.run_in_main_window(cx, move |main, window, cx| {
+                main.start_debug_session(
+                    scenario,
+                    task_context,
+                    active_buffer,
+                    worktree_id,
+                    window,
+                    cx,
+                )
+            });
+            return;
+        }
         if let Some(provider) = self.debugger_provider.as_mut() {
             provider.start_session(
                 scenario,
@@ -227,6 +246,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Task<Option<Result<ExitStatus>>> {
+        if self.is_tab_window() {
+            let (spawned, task) = futures::channel::oneshot::channel();
+            self.run_in_main_window(cx, move |main, window, cx| {
+                spawned
+                    .send(main.spawn_in_terminal(spawn_in_terminal, window, cx))
+                    .ok();
+            });
+            return cx.spawn(async move |_, _| task.await.ok()?.await);
+        }
         if let Some(terminal_provider) = self.terminal_provider.as_ref() {
             terminal_provider.spawn(spawn_in_terminal, window, cx)
         } else {

@@ -83,9 +83,11 @@ impl BrowserView {
             return;
         };
         let weak_workspace = self.workspace.clone();
+        let page = cx.weak_entity();
         let tools = cx.new(|cx| {
             let mut tools = Self::with_engine(Ok(engine), streams, weak_workspace, window, cx);
             tools.is_dev_tools = true;
+            tools.inspected_page = Some(page);
             tools
         });
         self.dev_tools = Some(tools.downgrade());

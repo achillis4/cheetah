@@ -54,6 +54,7 @@ use workspace::{
     ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
     item::{
         HighlightedText, Item, ItemEvent, SerializableItem, TabContentParams, TabTooltipContent,
+        WindowTransfer,
     },
     register_serializable_item,
     searchable::{
@@ -1754,6 +1755,31 @@ impl Item for TerminalView {
             })
             .ok()
         })
+    }
+
+    fn window_transfer(&self, _: &App) -> WindowTransfer {
+        WindowTransfer::Move
+    }
+
+    fn open_in_window(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        let workspace_id = workspace.read(cx).database_id();
+        Task::ready(Some(cx.new(|cx| {
+            let mut view = TerminalView::new(
+                self.terminal.clone(),
+                workspace.downgrade(),
+                workspace_id,
+                self.project.clone(),
+                window,
+                cx,
+            );
+            view.custom_title = self.custom_title.clone();
+            view
+        })))
     }
 
     fn is_dirty(&self, cx: &App) -> bool {

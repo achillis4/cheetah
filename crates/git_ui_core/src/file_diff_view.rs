@@ -27,7 +27,7 @@ use util::paths::PathExt as _;
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
-    item::{ItemEvent, SaveOptions},
+    item::{ItemEvent, SaveOptions, WindowTransfer},
     searchable::SearchableItemHandle,
 };
 
@@ -35,6 +35,7 @@ pub struct FileDiffView {
     editor: Entity<SplittableEditor>,
     old_buffer: Entity<Buffer>,
     new_buffer: Entity<Buffer>,
+    diff: Entity<BufferDiff>,
     /// Replaces the file names in the tab for contents that are not in a file.
     titles: Option<(SharedString, SharedString)>,
     buffer_changes_tx: watch::Sender<()>,
@@ -185,6 +186,7 @@ impl FileDiffView {
             buffer_changes_tx,
             old_buffer,
             new_buffer,
+            diff: diff.clone(),
             titles: None,
             _recalculate_diff_task: cx.spawn(async move |this, cx| {
                 while buffer_changes_rx.recv().await.is_ok() {
@@ -399,6 +401,35 @@ impl Item for FileDiffView {
 
     fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<Font>)> {
         self.editor.breadcrumbs(cx)
+    }
+
+    fn window_transfer(&self, _: &App) -> WindowTransfer {
+        WindowTransfer::Copy
+    }
+
+    fn open_in_window(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        let project = workspace.read(cx).project().clone();
+        Task::ready(Some(cx.new(|cx| {
+            let mut view = Self::new(
+                self.old_buffer.clone(),
+                self.new_buffer.clone(),
+                self.diff.clone(),
+                project,
+                workspace,
+                window,
+                cx,
+            );
+            view.titles = self.titles.clone();
+            view.editor.update(cx, |editor, cx| {
+                editor.show_position_of(&self.editor, window, cx)
+            });
+            view
+        })))
     }
 
     fn added_to_workspace(

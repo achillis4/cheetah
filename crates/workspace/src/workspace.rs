@@ -20,6 +20,7 @@ mod persistence;
 pub mod searchable;
 pub mod security_modal;
 mod status_bar;
+mod tab_window;
 pub mod tasks;
 mod theme_preview;
 mod toast_layer;
@@ -137,6 +138,7 @@ use std::{
     },
     time::Duration,
 };
+use tab_window::MainWindow;
 use task::{DebugScenario, SharedTaskContext, SpawnInTerminal};
 use theme::{ActiveTheme, ClientDecorationsExt, SystemAppearance};
 use theme_settings::ThemeSettings;
@@ -1561,6 +1563,8 @@ pub struct Workspace {
     persisted_recent_navigation_history: Vec<PathBuf>,
     last_active_project_path: Option<ProjectPath>,
     restoring_workspace: bool,
+    /// The window this belongs to, when this only shows tabs.
+    main_window: Option<MainWindow>,
 }
 
 impl EventEmitter<Event> for Workspace {}
@@ -1674,6 +1678,11 @@ impl Workspace {
                         });
                     }
                 }
+
+                project::Event::Toast { .. }
+                | project::Event::HideToast { .. }
+                | project::Event::LanguageServerPrompt(_)
+                    if this.is_tab_window() => {}
 
                 project::Event::Toast {
                     notification_id,
@@ -1993,6 +2002,7 @@ impl Workspace {
             persisted_recent_navigation_history: Vec::new(),
             last_active_project_path: None,
             restoring_workspace: false,
+            main_window: None,
         }
     }
 
@@ -2019,6 +2029,7 @@ impl Workspace {
         let db = WorkspaceDb::global(cx);
         let kvp = db::kvp::KeyValueStore::global(cx);
         cx.spawn(async move |cx| {
+            let requesting_window = requesting_window.map(|window| main_window_of(window, cx));
             let mut paths_to_open = Vec::with_capacity(abs_paths.len());
             for path in abs_paths.into_iter() {
                 if let Some(canonical) = app_state.fs.canonicalize(&path).await.ok() {
@@ -2719,6 +2730,9 @@ impl Workspace {
     }
 
     pub fn activity_bar_visible(&self, cx: &App) -> bool {
+        if self.is_tab_window() {
+            return false;
+        }
         ActivityBarSettings::get_global(cx).show
     }
 
@@ -3476,20 +3490,40 @@ impl Workspace {
                 }
             })?;
 
+            let still_open = this.read_with(cx, |this, cx| {
+                this.is_tab_window().then(|| {
+                    this.other_windows(cx)
+                        .into_iter()
+                        .map(|(_, workspace)| workspace)
+                        .collect::<Vec<_>>()
+                })
+            })?;
+            if let Some(still_open) = still_open {
+                return this
+                    .update_in(cx, |this, window, cx| {
+                        this.save_all_internal(SaveIntent::Close, false, still_open, window, cx)
+                    })?
+                    .await;
+            }
+            if !Self::prepare_tab_windows_to_close(&this, cx).await? {
+                return Ok(false);
+            }
+
             let (remaining_workspaces, closing_last_window_quits) = cx.update(|window, cx| {
                 let current_window = window.window_handle();
-                let remaining_workspaces =
-                    cx.windows()
-                        .into_iter()
-                        .filter(|window| *window != current_window)
-                        .filter_map(|window| window.downcast::<MultiWorkspace>())
-                        .filter_map(|multi_workspace| {
-                            multi_workspace.read(cx).ok().map(|multi_workspace| {
-                                multi_workspace.workspace().read(cx).removing
-                            })
+                let remaining_workspaces = cx
+                    .windows()
+                    .into_iter()
+                    .filter(|window| *window != current_window)
+                    .filter_map(|window| window.downcast::<MultiWorkspace>())
+                    .filter_map(|multi_workspace| {
+                        multi_workspace.read(cx).ok().map(|multi_workspace| {
+                            let workspace = multi_workspace.workspace().read(cx);
+                            workspace.removing || workspace.is_tab_window()
                         })
-                        .filter(|removing| !removing)
-                        .count();
+                    })
+                    .filter(|is_ignored| !is_ignored)
+                    .count();
 
                 (remaining_workspaces, closing_last_window_quits_app(cx))
             })?;
@@ -3524,6 +3558,7 @@ impl Workspace {
                     this.save_all_internal(
                         SaveIntent::Close,
                         allow_hot_exit_serialization,
+                        Vec::new(),
                         window,
                         cx,
                     )
@@ -3554,6 +3589,7 @@ impl Workspace {
         self.save_all_internal(
             action.save_intent.unwrap_or(SaveIntent::SaveAll),
             true,
+            Vec::new(),
             window,
             cx,
         )
@@ -3651,13 +3687,15 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
-        self.save_all_internal(SaveIntent::Close, true, window, cx)
+        self.save_all_internal(SaveIntent::Close, true, Vec::new(), window, cx)
     }
 
+    /// What is open in `still_open` too is not lost by closing this, so it is not asked about.
     fn save_all_internal(
         &mut self,
         mut save_intent: SaveIntent,
         allow_hot_exit_serialization: bool,
+        still_open: Vec<Entity<Workspace>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
@@ -3669,7 +3707,16 @@ impl Workspace {
             .iter()
             .flat_map(|pane| {
                 pane.read(cx).items().filter_map(|item| {
-                    if item.is_dirty(cx) {
+                    let is_kept = save_intent == SaveIntent::Close
+                        && !still_open.is_empty()
+                        && Pane::is_dirty_content_open_in(
+                            item.as_ref(),
+                            still_open
+                                .iter()
+                                .flat_map(|workspace| workspace.read(cx).items(cx)),
+                            cx,
+                        );
+                    if item.is_dirty(cx) && !is_kept {
                         item.tab_content_text(0, cx);
                         Some((pane.clone(), item.boxed_clone()))
                     } else {
@@ -3743,7 +3790,12 @@ impl Workspace {
                 }
 
                 if !remaining_dirty_items.is_empty() {
-                    workspace.update(cx, |_, cx| cx.emit(Event::Activate))?;
+                    workspace.update_in(cx, |workspace, window, cx| {
+                        if workspace.is_tab_window() {
+                            window.activate_window();
+                        }
+                        cx.emit(Event::Activate)
+                    })?;
                 }
 
                 if remaining_dirty_items.len() > 1 {
@@ -4355,6 +4407,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.run_in_main_window(cx, move |main, window, cx| {
+            main.toggle_dock(dock_side, window, cx)
+        }) {
+            return;
+        }
         let mut focus_center = false;
         let mut reveal_dock = false;
 
@@ -4505,6 +4562,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<T>> {
+        if self.run_in_main_window(cx, |main, window, cx| {
+            main.focus_panel::<T>(window, cx);
+        }) {
+            return None;
+        }
         let panel = self.focus_or_unfocus_panel::<T>(window, cx, &mut |_, _, _| true)?;
         panel.to_any().downcast().ok()
     }
@@ -4518,6 +4580,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.run_in_main_window(cx, |main, window, cx| {
+            main.focus_panel::<T>(window, cx);
+        }) {
+            return true;
+        }
         let mut did_focus_panel = false;
         self.focus_or_unfocus_panel::<T>(window, cx, &mut |panel, window, cx| {
             did_focus_panel = !panel.panel_focus_handle(cx).contains_focused(window, cx);
@@ -4587,6 +4654,9 @@ impl Workspace {
 
     /// Open the panel of the given type
     pub fn open_panel<T: Panel>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.run_in_main_window(cx, |main, window, cx| main.open_panel::<T>(window, cx)) {
+            return;
+        }
         for dock in self.all_docks() {
             if let Some(panel_index) = dock.read(cx).panel_index_for_type::<T>() {
                 dock.update(cx, |dock, cx| {
@@ -5758,6 +5828,7 @@ impl Workspace {
                 cx.emit(Event::ItemRemoved {
                     item_id: item.item_id(),
                 });
+                self.close_tab_window_if_empty(window, cx);
             }
             pane::Event::Focus => {
                 window.invalidate_character_coordinates();
@@ -6289,6 +6360,10 @@ impl Workspace {
 
     pub fn on_window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.is_window_active() {
+            if !self.other_windows(cx).is_empty() {
+                // The project follows the active tab of the window being used.
+                self.active_item_path_changed(true, window, cx);
+            }
             if let Some(database_id) = self.database_id {
                 let db = WorkspaceDb::global(cx);
                 cx.background_spawn(async move { db.update_timestamp(database_id).await })
@@ -6330,6 +6405,9 @@ impl Workspace {
     }
 
     fn save_window_bounds(&self, window: &mut Window, cx: &mut App) -> Task<()> {
+        if self.is_tab_window() {
+            return Task::ready(());
+        }
         let Some(display) = window.display(cx) else {
             return Task::ready(());
         };
@@ -6903,6 +6981,21 @@ impl Workspace {
             ))
             .on_action(cx.listener(Self::close_inactive_items_and_panes))
             .on_action(cx.listener(Self::close_all_items_and_panes))
+            // For when a panel has the focus.
+            .on_action(
+                cx.listener(|this, _: &pane::MoveTabToNewWindow, window, cx| {
+                    this.active_pane.update(cx, |pane, cx| {
+                        pane.open_in_new_window(None, false, window, cx)
+                    })
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &pane::CopyTabToNewWindow, window, cx| {
+                    this.active_pane.update(cx, |pane, cx| {
+                        pane.open_in_new_window(None, true, window, cx)
+                    })
+                }),
+            )
             .on_action(cx.listener(Self::close_item_in_all_panes))
             .on_action(cx.listener(Self::save_all))
             .on_action(cx.listener(Self::send_keystrokes))
@@ -9226,9 +9319,10 @@ pub fn workspace_windows_for_location(
         .filter_map(|window| window.downcast::<MultiWorkspace>())
         .filter(|multi_workspace| {
             multi_workspace.read(cx).is_ok_and(|multi_workspace| {
-                multi_workspace
-                    .workspaces()
-                    .any(|workspace| workspace_is_at_location(workspace, serialized_location, cx))
+                multi_workspace.workspaces().any(|workspace| {
+                    !workspace.read(cx).is_tab_window()
+                        && workspace_is_at_location(workspace, serialized_location, cx)
+                })
             })
         })
         .collect()
@@ -10142,7 +10236,12 @@ pub async fn prepare_windows_to_quit(
     // If the user cancels any save prompt, then keep the app open.
     let mut prepared_windows = Vec::new();
     let mut cancelled = false;
-    for window in workspace_windows {
+    // A main window asks about, and closes, those that show its tabs.
+    let main_windows = workspace_windows
+        .iter()
+        .filter(|window| main_window_of(**window, cx) == **window)
+        .collect::<Vec<_>>();
+    for window in main_windows {
         match prepare_window_to_close(*window, CloseIntent::Quit, cx).await {
             Ok(true) => prepared_windows.push(*window),
             Ok(false) => {
@@ -10177,6 +10276,21 @@ pub async fn prepare_windows_to_quit(
     flush_windows_serialization(workspace_windows, cx).await;
 
     true
+}
+
+/// The window that `window` shows tabs for, or else `window` itself.
+fn main_window_of(
+    window: WindowHandle<MultiWorkspace>,
+    cx: &AsyncApp,
+) -> WindowHandle<MultiWorkspace> {
+    window
+        .read_with(cx, |multi_workspace, cx| {
+            let main = multi_workspace.workspace().read(cx).main_window.as_ref()?;
+            main.window.downcast::<MultiWorkspace>()
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(window)
 }
 
 pub(crate) async fn prepare_window_to_close(
@@ -11488,6 +11602,223 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(listened(cx), None);
         }
+    }
+
+    struct TabWindowTest {
+        main_window: WindowHandle<MultiWorkspace>,
+        main: Entity<Workspace>,
+    }
+
+    impl TabWindowTest {
+        async fn new(cx: &mut TestAppContext) -> Self {
+            init_test(cx);
+            let fs = FakeFs::new(cx.executor());
+            fs.insert_tree("/root", json!({ "one": "" })).await;
+            let project = Project::test(fs, ["root".as_ref()], cx).await;
+            let main_window =
+                cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+            let main = main_window
+                .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+                .unwrap();
+            Self { main_window, main }
+        }
+
+        fn add_item(&self, name: &str, is_dirty: bool, cx: &mut TestAppContext) {
+            self.main_window
+                .update(cx, |_, window, cx| {
+                    let item = cx.new(|cx| {
+                        let id = name.len() as u64;
+                        let file = if is_dirty {
+                            TestProjectItem::new_dirty(id, name, cx)
+                        } else {
+                            TestProjectItem::new(id, name, cx)
+                        };
+                        TestItem::new(cx)
+                            .with_label(name)
+                            .with_dirty(is_dirty)
+                            .with_project_items(&[file])
+                    });
+                    self.main.update(cx, |main, cx| {
+                        main.add_item_to_active_pane(Box::new(item), None, true, window, cx)
+                    });
+                })
+                .unwrap();
+        }
+
+        /// Opens the active tab of the main window in a new one.
+        fn open_tab_window(
+            &self,
+            keep_item: bool,
+            cx: &mut TestAppContext,
+        ) -> (WindowHandle<MultiWorkspace>, Entity<Workspace>) {
+            let windows = cx.windows();
+            self.main_window
+                .update(cx, |_, window, cx| {
+                    let pane = self.main.read(cx).active_pane().clone();
+                    pane.update(cx, |pane, cx| {
+                        pane.open_in_new_window(None, keep_item, window, cx)
+                    });
+                })
+                .unwrap();
+            cx.run_until_parked();
+            let window = cx
+                .windows()
+                .into_iter()
+                .find(|window| !windows.contains(window))
+                .and_then(|window| window.downcast::<MultiWorkspace>())
+                .expect("a new window");
+            let workspace = window
+                .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+                .unwrap();
+            (window, workspace)
+        }
+
+        fn close(window: WindowHandle<MultiWorkspace>, cx: &mut TestAppContext) {
+            window
+                .update(cx, |multi_workspace, window, cx| {
+                    multi_workspace.close_window(&CloseWindow, window, cx)
+                })
+                .unwrap();
+            cx.run_until_parked();
+        }
+    }
+
+    fn tab_names(workspace: &Entity<Workspace>, cx: &mut TestAppContext) -> Vec<String> {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .items_of_type::<TestItem>(cx)
+                .map(|item| item.read(cx).label.clone())
+                .collect()
+        })
+    }
+
+    #[gpui::test]
+    async fn test_move_and_copy_tabs_between_windows(cx: &mut TestAppContext) {
+        let test = TabWindowTest::new(cx).await;
+        test.add_item("a", false, cx);
+        test.add_item("bb", false, cx);
+
+        let (_, tabs) = test.open_tab_window(false, cx);
+        assert_eq!(tab_names(&test.main, cx), ["a"]);
+        assert_eq!(tab_names(&tabs, cx), ["bb"]);
+        tabs.read_with(cx, |tabs, cx| {
+            assert!(tabs.is_tab_window());
+            assert!(!tabs.activity_bar_visible(cx));
+            assert!(tabs.database_id().is_none());
+            assert_eq!(tabs.project(), test.main.read(cx).project());
+        });
+
+        let (copies_window, copies) = test.open_tab_window(true, cx);
+        assert_eq!(tab_names(&test.main, cx), ["a"]);
+        assert_eq!(tab_names(&copies, cx), ["a"]);
+
+        // Opening the folder again finds the window with its panels.
+        let found =
+            cx.update(|cx| workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx));
+        assert!(found.iter().all(|window| *window == test.main_window));
+
+        copies_window
+            .update(cx, |_, window, cx| {
+                let pane = copies.read(cx).active_pane().clone();
+                pane.update(cx, |pane, cx| pane.move_to_main_window(None, window, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            tab_names(&test.main, cx),
+            ["a"],
+            "a file that is open is only activated"
+        );
+        assert!(
+            copies_window.read_with(cx, |_, _| ()).is_err(),
+            "a window without tabs should close"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_tab_windows_ask_about_unsaved_files_once(cx: &mut TestAppContext) {
+        let test = TabWindowTest::new(cx).await;
+        test.add_item("a", true, cx);
+
+        let (copy, _) = test.open_tab_window(true, cx);
+        TabWindowTest::close(copy, cx);
+        assert!(!cx.has_pending_prompt(), "the main window still has it");
+        assert!(copy.read_with(cx, |_, _| ()).is_err());
+
+        // The last tab with the file is closed in the main window, so the other window asks.
+        let (only, _) = test.open_tab_window(false, cx);
+        TabWindowTest::close(only, cx);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(only.read_with(cx, |_, _| ()).is_ok());
+
+        // Closing the main window closes both, and asks about what is in either.
+        TabWindowTest::close(test.main_window, cx);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert!(test.main_window.read_with(cx, |_, _| ()).is_ok());
+        assert!(only.read_with(cx, |_, _| ()).is_ok());
+    }
+
+    #[gpui::test]
+    async fn test_closing_main_window_closes_tab_windows(cx: &mut TestAppContext) {
+        let test = TabWindowTest::new(cx).await;
+        test.add_item("a", true, cx);
+        let (tabs, _) = test.open_tab_window(true, cx);
+        let TabWindowTest { main_window, main } = test;
+        drop(main);
+
+        TabWindowTest::close(main_window, cx);
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(main_window.read_with(cx, |_, _| ()).is_err());
+        assert!(tabs.read_with(cx, |_, _| ()).is_err());
+    }
+
+    #[gpui::test]
+    async fn test_quitting_asks_once_for_all_windows(cx: &mut TestAppContext) {
+        let test = TabWindowTest::new(cx).await;
+        test.add_item("a", true, cx);
+        let (tabs, _) = test.open_tab_window(true, cx);
+
+        let windows = [tabs, test.main_window];
+        let quit = cx.spawn(async move |mut cx| prepare_windows_to_quit(&windows, &mut cx).await);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
+        assert!(quit.await);
+    }
+
+    #[gpui::test]
+    async fn test_panels_open_in_main_window(cx: &mut TestAppContext) {
+        let test = TabWindowTest::new(cx).await;
+        test.main_window
+            .update(cx, |_, window, cx| {
+                test.main.update(cx, |main, cx| {
+                    let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+                    main.add_panel(panel, window, cx);
+                });
+            })
+            .unwrap();
+        test.add_item("a", false, cx);
+        let (window, tabs) = test.open_tab_window(true, cx);
+        window
+            .update(cx, |_, window, cx| {
+                tabs.update(cx, |tabs, cx| {
+                    tabs.toggle_panel_focus::<TestPanel>(window, cx);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        test.main.read_with(cx, |main, cx| {
+            assert!(main.left_dock().read(cx).is_open());
+        });
     }
 
     #[gpui::test]

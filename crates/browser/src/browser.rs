@@ -27,7 +27,9 @@ mod webview;
 pub use webview::*;
 
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
+    future,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -73,7 +75,10 @@ use ui::{
 use util::ResultExt as _;
 use workspace::{
     ItemId, Pane, SaveIntent, SplitDirection, Workspace, WorkspaceId,
-    item::{Item, ItemBufferKind, ItemEvent, SerializableItem, TabContentParams, file_tab_title},
+    item::{
+        Item, ItemBufferKind, ItemEvent, SerializableItem, TabContentParams, WindowTransfer,
+        file_tab_title,
+    },
     searchable::{
         Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
     },
@@ -1341,6 +1346,8 @@ pub struct BrowserView {
     /// Whether this shows the developer tools of another tab.
     is_dev_tools: bool,
     dev_tools: Option<WeakEntity<Self>>,
+    /// The tab that these developer tools are for.
+    inspected_page: Option<WeakEntity<Self>>,
     zoom_percent: u32,
     find_bar: Option<FindBar>,
     page_menu: Option<(Entity<ContextMenu>, Point<Pixels>, Subscription)>,
@@ -1392,6 +1399,8 @@ pub struct BrowserView {
     deferred_url: Option<String>,
     /// The file this tab is for, in place of a page.
     pdf: Option<(Entity<PdfFile>, Subscription)>,
+    /// Shared, so that a view in another window can go on with the same page.
+    streams: Rc<RefCell<EngineStreams>>,
     _event_task: Task<()>,
     _request_task: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -1707,7 +1716,8 @@ impl BrowserView {
                 engine.set_dark_mode(self.dark_mode);
                 engine.navigate(&self.url);
                 self.engine = Some(engine);
-                let (event_task, request_task) = Self::listen(streams, window, cx);
+                self.streams = Rc::new(RefCell::new(streams));
+                let (event_task, request_task) = Self::listen(self.streams.clone(), window, cx);
                 self._event_task = event_task;
                 self._request_task = request_task;
             }
@@ -1762,7 +1772,8 @@ impl BrowserView {
             Ok(engine) => (Some(engine), None),
             Err(error) => (None, Some(error)),
         };
-        let (event_task, request_task) = Self::listen(streams, window, cx);
+        let streams = Rc::new(RefCell::new(streams));
+        let (event_task, request_task) = Self::listen(streams.clone(), window, cx);
         let zoom = BrowserSettings::get_global(cx).default_zoom;
         let zoom_percent = if let Some(engine) = engine.as_mut()
             && !engine.can_zoom()
@@ -1832,6 +1843,7 @@ impl BrowserView {
             composition_bounds: Bounds::default(),
             is_dev_tools: false,
             dev_tools: None,
+            inspected_page: None,
             zoom_percent,
             find_bar: None,
             page_menu: None,
@@ -1866,6 +1878,7 @@ impl BrowserView {
             startup_scripts: Vec::new(),
             deferred_url: None,
             pdf: None,
+            streams,
             _event_task: event_task,
             _request_task: request_task,
             _subscriptions: subscriptions,
@@ -1896,16 +1909,15 @@ impl BrowserView {
     }
 
     fn listen(
-        streams: EngineStreams,
+        streams: Rc<RefCell<EngineStreams>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Task<()>, Task<()>) {
-        let EngineStreams {
-            events: mut event_stream,
-            requests: mut request_stream,
-        } = streams;
+        let event_streams = streams.clone();
         let event_task = cx.spawn_in(window, async move |this, cx| {
-            while let Some(event) = event_stream.next().await {
+            while let Some(event) =
+                future::poll_fn(|cx| event_streams.borrow_mut().events.poll_next_unpin(cx)).await
+            {
                 if this
                     .update_in(cx, |this, window, cx| this.handle_event(event, window, cx))
                     .is_err()
@@ -1917,7 +1929,9 @@ impl BrowserView {
         // Requests that open tabs are handled outside of this view's update: adding a tab
         // deactivates this one, which updates it.
         let request_task = cx.spawn_in(window, async move |this, cx| {
-            while let Some(request) = request_stream.next().await {
+            while let Some(request) =
+                future::poll_fn(|cx| streams.borrow_mut().requests.poll_next_unpin(cx)).await
+            {
                 let opens_page = matches!(
                     request,
                     BrowserRequest::NewPage { .. } | BrowserRequest::OpenInNewTab { .. }
@@ -1978,7 +1992,8 @@ impl BrowserView {
                 engine.add_startup_script(script);
             }
         }
-        (self._event_task, self._request_task) = Self::listen(streams, window, cx);
+        self.streams = Rc::new(RefCell::new(streams));
+        (self._event_task, self._request_task) = Self::listen(self.streams.clone(), window, cx);
         self.loading = false;
         self.can_go_back = false;
         self.can_go_forward = false;
@@ -3451,6 +3466,102 @@ impl BrowserView {
         }
     }
 
+    /// Goes on with the page in a tab for another window, which leaves this one without a page.
+    fn move_to_window(
+        &mut self,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Self> {
+        let pdf = self.pdf.take().map(|(file, _)| file);
+        // The engine put its view in this window, so there the page has to load again.
+        if self.shows_native_view() {
+            let url = self.url.to_string();
+            return cx.new(|cx| {
+                let mut moved = Self::new(None, self.storage.clone(), workspace, window, cx);
+                moved.auto_reload_override = self.auto_reload_override;
+                for script in &self.startup_scripts {
+                    moved.add_startup_script(script);
+                }
+                moved.set_zoom(self.zoom, cx);
+                if !url.is_empty() {
+                    moved.navigate(&url, window, cx);
+                }
+                if let Some(file) = pdf {
+                    moved.show_pdf_file(file, cx);
+                }
+                moved
+            });
+        }
+
+        self._event_task = Task::ready(());
+        self._request_task = Task::ready(());
+        self.hide();
+        // Dropping what the page asks answers it.
+        self.dialogs.clear();
+        let mut engine = self.engine.take();
+        if let Some(engine) = engine.as_mut() {
+            if self.script_dialog.take().is_some() {
+                engine.answer_dialog(false, None);
+            }
+            if self.find_bar.take().is_some() {
+                engine.stop_finding();
+            }
+        }
+        let engine = engine.ok_or_else(|| self.engine_error.take().unwrap_or_default());
+        let moved = cx.new(|cx| {
+            let (_, no_streams) = engine_channels();
+            let mut moved = Self::with_engine(engine, no_streams, workspace, window, cx);
+            moved.streams = self.streams.clone();
+            (moved._event_task, moved._request_task) =
+                Self::listen(moved.streams.clone(), window, cx);
+            moved.title = self.title.clone();
+            moved.url = self.url.clone();
+            moved.loading = self.loading;
+            moved.progress = self.progress;
+            moved.can_go_back = self.can_go_back;
+            moved.can_go_forward = self.can_go_forward;
+            moved.crash = self.crash.take();
+            moved.load_error = self.load_error.take();
+            moved.zoom = self.zoom;
+            moved.zoom_percent = self.zoom_percent;
+            moved.device = self.device;
+            moved.device_scale = self.device_scale;
+            moved.favicon = self.favicon.clone();
+            moved.auto_reload_override = self.auto_reload_override;
+            moved.storage = self.storage.clone();
+            moved.forwarded_origins = std::mem::take(&mut self.forwarded_origins);
+            moved.startup_scripts = std::mem::take(&mut self.startup_scripts);
+            moved.deferred_url = self.deferred_url.take();
+            moved.downloads = std::mem::take(&mut self.downloads);
+            moved.dismissed_downloads = std::mem::take(&mut self.dismissed_downloads);
+            moved.is_dev_tools = self.is_dev_tools;
+            moved.dev_tools = self.dev_tools.take();
+            moved.inspected_page = self.inspected_page.take();
+            moved.address_bar.update(cx, |editor, cx| {
+                editor.set_text(self.url.clone(), window, cx)
+            });
+            if let Some(file) = pdf {
+                moved.show_pdf_file(file, cx);
+            }
+            cx.defer_in(window, |moved, _, cx| moved.update_auto_reload(cx));
+            moved
+        });
+        let (dev_tools, inspected_page) = {
+            let moved = moved.read(cx);
+            (moved.dev_tools.clone(), moved.inspected_page.clone())
+        };
+        if let Some(tools) = dev_tools.and_then(|tools| tools.upgrade()) {
+            tools.update(cx, |tools, _| {
+                tools.inspected_page = Some(moved.downgrade())
+            });
+        }
+        if let Some(page) = inspected_page.and_then(|page| page.upgrade()) {
+            page.update(cx, |page, _| page.dev_tools = Some(moved.downgrade()));
+        }
+        moved
+    }
+
     fn hide(&mut self) {
         self.shown = false;
         if let Some(engine) = self.engine.as_mut() {
@@ -4608,6 +4719,27 @@ impl Item for BrowserView {
             return Some(Icon::new(webview.icon));
         }
         self.favicon.is_none().then(|| Icon::new(IconName::Public))
+    }
+
+    fn window_transfer(&self, _: &App) -> WindowTransfer {
+        // What owns a web view or an agent's tab keeps hold of this view.
+        if self.webview.is_some()
+            || self.agent.is_some()
+            || (self.is_dev_tools && self.shows_native_view())
+        {
+            WindowTransfer::None
+        } else {
+            WindowTransfer::Move
+        }
+    }
+
+    fn open_in_window(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        Task::ready(Some(self.move_to_window(workspace.downgrade(), window, cx)))
     }
 
     fn added_to_workspace(
@@ -6616,6 +6748,57 @@ mod tests {
             chosen.try_recv().unwrap(),
             Some(Some(vec![PathBuf::from("/tmp/a.png")]))
         );
+    }
+
+    #[gpui::test]
+    async fn test_pages_move_to_another_window(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("https://example.com", &workspace, cx);
+        cx.run_until_parked();
+        let send = |event| {
+            let events = log.borrow().events.clone().unwrap();
+            events.unbounded_send(event).unwrap();
+        };
+        send(BrowserEvent::TitleChanged("Example".into()));
+        cx.dispatch_action(ToggleDevTools);
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&view, true, true, window, cx);
+        });
+        take_calls(&log);
+
+        cx.dispatch_action(workspace::pane::MoveTabToNewWindow);
+        cx.run_until_parked();
+        let moved = cx.update(|_, cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .filter_map(|window| {
+                    let workspace = window.read(cx).ok()?.workspace().read(cx);
+                    workspace.active_item_as::<BrowserView>(cx)
+                })
+                .find(|moved| !moved.read(cx).is_dev_tools)
+                .unwrap()
+        });
+        assert_ne!(moved, view);
+        assert!(
+            !take_calls(&log)
+                .iter()
+                .any(|call| call.starts_with("navigate")),
+            "the page should not load again"
+        );
+        send(BrowserEvent::LoadingChanged(true));
+        cx.run_until_parked();
+        let moved_id = moved.entity_id();
+        moved.read_with(cx, |moved, cx| {
+            assert_eq!(moved.title(), "Example");
+            assert_eq!(moved.url(), "https://example.com");
+            assert!(moved.loading, "the view in the new window gets the events");
+            let tools = moved.dev_tools.as_ref().unwrap().upgrade().unwrap();
+            let inspected = tools.read(cx).inspected_page.as_ref().unwrap();
+            assert_eq!(inspected.entity_id(), moved_id);
+        });
     }
 
     #[gpui::test]

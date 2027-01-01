@@ -28,12 +28,16 @@ use util::paths::PathExt;
 
 use workspace::{
     Item, ItemNavHistory, Workspace,
-    item::{ItemEvent, SaveOptions},
+    item::{ItemEvent, SaveOptions, WindowTransfer},
     searchable::SearchableItemHandle,
 };
 
 pub struct TextDiffView {
     diff_editor: Entity<SplittableEditor>,
+    clipboard_buffer: Entity<Buffer>,
+    source_editor: Entity<Editor>,
+    source_buffer: Entity<Buffer>,
+    diff_buffer: Entity<BufferDiff>,
     title: SharedString,
     path: Option<SharedString>,
     buffer_changes_tx: watch::Sender<()>,
@@ -235,6 +239,10 @@ impl TextDiffView {
 
         Self {
             diff_editor,
+            clipboard_buffer: clipboard_buffer.clone(),
+            source_editor: source_editor.clone(),
+            source_buffer: source_buffer.clone(),
+            diff_buffer: diff_buffer.clone(),
             title: t!(
                 "Clipboard ↔ {location}",
                 location = selection_location_title
@@ -402,6 +410,45 @@ impl Item for TextDiffView {
     ) -> bool {
         self.diff_editor
             .update(cx, |editor, cx| editor.navigate(data, window, cx))
+    }
+
+    fn window_transfer(&self, _: &App) -> WindowTransfer {
+        WindowTransfer::Copy
+    }
+
+    fn open_in_window(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>> {
+        let project = workspace.read(cx).project().clone();
+        let multibuffer = self.diff_editor.read(cx).rhs_editor().read(cx).buffer();
+        let snapshot = multibuffer.read(cx).snapshot(cx);
+        let Some(source_range) = snapshot
+            .excerpts()
+            .next()
+            .map(|excerpt| excerpt.context.to_point(self.source_buffer.read(cx)))
+        else {
+            return Task::ready(None);
+        };
+        Task::ready(Some(cx.new(|cx| {
+            let view = Self::new(
+                self.clipboard_buffer.clone(),
+                self.source_editor.clone(),
+                self.source_buffer.clone(),
+                source_range,
+                self.diff_buffer.clone(),
+                project,
+                workspace,
+                window,
+                cx,
+            );
+            view.diff_editor.update(cx, |editor, cx| {
+                editor.show_position_of(&self.diff_editor, window, cx)
+            });
+            view
+        })))
     }
 
     fn added_to_workspace(

@@ -197,6 +197,14 @@ pub struct CloseConfirmation {
     pub confirm_button: SharedString,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowTransfer {
+    None,
+    Copy,
+    /// There can only be one, so the original has to close.
+    Move,
+}
+
 pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     type Event;
 
@@ -289,6 +297,27 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
 
     fn can_split(&self) -> bool {
         false
+    }
+    /// How this can get to another window of the project.
+    fn window_transfer(&self, _cx: &App) -> WindowTransfer {
+        if self.can_split() {
+            WindowTransfer::Copy
+        } else {
+            WindowTransfer::None
+        }
+    }
+    /// Makes the item that shows the same in `window`, which has `workspace`. An item can't change
+    /// windows itself, because it observes the one it was made in.
+    fn open_in_window(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Self>>>
+    where
+        Self: Sized,
+    {
+        self.clone_on_split(workspace.read(cx).database_id(), window, cx)
     }
     fn clone_on_split(
         &self,
@@ -543,6 +572,13 @@ pub trait ItemHandle: 'static + Send {
     fn buffer_kind(&self, cx: &App) -> ItemBufferKind;
     fn boxed_clone(&self) -> Box<dyn ItemHandle>;
     fn can_split(&self, cx: &App) -> bool;
+    fn window_transfer(&self, cx: &App) -> WindowTransfer;
+    fn open_in_window(
+        &self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Option<Box<dyn ItemHandle>>>;
     fn clone_on_split(
         &self,
         workspace_id: Option<WorkspaceId>,
@@ -763,6 +799,23 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn can_split(&self, cx: &App) -> bool {
         self.read(cx).can_split()
+    }
+
+    fn window_transfer(&self, cx: &App) -> WindowTransfer {
+        self.read(cx).window_transfer(cx)
+    }
+
+    fn open_in_window(
+        &self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Option<Box<dyn ItemHandle>>> {
+        let task = self.update(cx, |item, cx| item.open_in_window(workspace, window, cx));
+        cx.background_spawn(async move {
+            task.await
+                .map(|handle| Box::new(handle) as Box<dyn ItemHandle>)
+        })
     }
 
     fn clone_on_split(
