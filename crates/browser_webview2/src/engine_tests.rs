@@ -11,7 +11,7 @@ use browser::{
     ScriptWorld, WebviewBootstrap, WebviewOptions,
 };
 use futures::channel::mpsc;
-use gpui::{DevicePixels, NativeViewVisual, Point, TestAppContext};
+use gpui::{Bounds, DevicePixels, NativeViewVisual, Point, TestAppContext, point, size};
 use serde_json::json;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -238,6 +238,28 @@ impl TestPage {
         });
     }
 
+    fn pixel_ratio(&mut self, cx: &mut TestAppContext) -> f64 {
+        self.evaluate(cx, "return window.devicePixelRatio")
+            .as_f64()
+            .expect("the ratio is a number")
+    }
+
+    /// A new zoom factor reaches the page asynchronously.
+    fn wait_for_pixel_ratio(&mut self, cx: &mut TestAppContext, expected: f64) {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let ratio = self.pixel_ratio(cx);
+            if (ratio - expected).abs() < 0.01 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the page's pixel ratio stayed {ratio}, not {expected}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn evaluate(&mut self, cx: &mut TestAppContext, script: &str) -> serde_json::Value {
         let result = self.engine.evaluate(script, ScriptWorld::Page);
         wait_for_script(cx, result)
@@ -312,6 +334,29 @@ fn test_pages_load_report_and_run_scripts(cx: &mut TestAppContext) {
         Err(_) => panic!("the engine dropped the script"),
     });
     assert!(error.to_string().contains("nope"), "{error:#}");
+}
+
+#[gpui::test]
+fn test_pages_zoom_with_the_tab_and_the_window(cx: &mut TestAppContext) {
+    let window = TestWindow::new();
+    let mut page = TestPage::new(&window, cx);
+    let bounds = Bounds::new(
+        point(DevicePixels(0), DevicePixels(0)),
+        size(DevicePixels(400), DevicePixels(300)),
+    );
+    page.engine.place(bounds, 1., 1.);
+    page.load(cx, "<p>zoom");
+    let unzoomed = page.pixel_ratio(cx);
+
+    page.engine.place(bounds, 1.5, 1.5);
+    page.wait_for_pixel_ratio(cx, unzoomed * 1.5);
+
+    // The tab's zoom multiplies the window's.
+    page.engine.set_zoom(2.);
+    page.wait_for_pixel_ratio(cx, unzoomed * 3.);
+
+    page.engine.place(bounds, 1., 1.);
+    page.wait_for_pixel_ratio(cx, unzoomed * 2.);
 }
 
 #[gpui::test]

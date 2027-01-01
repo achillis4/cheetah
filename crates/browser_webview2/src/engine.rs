@@ -181,6 +181,9 @@ struct Page {
     /// The content area in device pixels from the window's top left.
     bounds: Option<Bounds<DevicePixels>>,
     scale_factor: f32,
+    /// The GPUI window's zoom. The page's zoom factor is the tab's zoom times this, so that the
+    /// page scales with the rest of the window.
+    window_zoom: f32,
     visible: bool,
     /// What to do once the controller exists.
     pending_url: Option<String>,
@@ -221,6 +224,7 @@ impl Page {
             running: true,
             bounds: None,
             scale_factor,
+            window_zoom: 1.,
             visible: true,
             pending_url: None,
             pending_focus: false,
@@ -269,6 +273,41 @@ struct Controller {
 }
 
 impl WebView2Engine {
+    pub(crate) fn place(
+        &mut self,
+        device_bounds: Bounds<DevicePixels>,
+        scale_factor: f32,
+        window_zoom: f32,
+    ) {
+        let controller = {
+            let mut page = self.page.borrow_mut();
+            if page.bounds == Some(device_bounds)
+                && page.scale_factor == scale_factor
+                && page.window_zoom == window_zoom
+            {
+                return;
+            }
+            page.bounds = Some(device_bounds);
+            page.scale_factor = scale_factor;
+            let new_page_zoom = (page.window_zoom != window_zoom)
+                .then(|| page.settings.zoom.unwrap_or(1.) * window_zoom);
+            page.window_zoom = window_zoom;
+            if let Err(error) = page.visual.set_origin(device_bounds.origin) {
+                log::error!("WebView2, placing a page: {error:#}");
+            }
+            page.controller
+                .clone()
+                .map(|controller| (controller, new_page_zoom))
+        };
+        if let Some((controller, new_page_zoom)) = controller {
+            unsafe { controller.controller.SetBounds(rect(device_bounds)) }
+                .log_webview2_error("resizing a page");
+            if let Some(zoom) = new_page_zoom {
+                apply_zoom(&controller, zoom).log_webview2_error("zooming with the window");
+            }
+        }
+    }
+
     pub(crate) fn new(
         channels: EngineChannels,
         environment: &SharedEnvironment,
@@ -603,7 +642,7 @@ fn attach(
         let settings: ICoreWebView2Settings2 = controller.webview.Settings()?.cast()?;
         read_string(|value| settings.UserAgent(value))?
     };
-    let (bounds, visible, url, focus, settings) = {
+    let (bounds, visible, url, focus, settings, window_zoom) = {
         let mut page = page_rc.borrow_mut();
         page.controller = Some(controller.clone());
         page.default_user_agent = Some(default_user_agent.clone());
@@ -613,10 +652,11 @@ fn attach(
             page.pending_url.take(),
             std::mem::take(&mut page.pending_focus),
             page.settings.clone(),
+            page.window_zoom,
         )
     };
-    if let Some(zoom) = settings.zoom {
-        apply_zoom(&controller, zoom)?;
+    if settings.zoom.is_some() || window_zoom != 1. {
+        apply_zoom(&controller, settings.zoom.unwrap_or(1.) * window_zoom)?;
     }
     if let Some(user_agent) = &settings.user_agent {
         apply_user_agent(&controller, user_agent.as_deref(), &default_user_agent)?;
@@ -1126,6 +1166,7 @@ impl BrowserEngine for WebView2Engine {
 
     fn set_bounds(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
         let scale_factor = window.scale_factor();
+        let window_zoom = window.zoom();
         let device_bounds = Bounds {
             origin: point(
                 DevicePixels((bounds.origin.x.as_f32() * scale_factor).round() as i32),
@@ -1136,22 +1177,7 @@ impl BrowserEngine for WebView2Engine {
                 DevicePixels((bounds.size.height.as_f32() * scale_factor).round() as i32),
             ),
         };
-        let controller = {
-            let mut page = self.page.borrow_mut();
-            if page.bounds == Some(device_bounds) && page.scale_factor == scale_factor {
-                return;
-            }
-            page.bounds = Some(device_bounds);
-            page.scale_factor = scale_factor;
-            if let Err(error) = page.visual.set_origin(device_bounds.origin) {
-                log::error!("WebView2, placing a page: {error:#}");
-            }
-            page.controller.clone()
-        };
-        if let Some(controller) = controller {
-            unsafe { controller.controller.SetBounds(rect(device_bounds)) }
-                .log_webview2_error("resizing a page");
-        }
+        self.place(device_bounds, scale_factor, window_zoom);
     }
 
     fn set_visible(&mut self, visible: bool) {
@@ -1360,9 +1386,13 @@ impl BrowserEngine for WebView2Engine {
     }
 
     fn set_zoom(&mut self, zoom: f32) {
-        self.page.borrow_mut().settings.zoom = Some(zoom);
+        let window_zoom = {
+            let mut page = self.page.borrow_mut();
+            page.settings.zoom = Some(zoom);
+            page.window_zoom
+        };
         if let Some(controller) = self.controller() {
-            apply_zoom(&controller, zoom).log_webview2_error("zooming");
+            apply_zoom(&controller, zoom * window_zoom).log_webview2_error("zooming");
         }
     }
 
