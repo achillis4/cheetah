@@ -708,6 +708,20 @@ pub struct NativeViewHole {
     pub occluders: Vec<Bounds<Pixels>>,
 }
 
+/// A DirectComposition visual below the window's GPUI content, where a native view such as a
+/// web view draws. It shows through the window's native view holes, and leaves the window when
+/// dropped.
+#[cfg(target_os = "windows")]
+pub trait NativeViewVisual {
+    /// The `IDCompositionVisual` to draw in.
+    fn visual(&self) -> windows::core::IUnknown;
+    /// Moves the visual's top left to `origin`, in device pixels from the top left of the
+    /// window's client area, and commits.
+    fn set_origin(&self, origin: Point<DevicePixels>) -> anyhow::Result<()>;
+    /// Commits what the native view changed in the visual.
+    fn commit(&self) -> anyhow::Result<()>;
+}
+
 impl NativeViewHole {
     /// Whether mouse events at `position` belong to the native view.
     pub fn passes_through(&self, position: Point<Pixels>) -> bool {
@@ -852,6 +866,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Where native views below the window's GPUI view show through, after each frame that has
     /// or had such holes. Platforms without native view holes ignore it.
     fn set_native_view_holes(&self, _holes: Vec<NativeViewHole>) {}
+    /// A visual for a native view, below the window's GPUI content.
+    #[cfg(target_os = "windows")]
+    fn create_native_view_visual(&self) -> anyhow::Result<Box<dyn NativeViewVisual>> {
+        anyhow::bail!("this window can't show native views")
+    }
     fn on_close(&self, callback: Box<dyn FnOnce()>);
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}

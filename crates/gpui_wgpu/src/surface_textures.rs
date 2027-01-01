@@ -124,7 +124,7 @@ impl SurfaceTextures {
 
 #[cfg(not(target_os = "macos"))]
 fn surface_frame(surface: &PaintSurface) -> Option<&SurfaceFrame> {
-    Some(&surface.frame)
+    surface.frame.as_ref()
 }
 
 /// Surfaces hold CoreVideo buffers on macOS, where this renderer is only compiled, not used.

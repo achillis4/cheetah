@@ -5157,7 +5157,7 @@ impl Window {
         let content_mask = self.snapped_content_mask();
         self.next_frame.scene.insert_primitive(crate::PaintSurface {
             order: 0,
-            frame,
+            frame: Some(frame),
             bounds,
             content_mask,
         });
@@ -5188,7 +5188,6 @@ impl Window {
     /// mouse events in the hole to the native view.
     ///
     /// This method should only be called as part of the paint phase of element drawing.
-    #[cfg(target_os = "macos")]
     pub fn paint_native_view_hole(&mut self, hitbox: &Hitbox) {
         use crate::PaintSurface;
 
@@ -5200,8 +5199,18 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
+            #[cfg(target_os = "macos")]
             image_buffer: None,
+            #[cfg(not(target_os = "macos"))]
+            frame: None,
         });
+    }
+
+    /// A visual below the window's GPUI content for a native view to draw in, showing through
+    /// the holes painted with [`Window::paint_native_view_hole`].
+    #[cfg(target_os = "windows")]
+    pub fn create_native_view_visual(&self) -> Result<Box<dyn crate::NativeViewVisual>> {
+        self.platform_window.create_native_view_visual()
     }
 
     /// Tells the platform window where native views show through, and which hitboxes inserted

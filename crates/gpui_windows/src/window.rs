@@ -991,6 +991,10 @@ impl PlatformWindow for WindowsWindow {
             .set(Some(callback));
     }
 
+    fn create_native_view_visual(&self) -> Result<Box<dyn NativeViewVisual>> {
+        self.state.renderer.borrow().create_native_view_visual()
+    }
+
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
         self.0
             .state

@@ -920,8 +920,10 @@ impl From<PolychromeSprite> for Primitive {
 #[allow(missing_docs)]
 pub struct PaintSurface {
     pub order: DrawOrder,
+    /// `None` clears the area to transparent, showing the native views placed below the window's
+    /// GPUI view there. See [`crate::Window::paint_native_view_hole`].
     #[cfg(not(target_os = "macos"))]
-    pub frame: crate::SurfaceFrame,
+    pub frame: Option<crate::SurfaceFrame>,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     /// `None` clears the area to transparent, showing the native views placed below the window's
@@ -935,6 +937,12 @@ impl PaintSurface {
     #[cfg(target_os = "macos")]
     pub fn is_hole(&self) -> bool {
         self.image_buffer.is_none()
+    }
+
+    /// Whether this surface clears its area instead of drawing an image.
+    #[cfg(not(target_os = "macos"))]
+    pub fn is_hole(&self) -> bool {
+        self.frame.is_none()
     }
 }
 

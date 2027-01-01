@@ -22,7 +22,7 @@ fn frame(surface_id: SurfaceId, width: u32, height: u32, pixels: &[[u8; 4]]) -> 
 fn surface(frame: &SurfaceFrame, x: f32, y: f32) -> PaintSurface {
     PaintSurface {
         order: 0,
-        frame: frame.clone(),
+        frame: Some(frame.clone()),
         bounds: rectangle(x, y, frame.width() as f32, frame.height() as f32),
         content_mask: ContentMask {
             bounds: rectangle(0., 0., TARGET_SIZE as f32, TARGET_SIZE as f32),

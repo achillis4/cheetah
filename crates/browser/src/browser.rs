@@ -3735,7 +3735,6 @@ impl Render for BrowserView {
                 if let Some(frame) = frame {
                     window.paint_surface_frame(bounds, frame);
                 }
-                #[cfg(target_os = "macos")]
                 if let Some(hole) = &hole {
                     window.paint_native_view_hole(hole);
                 }

@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, RECT},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -125,7 +125,46 @@ impl Drop for Annotation<'_> {
 struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
+    root_visual: IDCompositionVisual,
+    /// Holds the visuals of native views, such as web views, below GPUI's drawing.
+    native_views: IDCompositionVisual,
     comp_visual: IDCompositionVisual,
+}
+
+/// A native view's visual in [`DirectComposition::native_views`].
+struct CompositionNativeView {
+    device: IDCompositionDevice,
+    container: IDCompositionVisual,
+    visual: IDCompositionVisual,
+}
+
+impl NativeViewVisual for CompositionNativeView {
+    fn visual(&self) -> windows::core::IUnknown {
+        self.visual.clone().into()
+    }
+
+    fn set_origin(&self, origin: Point<DevicePixels>) -> Result<()> {
+        unsafe {
+            self.visual.SetOffsetX2(origin.x.0 as f32)?;
+            self.visual.SetOffsetY2(origin.y.0 as f32)?;
+            self.device.Commit()?;
+        }
+        Ok(())
+    }
+
+    fn commit(&self) -> Result<()> {
+        unsafe { self.device.Commit() }?;
+        Ok(())
+    }
+}
+
+impl Drop for CompositionNativeView {
+    fn drop(&mut self) {
+        unsafe {
+            self.container.RemoveVisual(&self.visual).log_err();
+            self.device.Commit().log_err();
+        }
+    }
 }
 
 impl DirectXRendererDevices {
@@ -853,10 +892,35 @@ impl DirectXRenderer {
         )
     }
 
+    /// Clears native view holes to transparent, so that the native views' visuals below GPUI's
+    /// show through. Frames handed over by engines aren't drawn on Windows.
     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
+        let holes: Vec<RECT> = surfaces
+            .iter()
+            .filter(|surface| surface.is_hole())
+            .map(|surface| {
+                let bounds = surface.bounds.intersect(&surface.content_mask.bounds);
+                RECT {
+                    left: bounds.origin.x.0.floor() as i32,
+                    top: bounds.origin.y.0.floor() as i32,
+                    right: (bounds.origin.x.0 + bounds.size.width.0).ceil() as i32,
+                    bottom: (bounds.origin.y.0 + bounds.size.height.0).ceil() as i32,
+                }
+            })
+            .filter(|rect| rect.right > rect.left && rect.bottom > rect.top)
+            .collect();
+        if holes.is_empty() {
             return Ok(());
         }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let context: ID3D11DeviceContext1 = devices.device_context.cast()?;
+        let render_target_view = self
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.render_target_view.as_ref())
+            .context("missing render target view")?;
+        let transparent = [0.0f32; 4];
+        unsafe { context.ClearView(render_target_view, &transparent, Some(&holes)) };
         Ok(())
     }
 
@@ -903,6 +967,15 @@ impl DirectXRenderer {
                 is_bgr: render_params.GetPixelGeometry() == DWRITE_PIXEL_GEOMETRY_BGR,
             }
         })
+    }
+
+    /// A visual below GPUI's drawing for a native view. After a lost device, views made
+    /// before it no longer show: the visual belongs to the old composition device.
+    pub(crate) fn create_native_view_visual(&self) -> Result<Box<dyn NativeViewVisual>> {
+        self.direct_composition
+            .as_ref()
+            .context("DirectComposition is turned off for this window")?
+            .create_native_view_visual()
     }
 
     pub(crate) fn mark_drawable(&mut self) {
@@ -1056,11 +1129,19 @@ impl DirectComposition {
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
+        let root_visual = unsafe { comp_device.CreateVisual() }?;
+        let native_views = unsafe { comp_device.CreateVisual() }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
+        unsafe {
+            root_visual.AddVisual(&native_views, false, None::<&IDCompositionVisual>)?;
+            root_visual.AddVisual(&comp_visual, true, &native_views)?;
+        }
 
         Ok(Self {
             comp_device,
             comp_target,
+            root_visual,
+            native_views,
             comp_visual,
         })
     }
@@ -1068,10 +1149,24 @@ impl DirectComposition {
     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
         unsafe {
             self.comp_visual.SetContent(swap_chain)?;
-            self.comp_target.SetRoot(&self.comp_visual)?;
+            self.comp_target.SetRoot(&self.root_visual)?;
             self.comp_device.Commit()?;
         }
         Ok(())
+    }
+
+    fn create_native_view_visual(&self) -> Result<Box<dyn NativeViewVisual>> {
+        let visual = unsafe { self.comp_device.CreateVisual() }?;
+        unsafe {
+            self.native_views
+                .AddVisual(&visual, true, None::<&IDCompositionVisual>)?;
+            self.comp_device.Commit()?;
+        }
+        Ok(Box::new(CompositionNativeView {
+            device: self.comp_device.clone(),
+            container: self.native_views.clone(),
+            visual,
+        }))
     }
 }
 
