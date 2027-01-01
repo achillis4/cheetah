@@ -89,6 +89,7 @@ pub fn init(cx: &mut App) {
 /// files, since the last to register is asked first.
 pub fn register_custom_editors(cx: &mut App) {
     workspace::register_project_item::<custom_editors::CustomEditor>(cx);
+    workspace::register_serializable_item::<custom_editors::CustomEditor>(cx);
 }
 
 /// What the UI calls on an extension.
@@ -1084,6 +1085,99 @@ mod tests {
             .update(|cx| UiProxy.document_text("test".into(), handle, cx))
             .unwrap_err();
         assert!(error.to_string().contains("binary"), "{error}");
+    }
+
+    #[gpui::test]
+    async fn test_custom_editors_are_restored(cx: &mut TestAppContext) {
+        let (_engine_log, extension_log, workspace, mut cx) = setup(cx).await;
+        let cx = &mut cx;
+        let item_id: workspace::ItemId = 5;
+        let (workspace_db, editor_db) = cx.update(|_, cx| {
+            (
+                workspace::WorkspaceDb::global(cx),
+                custom_editors::persistence::CustomEditorDb::global(cx),
+            )
+        });
+        let workspace_id = workspace_db.next_id().await.unwrap();
+        editor_db
+            .save_custom_editor(
+                item_id,
+                workspace_id,
+                path!("/root/notes/a.shout").into(),
+                "test".into(),
+                "shout".into(),
+            )
+            .await
+            .unwrap();
+
+        // The extension loads after the workspace starts restoring its tabs.
+        let restored = workspace.update_in(cx, |workspace, window, cx| {
+            <custom_editors::CustomEditor as workspace::SerializableItem>::deserialize(
+                workspace.project().clone(),
+                workspace.weak_handle(),
+                workspace_id,
+                item_id,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let manifest: ExtensionManifest = toml::from_str(
+            r#"
+            id = "test"
+            name = "Test"
+            version = "0.1.0"
+            schema_version = 1
+
+            [custom_editors.shout]
+            title = "Shouting Editor"
+            file_patterns = ["*.shout"]
+            "#,
+        )
+        .unwrap();
+        cx.update(|_, cx| {
+            register(
+                Arc::new(manifest),
+                Arc::new(FakeCalls(extension_log.clone())),
+                cx,
+            )
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        let restored = restored.await.unwrap();
+        assert_eq!(
+            cx.update(|_, cx| restored.read(cx).view_type(cx)),
+            "shout".into()
+        );
+        assert_eq!(
+            cx.update(|_, cx| restored.read(cx).tab_content_text(0, cx)),
+            "a.shout"
+        );
+
+        // A tab whose editor never loads isn't restored.
+        editor_db
+            .save_custom_editor(
+                item_id + 1,
+                workspace_id,
+                path!("/root/notes/a.shout").into(),
+                "gone".into(),
+                "shout".into(),
+            )
+            .await
+            .unwrap();
+        let missing = workspace.update_in(cx, |workspace, window, cx| {
+            <custom_editors::CustomEditor as workspace::SerializableItem>::deserialize(
+                workspace.project().clone(),
+                workspace.weak_handle(),
+                workspace_id,
+                item_id + 1,
+                window,
+                cx,
+            )
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(4));
+        assert!(missing.await.is_err());
     }
 
     #[gpui::test]

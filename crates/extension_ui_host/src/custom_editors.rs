@@ -2,7 +2,7 @@
 //! place of the text editor. Text files are read and changed through the project's buffer, so
 //! unsaved changes, saving, undo and remote projects work as they do in the text editor.
 
-use std::{ops::Range, sync::Arc, time::Duration};
+use std::{ops::Range, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result};
 use browser::{BrowserView, WebviewOptions};
@@ -10,9 +10,9 @@ use extension::{CustomEditorPriority, ExtensionManifest};
 use file_icons::FileIcons;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use gpui::{
-    App, AppContext as _, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Task,
-    TaskExt as _, WeakEntity, Window, div,
+    App, AppContext as _, AsyncWindowContext, Context, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription,
+    Task, TaskExt as _, WeakEntity, Window, div,
 };
 use language::{Bias, Buffer, BufferEvent};
 use project::{Project, ProjectEntryId, ProjectPath};
@@ -20,7 +20,8 @@ use settings::Settings as _;
 use ui::{Icon, IconName};
 use util::{ResultExt as _, rel_path::RelPath};
 use workspace::{
-    ItemSettings, MultiWorkspace, Pane, ProjectItem,
+    ItemId, ItemSettings, MultiWorkspace, Pane, ProjectItem, SerializableItem, Workspace,
+    WorkspaceId,
     item::{Item, ItemBufferKind, ItemEvent, SaveOptions},
 };
 
@@ -547,5 +548,161 @@ impl ProjectItem for CustomEditor {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::new(project, document, window, cx)
+    }
+}
+
+/// How long restoring a custom editor's tab waits for its extension to load.
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(3);
+
+impl SerializableItem for CustomEditor {
+    fn serialized_item_kind() -> &'static str {
+        "CustomEditor"
+    }
+
+    fn cleanup(
+        workspace_id: WorkspaceId,
+        alive_items: Vec<ItemId>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let db = persistence::CustomEditorDb::global(cx);
+        workspace::delete_unloaded_items(alive_items, workspace_id, "custom_editors", &db, cx)
+    }
+
+    fn deserialize(
+        project: Entity<Project>,
+        _: WeakEntity<Workspace>,
+        workspace_id: WorkspaceId,
+        item_id: ItemId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        let db = persistence::CustomEditorDb::global(cx);
+        window.spawn(cx, async move |cx| {
+            let (path, extension, view_type) = db
+                .get_custom_editor(item_id, workspace_id)?
+                .context("no custom editor to restore")?;
+            let (worktree, path) = project
+                .update(cx, |project, cx| {
+                    project.find_or_create_worktree(PathBuf::from(path), false, cx)
+                })
+                .await?;
+            let project_path = ProjectPath {
+                worktree_id: worktree.read_with(cx, |worktree, _| worktree.id()),
+                path,
+            };
+            // Extensions load in the background while the workspace is restored.
+            let find = |cx: &mut AsyncWindowContext| {
+                cx.update(|_, cx| {
+                    cx.try_global::<ExtensionUi>()?
+                        .custom_editors
+                        .iter()
+                        .find(|editor| {
+                            *editor.extension == *extension && *editor.view_type == *view_type
+                        })
+                        .cloned()
+                })
+                .ok()
+                .flatten()
+            };
+            let started = cx.background_executor().now();
+            let editor = loop {
+                if let Some(editor) = find(cx) {
+                    break editor;
+                }
+                anyhow::ensure!(
+                    cx.background_executor().now() - started < RESTORE_TIMEOUT,
+                    "the extension {extension} has no custom editor {view_type}"
+                );
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            };
+            let document = cx
+                .update(|_, cx| CustomEditorDocument::open(&project, project_path, editor, cx))?
+                .await?;
+            cx.update(|window, cx| cx.new(|cx| Self::new(project, document, window, cx)))
+        })
+    }
+
+    fn serialize(
+        &mut self,
+        workspace: &mut Workspace,
+        item_id: ItemId,
+        _: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<()>>> {
+        let workspace_id = workspace.database_id()?;
+        let document = self.document.read(cx);
+        let path = self
+            .project
+            .read(cx)
+            .absolute_path(&document.project_path, cx)?
+            .to_string_lossy()
+            .into_owned();
+        let extension = document.editor.extension.to_string();
+        let view_type = document.editor.view_type.to_string();
+        let db = persistence::CustomEditorDb::global(cx);
+        Some(cx.background_spawn(async move {
+            db.save_custom_editor(item_id, workspace_id, path, extension, view_type)
+                .await
+        }))
+    }
+
+    fn should_serialize(&self, _: &Self::Event) -> bool {
+        false
+    }
+}
+
+pub(crate) mod persistence {
+    use db::{query, sqlez::domain::Domain, sqlez_macros::sql};
+    use workspace::{ItemId, WorkspaceDb, WorkspaceId};
+
+    pub struct CustomEditorDb(db::sqlez::thread_safe_connection::ThreadSafeConnection);
+
+    impl Domain for CustomEditorDb {
+        const NAME: &str = stringify!(CustomEditorDb);
+
+        const MIGRATIONS: &[&str] = &[sql!(
+            CREATE TABLE custom_editors (
+                workspace_id INTEGER,
+                item_id INTEGER UNIQUE,
+                path TEXT NOT NULL,
+                extension TEXT NOT NULL,
+                view_type TEXT NOT NULL,
+
+                PRIMARY KEY(workspace_id, item_id),
+                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                ON DELETE CASCADE
+            ) STRICT;
+        )];
+    }
+
+    db::static_connection!(CustomEditorDb, [WorkspaceDb]);
+
+    impl CustomEditorDb {
+        query! {
+            pub async fn save_custom_editor(
+                item_id: ItemId,
+                workspace_id: WorkspaceId,
+                path: String,
+                extension: String,
+                view_type: String
+            ) -> Result<()> {
+                INSERT OR REPLACE INTO custom_editors(item_id, workspace_id, path, extension, view_type)
+                VALUES (?, ?, ?, ?, ?)
+            }
+        }
+
+        query! {
+            pub fn get_custom_editor(
+                item_id: ItemId,
+                workspace_id: WorkspaceId
+            ) -> Result<Option<(String, String, String)>> {
+                SELECT path, extension, view_type
+                FROM custom_editors
+                WHERE item_id = ? AND workspace_id = ?
+            }
+        }
     }
 }
