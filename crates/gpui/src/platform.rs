@@ -722,6 +722,10 @@ pub trait NativeViewVisual {
     fn commit(&self) -> anyhow::Result<()>;
     /// Another visual in the same window, for a page the native view opens, such as a popup.
     fn create_sibling(&self) -> anyhow::Result<Box<dyn NativeViewVisual>>;
+    /// Calls `callback` when the window replaced the visual, as it does after the graphics
+    /// device is lost. [`Self::visual`] then returns the new one, which the native view must
+    /// draw in instead.
+    fn on_replaced(&self, callback: Box<dyn Fn()>);
 }
 
 impl NativeViewHole {

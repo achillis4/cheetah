@@ -277,6 +277,12 @@ struct Controller {
 }
 
 impl WebView2Engine {
+    #[cfg(test)]
+    pub(crate) fn root_visual_target(&self) -> Option<windows_core::IUnknown> {
+        let controller = self.page.borrow().controller.clone()?;
+        unsafe { controller.composition.RootVisualTarget() }.ok()
+    }
+
     pub(crate) fn place(
         &mut self,
         device_bounds: Bounds<DevicePixels>,
@@ -521,6 +527,21 @@ fn create_controller(
     Ok(())
 }
 
+fn draw_in_new_visual(page: &Weak<RefCell<Page>>) -> Result<()> {
+    let Some(page) = page.upgrade() else {
+        return Ok(());
+    };
+    let (controller, visual) = {
+        let page = page.borrow();
+        (page.controller.clone(), page.visual.visual())
+    };
+    if let Some(controller) = controller {
+        unsafe { controller.composition.SetRootVisualTarget(&visual) }?;
+        page.borrow().visual.commit()?;
+    }
+    Ok(())
+}
+
 /// Opens a page's popup as a new page next to it, in the same profile.
 fn open_popup(
     page: &Weak<RefCell<Page>>,
@@ -630,6 +651,23 @@ fn attach(
     };
     unsafe { controller.composition.SetRootVisualTarget(&visual) }?;
     page_rc.borrow().visual.commit()?;
+    // After a lost graphics device, the window gives the page a visual in its new tree.
+    page_rc.borrow().visual.on_replaced(Box::new({
+        let page = page.clone();
+        let executor = requests.executor.clone();
+        move || {
+            let page = page.clone();
+            executor
+                .spawn(async move {
+                    if let Err(error) = draw_in_new_visual(&page) {
+                        log::error!(
+                            "WebView2, showing a page again after a lost device: {error:#}"
+                        );
+                    }
+                })
+                .detach();
+        }
+    }));
     add_event_handlers(&controller, page, events)?;
     page_requests::add_request_handlers(&controller.webview, requests)?;
     let (webview_options, environment, requests) = {

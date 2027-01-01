@@ -1,4 +1,6 @@
 use std::{
+    cell::RefCell,
+    rc::{Rc, Weak},
     slice,
     sync::{Arc, OnceLock},
 };
@@ -34,6 +36,8 @@ use backdrop::BackdropResources;
 
 #[cfg(test)]
 mod backdrop_tests;
+#[cfg(test)]
+mod native_view_tests;
 
 pub(crate) struct FontInfo {
     pub gamma_ratios: [f32; 4],
@@ -50,6 +54,11 @@ pub(crate) struct DirectXRenderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    /// Kept apart from `direct_composition`, which is gone while a lost device is recovered.
+    disable_direct_composition: bool,
+    /// Every native view made in this window, in the order they were stacked, so that they can
+    /// be given visuals in a new composition tree after a lost device.
+    native_view_slots: NativeViewSlots,
     font_info: &'static FontInfo,
 
     width: u32,
@@ -131,58 +140,89 @@ struct DirectComposition {
     comp_visual: IDCompositionVisual,
 }
 
-/// A native view's visual in [`DirectComposition::native_views`].
-struct CompositionNativeView {
+type NativeViewSlots = Rc<RefCell<Vec<Weak<RefCell<NativeViewSlot>>>>>;
+
+/// Where a native view draws. After a lost device, the renderer replaces all of it.
+struct NativeViewSlot {
     device: IDCompositionDevice,
     container: IDCompositionVisual,
     visual: IDCompositionVisual,
+    origin: Point<DevicePixels>,
+    on_replaced: Option<Rc<dyn Fn()>>,
+}
+
+/// A native view's visual in [`DirectComposition::native_views`].
+struct CompositionNativeView {
+    slot: Rc<RefCell<NativeViewSlot>>,
+    slots: NativeViewSlots,
 }
 
 impl NativeViewVisual for CompositionNativeView {
     fn visual(&self) -> windows::core::IUnknown {
-        self.visual.clone().into()
+        self.slot.borrow().visual.clone().into()
     }
 
     fn set_origin(&self, origin: Point<DevicePixels>) -> Result<()> {
+        let mut slot = self.slot.borrow_mut();
+        slot.origin = origin;
         unsafe {
-            self.visual.SetOffsetX2(origin.x.0 as f32)?;
-            self.visual.SetOffsetY2(origin.y.0 as f32)?;
-            self.device.Commit()?;
+            slot.visual.SetOffsetX2(origin.x.0 as f32)?;
+            slot.visual.SetOffsetY2(origin.y.0 as f32)?;
+            slot.device.Commit()?;
         }
         Ok(())
     }
 
     fn commit(&self) -> Result<()> {
-        unsafe { self.device.Commit() }?;
+        unsafe { self.slot.borrow().device.Commit() }?;
         Ok(())
     }
 
     fn create_sibling(&self) -> Result<Box<dyn NativeViewVisual>> {
-        add_native_view(&self.device, &self.container)
+        let (device, container) = {
+            let slot = self.slot.borrow();
+            (slot.device.clone(), slot.container.clone())
+        };
+        add_native_view(&device, &container, &self.slots)
+    }
+
+    fn on_replaced(&self, callback: Box<dyn Fn()>) {
+        self.slot.borrow_mut().on_replaced = Some(Rc::from(callback));
     }
 }
 
 fn add_native_view(
     device: &IDCompositionDevice,
     container: &IDCompositionVisual,
+    slots: &NativeViewSlots,
 ) -> Result<Box<dyn NativeViewVisual>> {
     let visual = unsafe { device.CreateVisual() }?;
     unsafe {
         container.AddVisual(&visual, true, None::<&IDCompositionVisual>)?;
         device.Commit()?;
     }
-    Ok(Box::new(CompositionNativeView {
+    let slot = Rc::new(RefCell::new(NativeViewSlot {
         device: device.clone(),
         container: container.clone(),
         visual,
+        origin: Point::default(),
+        on_replaced: None,
+    }));
+    let mut all_slots = slots.borrow_mut();
+    all_slots.retain(|slot| slot.strong_count() > 0);
+    all_slots.push(Rc::downgrade(&slot));
+    Ok(Box::new(CompositionNativeView {
+        slot,
+        slots: slots.clone(),
     }))
 }
 
 impl Drop for CompositionNativeView {
     fn drop(&mut self) {
+        let slot = self.slot.borrow();
         unsafe {
-            self.container.RemoveVisual(&self.visual).log_err();
-            self.device.Commit().log_err();
+            slot.container.RemoveVisual(&slot.visual).log_err();
+            slot.device.Commit().log_err();
         }
     }
 }
@@ -256,6 +296,8 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
+            disable_direct_composition,
+            native_view_slots: Rc::default(),
             font_info: Self::get_font_info(),
             width: 1,
             height: 1,
@@ -327,7 +369,7 @@ impl DirectXRenderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let disable_direct_composition = self.direct_composition.is_none();
+        let disable_direct_composition = self.disable_direct_composition;
 
         unsafe {
             #[cfg(debug_assertions)]
@@ -373,6 +415,7 @@ impl DirectXRenderer {
             let composition =
                 DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
             composition.set_swap_chain(&resources.swap_chain)?;
+            composition.adopt_native_views(&self.native_view_slots)?;
             Some(composition)
         };
 
@@ -989,13 +1032,13 @@ impl DirectXRenderer {
         })
     }
 
-    /// A visual below GPUI's drawing for a native view. After a lost device, views made
-    /// before it no longer show: the visual belongs to the old composition device.
+    /// A visual below GPUI's drawing for a native view. After a lost device, the view gets a
+    /// new visual and its owner is told through [`NativeViewVisual::on_replaced`].
     pub(crate) fn create_native_view_visual(&self) -> Result<Box<dyn NativeViewVisual>> {
         self.direct_composition
             .as_ref()
             .context("DirectComposition is turned off for this window")?
-            .create_native_view_visual()
+            .create_native_view_visual(&self.native_view_slots)
     }
 
     pub(crate) fn mark_drawable(&mut self) {
@@ -1175,8 +1218,37 @@ impl DirectComposition {
         Ok(())
     }
 
-    fn create_native_view_visual(&self) -> Result<Box<dyn NativeViewVisual>> {
-        add_native_view(&self.comp_device, &self.native_views)
+    fn create_native_view_visual(
+        &self,
+        slots: &NativeViewSlots,
+    ) -> Result<Box<dyn NativeViewVisual>> {
+        add_native_view(&self.comp_device, &self.native_views, slots)
+    }
+
+    /// Gives the native views of a lost composition tree new visuals in this one, where they
+    /// were and in the same order, then tells their owners, who draw in the new visual.
+    fn adopt_native_views(&self, slots: &NativeViewSlots) -> Result<()> {
+        slots.borrow_mut().retain(|slot| slot.strong_count() > 0);
+        let mut callbacks = Vec::new();
+        for slot in slots.borrow().iter().filter_map(Weak::upgrade) {
+            let visual = unsafe { self.comp_device.CreateVisual() }?;
+            let mut slot = slot.borrow_mut();
+            unsafe {
+                visual.SetOffsetX2(slot.origin.x.0 as f32)?;
+                visual.SetOffsetY2(slot.origin.y.0 as f32)?;
+                self.native_views
+                    .AddVisual(&visual, true, None::<&IDCompositionVisual>)?;
+            }
+            slot.device = self.comp_device.clone();
+            slot.container = self.native_views.clone();
+            slot.visual = visual;
+            callbacks.extend(slot.on_replaced.clone());
+        }
+        unsafe { self.comp_device.Commit() }?;
+        for callback in callbacks {
+            callback();
+        }
+        Ok(())
     }
 }
 

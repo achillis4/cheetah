@@ -2,6 +2,8 @@
 //! tests pump themselves.
 
 use std::{
+    cell::RefCell,
+    rc::Rc,
     sync::{Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -27,7 +29,7 @@ use windows::Win32::{
         PeekMessageW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     },
 };
-use windows_core::w;
+use windows_core::{Interface as _, w};
 
 use crate::engine::{Host, SharedEnvironment, WebView2Engine};
 
@@ -115,13 +117,21 @@ impl TestWindow {
     }
 
     fn host(&self, cx: &TestAppContext) -> Host {
-        Host {
+        self.host_and_visual(cx).0
+    }
+
+    /// A host, and its visual's state, through which a test replaces the visual.
+    fn host_and_visual(&self, cx: &TestAppContext) -> (Host, Rc<TestVisualState>) {
+        let visual = TestVisual::add(&self.device, &self.root);
+        let state = visual.state.clone();
+        let host = Host {
             window: self.window,
-            visual: TestVisual::add(&self.device, &self.root),
+            visual,
             scale_factor: 1.,
             executor: cx.foreground_executor().clone(),
             background_executor: cx.background_executor.clone(),
-        }
+        };
+        (host, state)
     }
 }
 
@@ -132,9 +142,41 @@ impl Drop for TestWindow {
 }
 
 struct TestVisual {
+    state: Rc<TestVisualState>,
+}
+
+struct TestVisualState {
     device: IDCompositionDevice,
     container: IDCompositionVisual,
-    visual: IDCompositionVisual,
+    visual: RefCell<IDCompositionVisual>,
+    on_replaced: RefCell<Option<Box<dyn Fn()>>>,
+}
+
+impl TestVisualState {
+    fn visual(&self) -> windows_core::IUnknown {
+        self.visual
+            .borrow()
+            .cast()
+            .expect("a visual is an IUnknown")
+    }
+
+    /// Does what GPUI's window does after a lost device: a new visual in place of the old.
+    fn replace(&self) {
+        unsafe {
+            let visual = self.device.CreateVisual().expect("a visual is created");
+            self.container
+                .RemoveVisual(&*self.visual.borrow())
+                .expect("the old visual is removed");
+            self.container
+                .AddVisual(&visual, true, None::<&IDCompositionVisual>)
+                .expect("the visual is added");
+            self.device.Commit().expect("the tree is committed");
+            *self.visual.borrow_mut() = visual;
+        }
+        if let Some(callback) = &*self.on_replaced.borrow() {
+            callback();
+        }
+    }
 }
 
 impl TestVisual {
@@ -145,9 +187,12 @@ impl TestVisual {
                 .AddVisual(&visual, true, None::<&IDCompositionVisual>)
                 .expect("the visual is added");
             Box::new(Self {
-                device: device.clone(),
-                container: container.clone(),
-                visual,
+                state: Rc::new(TestVisualState {
+                    device: device.clone(),
+                    container: container.clone(),
+                    visual: RefCell::new(visual),
+                    on_replaced: RefCell::default(),
+                }),
             })
         }
     }
@@ -155,7 +200,7 @@ impl TestVisual {
 
 impl NativeViewVisual for TestVisual {
     fn visual(&self) -> windows_core::IUnknown {
-        self.visual.clone().into()
+        self.state.visual.borrow().clone().into()
     }
 
     fn set_origin(&self, _origin: Point<DevicePixels>) -> anyhow::Result<()> {
@@ -163,12 +208,16 @@ impl NativeViewVisual for TestVisual {
     }
 
     fn commit(&self) -> anyhow::Result<()> {
-        unsafe { self.device.Commit() }?;
+        unsafe { self.state.device.Commit() }?;
         Ok(())
     }
 
     fn create_sibling(&self) -> anyhow::Result<Box<dyn NativeViewVisual>> {
-        Ok(Self::add(&self.device, &self.container))
+        Ok(Self::add(&self.state.device, &self.state.container))
+    }
+
+    fn on_replaced(&self, callback: Box<dyn Fn()>) {
+        *self.state.on_replaced.borrow_mut() = Some(callback);
     }
 }
 
@@ -358,6 +407,41 @@ fn test_pages_zoom_with_the_tab_and_the_window(cx: &mut TestAppContext) {
 
     page.engine.place(bounds, 1., 1.);
     page.wait_for_pixel_ratio(cx, unzoomed * 2.);
+}
+
+#[gpui::test]
+fn test_pages_draw_in_a_new_visual_after_a_lost_device(cx: &mut TestAppContext) {
+    let window = TestWindow::new();
+    let (channels, events, requests) = channels();
+    let (host, visual) = window.host_and_visual(cx);
+    let engine = WebView2Engine::new(
+        channels,
+        &window.environment,
+        &PageStorage::Ephemeral("test".into()),
+        host,
+    );
+    let mut page = TestPage {
+        engine,
+        events,
+        requests,
+    };
+    page.load(cx, "<title>Before</title>");
+    let target = |page: &TestPage| {
+        page.engine.root_visual_target().map(|target| {
+            target
+                .cast::<windows_core::IUnknown>()
+                .expect("an IUnknown")
+        })
+    };
+    assert_eq!(target(&page), Some(visual.visual()));
+
+    visual.replace();
+    let new_visual = visual.visual();
+    pump_until(cx, || {
+        (target(&page) == Some(new_visual.clone())).then_some(())
+    });
+    page.load(cx, "<title>After</title>");
+    assert_eq!(page.evaluate(cx, "return document.title"), json!("After"));
 }
 
 #[gpui::test]
