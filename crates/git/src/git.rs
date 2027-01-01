@@ -105,6 +105,12 @@ actions!(
         Uncommit,
         /// Aborts the merge or cherry-pick that stopped on conflicts.
         AbortMerge,
+        /// Continues the rebase that stopped, once its conflicts are fixed and staged.
+        ContinueRebase,
+        /// Continues the rebase without the commit it stopped on.
+        SkipRebaseCommit,
+        /// Undoes the rebase in progress.
+        AbortRebase,
         /// Pushes commits to the remote repository.
         Push,
         /// Pushes commits to a specific remote branch.

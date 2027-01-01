@@ -15,8 +15,8 @@ use git::{
         AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOperation,
         CommitOptions, CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets,
         GRAPH_CHUNK_SIZE, GitRepository, GitRepositoryCheckpoint, InitialGraphCommitData, LogOrder,
-        LogPage, LogSource, MergeOutcome, PushOptions, RefEdit, Remote, RepoPath, ResetMode,
-        SearchCommitArgs, Worktree, commit_hash_search_query,
+        LogPage, LogSource, MergeOutcome, PushOptions, RebaseAction, RebaseProgress, RefEdit,
+        Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
     },
     stash::GitStash,
     status::{
@@ -59,6 +59,8 @@ pub enum FakeCommitDataEntry {
 #[derive(Debug, Clone)]
 pub struct FakeGitRepositoryState {
     pub commit_operations: Vec<(String, CommitOperation)>,
+    pub rebase_progress: Option<RebaseProgress>,
+    pub rebase_actions: Vec<RebaseAction>,
     pub commit_history: Vec<FakeCommitSnapshot>,
     pub event_emitter: async_channel::Sender<PathBuf>,
     pub unmerged_paths: HashMap<RepoPath, UnmergedStatus>,
@@ -92,6 +94,8 @@ impl FakeGitRepositoryState {
     pub fn new(event_emitter: async_channel::Sender<PathBuf>) -> Self {
         FakeGitRepositoryState {
             commit_operations: Default::default(),
+            rebase_progress: Default::default(),
+            rebase_actions: Default::default(),
             event_emitter,
             blob_read_gate: None,
             head_contents: Default::default(),
@@ -1174,6 +1178,23 @@ impl GitRepository for FakeGitRepository {
     ) -> BoxFuture<'_, Result<MergeOutcome>> {
         self.with_state_async(true, move |state| {
             state.commit_operations.push((commit, operation));
+            Ok(MergeOutcome::Completed)
+        })
+    }
+
+    fn rebase_progress(&self) -> BoxFuture<'_, Option<RebaseProgress>> {
+        let progress = self.with_state_async(false, |state| Ok(state.rebase_progress.clone()));
+        async move { progress.await.ok().flatten() }.boxed()
+    }
+
+    fn run_rebase_action(
+        &self,
+        action: RebaseAction,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<MergeOutcome>> {
+        self.with_state_async(true, move |state| {
+            state.rebase_actions.push(action);
+            state.rebase_progress = None;
             Ok(MergeOutcome::Completed)
         })
     }

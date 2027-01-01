@@ -11,7 +11,7 @@ mod compare_view;
 use git::{
     Oid,
     repository::{
-        Branch, CommitDetails, CommitOperation, MergeOutcome, ResetMode, Upstream,
+        Branch, CommitDetails, CommitOperation, MergeOutcome, RebaseAction, ResetMode, Upstream,
         UpstreamTracking, UpstreamTrackingStatus,
     },
     status::{FileStatus, StatusCode, UnmergedStatus, UnmergedStatusCode},
@@ -326,6 +326,27 @@ pub fn init(cx: &mut App) {
             panel.update(cx, |panel, cx| {
                 panel.abort_merge(action, window, cx);
             });
+        });
+        workspace.register_action(|workspace, _: &git::ContinueRebase, window, cx| {
+            if let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.run_rebase_action(RebaseAction::Continue, window, cx)
+                });
+            }
+        });
+        workspace.register_action(|workspace, _: &git::SkipRebaseCommit, window, cx| {
+            if let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.run_rebase_action(RebaseAction::Skip, window, cx)
+                });
+            }
+        });
+        workspace.register_action(|workspace, _: &git::AbortRebase, window, cx| {
+            if let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.run_rebase_action(RebaseAction::Abort, window, cx)
+                });
+            }
         });
         workspace.register_action(|workspace, action: &git::StashPop, window, cx| {
             let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
@@ -1262,10 +1283,10 @@ pub(crate) fn rebase_current_branch_onto_commit(
                 return Ok(());
             };
             cx.update(|_, cx| {
-                let (message, is_undone) = match result {
+                let (message, is_stopped) = match result {
                     Ok(MergeOutcome::StoppedOnConflicts) => (
                         t!(
-                            "Rebasing onto {sha} has conflicts, so nothing was changed. To fix them, run `git rebase {sha}` in the terminal.",
+                            "Rebasing onto {sha} stopped on conflicts. Fix and stage them, then continue in the Git panel.",
                             sha = short_sha
                         ),
                         true,
@@ -1283,7 +1304,7 @@ pub(crate) fn rebase_current_branch_onto_commit(
                 };
                 workspace.update(cx, |workspace, cx| {
                     let toast = StatusToast::new(message, cx, |this, _| {
-                        if is_undone {
+                        if is_stopped {
                             this.icon(
                                 Icon::new(IconName::Warning)
                                     .size(IconSize::Small)

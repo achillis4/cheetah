@@ -423,7 +423,8 @@ message Envelope {
     GitRunCommitOperation git_run_commit_operation = 502;
     LoadChangesBetween load_changes_between = 503;
     LoadImageAtRevision load_image_at_revision = 504;
-    LoadImageAtRevisionResponse load_image_at_revision_response = 505; // current max
+    LoadImageAtRevisionResponse load_image_at_revision_response = 505;
+    GitRunRebaseAction git_run_rebase_action = 506; // current max
   }
 
   reserved 87 to 88;

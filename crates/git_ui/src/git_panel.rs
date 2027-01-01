@@ -31,8 +31,8 @@ use git::Oid;
 use git::commit::ParsedCommitMessage;
 use git::repository::{
     Branch, CommitDetails, CommitOptions, CommitSummary, DiffType, FetchOptions, GitCommitTemplate,
-    InitialGraphCommitData, LogOrder, LogSource, PushOptions, Remote, RemoteCommandOutput,
-    ResetMode, Upstream, UpstreamTracking, UpstreamTrackingStatus,
+    InitialGraphCommitData, LogOrder, LogSource, PushOptions, RebaseAction, RebaseProgress, Remote,
+    RemoteCommandOutput, ResetMode, Upstream, UpstreamTracking, UpstreamTrackingStatus,
 };
 use git::stash::GitStash;
 use git::status::{
@@ -1599,6 +1599,7 @@ pub struct GitPanel {
     diff_stat_total: DiffStat,
     new_staged_count: usize,
     pending_commit: Option<Task<()>>,
+    rebase_action: Option<Task<()>>,
     generate_commit_message_task: Option<Task<()>>,
     pending_remote_operation: Option<RemoteOperationKind>,
     amend_pending: bool,
@@ -1923,6 +1924,7 @@ impl GitPanel {
                 changes_count: 0,
                 diff_stat_total: DiffStat::default(),
                 pending_commit: None,
+                rebase_action: None,
                 generate_commit_message_task: None,
                 pending_remote_operation: None,
                 amend_pending,
@@ -4034,6 +4036,153 @@ impl GitPanel {
         .detach_and_log_err(cx);
     }
 
+    pub fn run_rebase_action(
+        &mut self,
+        action: RebaseAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.active_repository.clone() else {
+            return;
+        };
+        if self.rebase_action.is_some() || repository.read(cx).merge.rebase.is_none() {
+            return;
+        }
+        let prompt = (action == RebaseAction::Abort).then(|| {
+            window.prompt(
+                PromptLevel::Warning,
+                &t!("Abort the rebase? The branch goes back to where it was, and your conflict fixes will be lost."),
+                None,
+                &[
+                    PromptButton::new(t!("Abort Rebase")),
+                    PromptButton::cancel(t!("Cancel")),
+                ],
+                cx,
+            )
+        });
+        self.rebase_action = Some(cx.spawn(async move |this, cx| {
+            let is_confirmed = match prompt {
+                Some(prompt) => prompt.await == Ok(0),
+                None => true,
+            };
+            let result = if is_confirmed {
+                repository
+                    .update(cx, |repository, _| repository.run_rebase_action(action))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .flatten()
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+            this.update(cx, |this, cx| {
+                this.rebase_action = None;
+                if let Err(error) = result {
+                    this.show_error_toast("rebase", error, cx);
+                }
+                cx.notify();
+            })
+            .log_err();
+        }));
+        cx.notify();
+    }
+
+    fn render_rebase(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let repository = self.active_repository.as_ref()?.read(cx);
+        let RebaseProgress {
+            step,
+            total,
+            branch,
+        } = repository.merge.rebase.clone()?;
+        let is_busy = self.rebase_action.is_some() || !self.has_write_access(cx);
+        let has_conflicts = self.has_unstaged_conflicts();
+        let button = |id, label, action, cx: &mut Context<Self>| {
+            Button::new(id, label)
+                .label_size(LabelSize::Small)
+                .disabled(is_busy)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.run_rebase_action(action, window, cx)
+                }))
+        };
+        Some(
+            h_flex()
+                .flex_none()
+                .flex_wrap()
+                .py_1()
+                .px_2()
+                .gap_1()
+                .justify_between()
+                .border_b_1()
+                .border_color(cx.theme().colors().border.opacity(0.8))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::GitBranch)
+                                .size(IconSize::Small)
+                                .color(Color::Warning),
+                        )
+                        .child(
+                            Label::new(t!(
+                                "Rebasing {step} of {total}",
+                                step = step,
+                                total = total
+                            ))
+                            .size(LabelSize::Small),
+                        )
+                        .children(branch.map(|branch| {
+                            Label::new(branch)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .truncate()
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .gap_1()
+                        .child(
+                            button(
+                                "continue-rebase",
+                                t!("Continue"),
+                                RebaseAction::Continue,
+                                cx,
+                            )
+                            .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                            .disabled(is_busy || has_conflicts)
+                            .tooltip(move |_, cx| {
+                                if has_conflicts {
+                                    Tooltip::simple(
+                                        t!("Fix the conflicts and stage the files first"),
+                                        cx,
+                                    )
+                                } else {
+                                    Tooltip::for_action(
+                                        t!("Commit this step and go on"),
+                                        &git::ContinueRebase,
+                                        cx,
+                                    )
+                                }
+                            }),
+                        )
+                        .child(
+                            button("skip-rebase", t!("Skip"), RebaseAction::Skip, cx).tooltip(
+                                Tooltip::for_action_title(
+                                    t!("Leave this commit out and go on"),
+                                    &git::SkipRebaseCommit,
+                                ),
+                            ),
+                        )
+                        .child(
+                            button("abort-rebase", t!("Abort"), RebaseAction::Abort, cx).tooltip(
+                                Tooltip::for_action_title(t!("Undo the rebase"), &git::AbortRebase),
+                            ),
+                        ),
+                ),
+        )
+    }
+
     pub fn stash_pop(&mut self, _: &StashPop, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(active_repository) = self.active_repository.clone() else {
             return;
@@ -4892,7 +5041,7 @@ impl GitPanel {
             .as_ref()
             .and_then(|repo| repo.read(cx).merge.message.as_ref())
         {
-            return Some(merge_message.to_string());
+            return Some(without_comment_lines(merge_message));
         }
 
         let git_status_entry = if let Some(staged_entry) = &self.single_staged_entry {
@@ -11230,6 +11379,17 @@ impl GitPanel {
     }
 }
 
+/// Git lists the conflicted files in comments, which `git commit -m` would keep.
+fn without_comment_lines(message: &str) -> String {
+    message
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_string()
+}
+
 impl Render for GitPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let project = self.project.read(cx);
@@ -11324,6 +11484,7 @@ impl Render for GitPanel {
                             .when(!self.commit_editor_expanded, |this| {
                                 this.children(self.render_repositories_section(cx))
                             })
+                            .children(self.render_rebase(cx))
                             .children(self.render_commit_area(window, cx))
                             .when(self.amend_pending, |this| {
                                 this.child(self.render_pending_amend(cx))
@@ -12262,6 +12423,64 @@ mod tests {
         assert!(cx.has_pending_prompt());
         cx.simulate_prompt_answer("OK");
         assert_eq!(head_paths(&fs), ["tracked.txt=old"]);
+    }
+
+    #[test]
+    fn test_without_comment_lines() {
+        assert_eq!(
+            without_comment_lines("Fix #1\n\nBody\n\n# Conflicts:\n#\ta.txt\n"),
+            "Fix #1\n\nBody"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_rebase_in_progress(cx: &mut TestAppContext) {
+        init_test_with_default_settings(cx);
+        let (fs, _project, _workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({ ".git": {}, "file.txt": "changed" }),
+            &[("file.txt", StatusCode::Modified)],
+        )
+        .await;
+        let dot_git = Path::new(path!("/project/.git"));
+        let start_rebase = |cx: &mut VisualTestContext| {
+            fs.with_git_state(dot_git, true, |state| {
+                state.rebase_progress = Some(RebaseProgress {
+                    step: 2,
+                    total: 5,
+                    branch: Some("feature".into()),
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+        let actions = || {
+            fs.with_git_state(dot_git, false, |state| state.rebase_actions.clone())
+                .unwrap()
+        };
+        let run = |action, cx: &mut VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.run_rebase_action(action, window, cx)
+            });
+            cx.run_until_parked();
+        };
+
+        run(RebaseAction::Continue, &mut cx);
+        assert_eq!(actions(), [], "no rebase is in progress");
+
+        start_rebase(&mut cx);
+        run(RebaseAction::Continue, &mut cx);
+        assert_eq!(actions(), [RebaseAction::Continue]);
+
+        start_rebase(&mut cx);
+        run(RebaseAction::Abort, &mut cx);
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(actions(), [RebaseAction::Continue], "aborting asks first");
+        run(RebaseAction::Abort, &mut cx);
+        cx.simulate_prompt_answer("Abort Rebase");
+        cx.run_until_parked();
+        assert_eq!(actions(), [RebaseAction::Continue, RebaseAction::Abort]);
     }
 
     #[gpui::test]

@@ -24,6 +24,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Clear cookies, caches and site data with "Clear Browsing Data" in the browser on Linux too. Open pages are loaded again.
 - Show WebGL pages on Linux computers without a graphics card, with the new `browser.software_webgl` setting. It is off by default, as Chromium advises against it for pages you don't trust.
 - Open PDF files in a tab. They load again when they change, at the page you were on, and work in remote projects too. Linux only for now. It needs the browser to be on (`browser.enabled`).
+- Finish a rebase that stops on conflicts in the Git panel, which shows "Rebasing 2 of 5" with buttons to continue, skip the commit or abort. It works for a rebase started in a terminal too.
 - Open links from files, terminals and previews in Cheetah's own browser: set `browser.open_links` to `"local"` for pages on this computer, or to `"always"`.
 - Keep browser tabs when a workspace reopens, with history (`browser: show history`), favorites (the star in the address bar, `browser: show favorites`) and address bar suggestions from both.
 - Reload pages opened from files when a file in their folder changes (`browser.auto_reload`), hard reload, zoom, and find text in pages, on macOS.

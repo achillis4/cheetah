@@ -683,9 +683,26 @@ pub enum CommitOperation {
     /// Checks out the commit without a branch
     Checkout,
     Revert,
-    /// Moves the commits of the current branch on top of the commit. Undone if it has conflicts,
-    /// which is reported as [`MergeOutcome::StoppedOnConflicts`].
+    /// Moves the commits of the current branch on top of the commit.
     RebaseOnto,
+}
+
+/// How far a rebase that stopped has come.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebaseProgress {
+    pub step: u32,
+    pub total: u32,
+    /// The branch being moved. HEAD is detached until the rebase is done.
+    pub branch: Option<SharedString>,
+}
+
+/// What to do with a rebase that stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebaseAction {
+    Continue,
+    /// Leaves out the commit that it stopped on.
+    Skip,
+    Abort,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -955,6 +972,15 @@ pub trait GitRepository: Send + Sync {
     ) -> BoxFuture<'_, Result<MergeOutcome>>;
 
     fn abort_merge(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
+
+    /// The rebase in progress, including one started in a terminal.
+    fn rebase_progress(&self) -> BoxFuture<'_, Option<RebaseProgress>>;
+
+    fn run_rebase_action(
+        &self,
+        action: RebaseAction,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<MergeOutcome>>;
 
     /// `commits` are newest first and must be next to each other on the current branch.
     fn squash_commits(
@@ -1464,31 +1490,20 @@ impl RealGitRepository {
                         MergeOutcome::Completed
                     });
                 }
-                let has_conflicts = has_conflicted_paths(&git).await?;
-                if args
-                    .first()
-                    .is_some_and(|subcommand| subcommand == "rebase")
-                {
-                    if operation_in_progress(&git_dir) {
-                        git.build_command(&["rebase", "--abort"])
-                            .envs(env.iter())
-                            .output()
-                            .await
-                            .map_err(anyhow::Error::from)
-                            .and_then(|output| {
-                                anyhow::ensure!(
-                                    output.status.success(),
-                                    "Failed to undo the rebase:\n{}",
-                                    String::from_utf8_lossy(&output.stderr)
-                                );
-                                Ok(())
-                            })?;
-                    }
-                    if has_conflicts {
-                        return Ok(MergeOutcome::StoppedOnConflicts);
-                    }
-                } else if has_conflicts {
+                if has_conflicted_paths(&git).await? {
                     return Ok(MergeOutcome::StoppedOnConflicts);
+                }
+                if rebase_directory(&git_dir).is_some() {
+                    let aborted = git
+                        .build_command(&["rebase", "--abort"])
+                        .envs(env.iter())
+                        .output()
+                        .await?;
+                    anyhow::ensure!(
+                        aborted.status.success(),
+                        "Failed to undo the rebase:\n{}",
+                        command_error(&aborted)
+                    );
                 }
                 if operation_in_progress(&git_dir) {
                     let nothing_staged = git
@@ -1500,19 +1515,7 @@ impl RealGitRepository {
                     }
                     abort_merge_in_progress(&git, &git_dir, &env).await?;
                 }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let message = if stderr.trim().is_empty() {
-                    stdout
-                } else {
-                    stderr
-                };
-                let message = message
-                    .lines()
-                    .filter(|line| !line.starts_with("hint:"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                bail!("{}", message.trim())
+                bail!("{}", command_error(&output))
             })
             .boxed()
     }
@@ -2778,6 +2781,68 @@ impl GitRepository for RealGitRepository {
                     "No merge, cherry-pick or revert is in progress"
                 );
                 Ok(())
+            })
+            .boxed()
+    }
+
+    fn rebase_progress(&self) -> BoxFuture<'_, Option<RebaseProgress>> {
+        let git_dir = self.path();
+        self.executor
+            .spawn(async move { read_rebase_progress(&git_dir) })
+            .boxed()
+    }
+
+    fn run_rebase_action(
+        &self,
+        action: RebaseAction,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<MergeOutcome>> {
+        let git = self.git_binary_in_worktree();
+        let git_dir = self.path();
+        self.executor
+            .spawn(async move {
+                let git = git?;
+                anyhow::ensure!(
+                    rebase_directory(&git_dir).is_some(),
+                    "No rebase is in progress"
+                );
+                // The steps that are left can contain commands to run, which came with the files of
+                // a repository that was not cloned.
+                anyhow::ensure!(
+                    git.is_trusted || action == RebaseAction::Abort,
+                    "Trust this project before going on with its rebase"
+                );
+                let flag = match action {
+                    RebaseAction::Continue => {
+                        anyhow::ensure!(
+                            !has_conflicted_paths(&git).await?,
+                            "Resolve the conflicted files first"
+                        );
+                        "--continue"
+                    }
+                    RebaseAction::Skip => "--skip",
+                    RebaseAction::Abort => "--abort",
+                };
+                let output = git
+                    .build_command(&["rebase", flag])
+                    .envs(env.iter())
+                    // It would wait for an editor to close with the message of each commit.
+                    .env("GIT_EDITOR", "true")
+                    .output()
+                    .await?;
+                if rebase_directory(&git_dir).is_none() && output.status.success() {
+                    return Ok(MergeOutcome::Completed);
+                }
+                if action != RebaseAction::Abort {
+                    if has_conflicted_paths(&git).await? {
+                        return Ok(MergeOutcome::StoppedOnConflicts);
+                    }
+                    // An interactive rebase also stops where the user asked it to.
+                    if output.status.success() {
+                        return Ok(MergeOutcome::ReadyToCommit);
+                    }
+                }
+                bail!("{}", command_error(&output))
             })
             .boxed()
     }
@@ -4686,6 +4751,48 @@ async fn has_conflicted_paths(git: &GitBinary) -> Result<bool> {
     Ok(!paths.is_empty())
 }
 
+/// What a command that failed has to say, without advice for the command line.
+fn command_error(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let message = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    message
+        .lines()
+        .filter(|line| !line.starts_with("hint:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Where Git keeps the state of the rebase in progress, and the names of the files with the number
+/// of the current commit and of the last one.
+fn rebase_directory(git_dir: &Path) -> Option<(PathBuf, &'static str, &'static str)> {
+    let merge = git_dir.join(REBASE_MERGE_DIR);
+    if merge.exists() {
+        return Some((merge, "msgnum", "end"));
+    }
+    let apply = git_dir.join(REBASE_APPLY_DIR);
+    // `git am` uses this directory too.
+    (apply.exists() && !apply.join("applying").exists()).then_some((apply, "next", "last"))
+}
+
+fn read_rebase_progress(git_dir: &Path) -> Option<RebaseProgress> {
+    let (directory, step, total) = rebase_directory(git_dir)?;
+    let read = |name: &str| std::fs::read_to_string(directory.join(name)).ok();
+    let read_number = |name: &str| read(name)?.trim().parse::<u32>().ok();
+    Some(RebaseProgress {
+        step: read_number(step).unwrap_or(1),
+        total: read_number(total).unwrap_or(1),
+        branch: read("head-name")
+            .and_then(|name| Some(name.trim().strip_prefix("refs/heads/")?.to_string().into())),
+    })
+}
+
 fn operation_in_progress(git_dir: &Path) -> bool {
     [
         "MERGE_HEAD",
@@ -4877,6 +4984,10 @@ async fn abort_merge_in_progress(
     git_dir: &Path,
     env: &HashMap<String, String>,
 ) -> Result<bool> {
+    // A commit that a rebase stopped on can look like a merge or a cherry-pick of its own.
+    if rebase_directory(git_dir).is_some() {
+        return Ok(false);
+    }
     let subcommand = if git_dir.join("MERGE_HEAD").exists() {
         "merge"
     } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
@@ -7174,11 +7285,72 @@ mod tests {
         let feature = head();
         let outcome = run(&later, CommitOperation::RebaseOnto).await;
         assert_eq!(outcome.unwrap(), MergeOutcome::StoppedOnConflicts);
+        let progress = |step| {
+            Some(RebaseProgress {
+                step,
+                total: 2,
+                branch: Some("feature".into()),
+            })
+        };
+        assert_eq!(repo.rebase_progress().await, progress(2));
+        let act = |action| repo.run_rebase_action(action, env.clone());
+        act(RebaseAction::Skip)
+            .await
+            .expect_err("a rebase can run commands");
+        repo.set_trusted(true);
+        act(RebaseAction::Continue)
+            .await
+            .expect_err("conflicts should be resolved first");
+        repo.abort_merge(env.clone())
+            .await
+            .expect_err("a rebase is not a merge");
+        let outcome = act(RebaseAction::Abort).await;
+        assert_eq!(outcome.unwrap(), MergeOutcome::Completed);
+        assert_eq!(repo.rebase_progress().await, None);
         assert_eq!(
             (head(), current_branch()),
-            (feature.clone(), "feature".to_string()),
-            "a rebase with conflicts is undone"
+            (feature.clone(), "feature".to_string())
         );
+
+        let outcome = run(&later, CommitOperation::RebaseOnto).await;
+        assert_eq!(outcome.unwrap(), MergeOutcome::StoppedOnConflicts);
+        fs::write(dir.join("shared"), "both\n").unwrap();
+        git_command(dir, ["add", "shared"]);
+        let outcome = act(RebaseAction::Continue).await;
+        assert_eq!(outcome.unwrap(), MergeOutcome::Completed);
+        assert_eq!(current_branch(), "feature");
+        assert_eq!(
+            git_command_output(dir, ["log", "--format=%s", &format!("{later}..")]),
+            "shared\nextra"
+        );
+        git_command(dir, ["reset", "--hard", &feature]);
+
+        let outcome = run(&later, CommitOperation::RebaseOnto).await;
+        assert_eq!(outcome.unwrap(), MergeOutcome::StoppedOnConflicts);
+        let outcome = act(RebaseAction::Skip).await;
+        assert_eq!(outcome.unwrap(), MergeOutcome::Completed);
+        assert_eq!(
+            git_command_output(dir, ["log", "--format=%s", &format!("{later}..")]),
+            "extra"
+        );
+        git_command(dir, ["reset", "--hard", &feature]);
+        act(RebaseAction::Continue)
+            .await
+            .expect_err("there is nothing to continue");
+
+        // The older way of rebasing keeps its state elsewhere.
+        let status = repo
+            .git_binary_in_worktree()
+            .unwrap()
+            .build_command(&["rebase", "--apply", &later])
+            .envs(env.iter())
+            .output()
+            .await
+            .unwrap()
+            .status;
+        assert!(!status.success());
+        assert_eq!(repo.rebase_progress().await, progress(2));
+        act(RebaseAction::Abort).await.unwrap();
         assert!(!operation_in_progress(&dir.join(".git")));
 
         fs::write(dir.join("shared"), "not committed\n").unwrap();

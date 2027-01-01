@@ -3,6 +3,10 @@
     "name": "中止合并",
     "description": "中止因冲突而停止的合并或拣选。"
   },
+  "git::AbortRebase": {
+    "name": "中止变基",
+    "description": "撤销正在进行的变基。"
+  },
   "git::Add": {
     "name": "添加",
     "description": "将文件添加到 Git 暂存区。"
@@ -57,6 +61,10 @@
   "git::CompareWithBranch": {
     "name": "与分支比较",
     "description": "与指定的分支进行比较。"
+  },
+  "git::ContinueRebase": {
+    "name": "继续变基",
+    "description": "解决并暂存冲突后，继续已停止的变基。"
   },
   "git::CopyBranchName": {
     "name": "复制分支名称",
@@ -233,6 +241,10 @@
   "git::SkipHooks": {
     "name": "跳过钩子",
     "description": "下一次提交使用 `git commit --no-verify` 运行。"
+  },
+  "git::SkipRebaseCommit": {
+    "name": "跳过变基提交",
+    "description": "略去停止处的提交，继续变基。"
   },
   "git::StageAll": {
     "name": "全部暂存",

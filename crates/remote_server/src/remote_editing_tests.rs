@@ -18,7 +18,7 @@ use git::{
     Oid,
     repository::{
         CommitData, CommitOperation, GitCommitTemplate, InitialGraphCommitData, LogOrder,
-        LogSource, MergeOutcome, RepoPath, Worktree as GitWorktree,
+        LogSource, MergeOutcome, RebaseAction, RebaseProgress, RepoPath, Worktree as GitWorktree,
     },
 };
 use gpui::{
@@ -4119,6 +4119,35 @@ async fn test_remote_commit_operations(cx: &mut TestAppContext, server_cx: &mut 
         })
         .unwrap();
     assert_eq!(operations, expected);
+
+    let progress = RebaseProgress {
+        step: 2,
+        total: 5,
+        branch: Some("feature".into()),
+    };
+    fs.with_git_state(dot_git, true, |state| {
+        state.rebase_progress = Some(progress.clone())
+    })
+    .unwrap();
+    cx.executor().run_until_parked();
+    let shown_progress = |cx: &mut TestAppContext| {
+        repository.read_with(cx, |repository, _| repository.merge.rebase.clone())
+    };
+    assert_eq!(shown_progress(cx), Some(progress));
+    let outcome = repository
+        .update(cx, |repository, _| {
+            repository.run_rebase_action(RebaseAction::Skip)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, MergeOutcome::Completed);
+    cx.executor().run_until_parked();
+    assert_eq!(shown_progress(cx), None);
+    let actions = fs
+        .with_git_state(dot_git, false, |state| state.rebase_actions.clone())
+        .unwrap();
+    assert_eq!(actions, [RebaseAction::Skip]);
 }
 
 #[gpui::test]

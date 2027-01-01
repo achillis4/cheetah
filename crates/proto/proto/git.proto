@@ -146,6 +146,13 @@ message UpdateRepository {
   optional string repository_dir_abs_path = 19;
   optional string common_dir_abs_path = 20;
   optional string branch_list_error = 21;
+  optional GitRebaseProgress rebase_progress = 22;
+}
+
+message GitRebaseProgress {
+  uint32 step = 1;
+  uint32 total = 2;
+  optional string branch = 3;
 }
 
 message RemoveRepository {
@@ -266,6 +273,17 @@ message GitMergeResponse {
     READY_TO_COMMIT = 3;
   }
   Outcome outcome = 1;
+}
+
+message GitRunRebaseAction {
+  enum Action {
+    CONTINUE = 0;
+    SKIP = 1;
+    ABORT = 2;
+  }
+  uint64 project_id = 1;
+  uint64 repository_id = 2;
+  Action action = 3;
 }
 
 message GitAbortMerge {

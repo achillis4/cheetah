@@ -42,9 +42,9 @@ use git::{
         Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOperation,
         CommitOptions, CreateWorktreeTarget, DiffType, FetchOptions, FileHistoryChangedFileSets,
         GitCommitTemplate, GitRepository, GitRepositoryCheckpoint, InitialGraphCommitData,
-        LogOrder, LogPage, LogSource, MergeOutcome, PushOptions, Remote, RemoteCommandOutput,
-        RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus, Worktree as GitWorktree,
-        delete_branch_flag, is_binary_content,
+        LogOrder, LogPage, LogSource, MergeOutcome, PushOptions, RebaseAction, RebaseProgress,
+        Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus,
+        Worktree as GitWorktree, delete_branch_flag, is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -679,6 +679,14 @@ fn merge_outcome_to_proto(outcome: MergeOutcome) -> proto::GitMergeResponse {
     }
 }
 
+fn rebase_progress_to_proto(progress: &RebaseProgress) -> proto::GitRebaseProgress {
+    proto::GitRebaseProgress {
+        step: progress.step,
+        total: progress.total,
+        branch: progress.branch.as_ref().map(|branch| branch.to_string()),
+    }
+}
+
 fn merge_outcome_from_proto(response: proto::GitMergeResponse) -> MergeOutcome {
     use proto::git_merge_response::Outcome;
     match response.outcome() {
@@ -693,6 +701,7 @@ fn merge_outcome_from_proto(response: proto::GitMergeResponse) -> MergeOutcome {
 pub struct MergeDetails {
     pub merge_heads_by_conflicted_path: TreeMap<RepoPath, Vec<Option<SharedString>>>,
     pub message: Option<SharedString>,
+    pub rebase: Option<RebaseProgress>,
 }
 
 #[derive(Clone)]
@@ -1171,6 +1180,7 @@ impl GitStore {
         client.add_entity_request_handler(Self::handle_cherry_pick);
         client.add_entity_request_handler(Self::handle_run_commit_operation);
         client.add_entity_request_handler(Self::handle_abort_merge);
+        client.add_entity_request_handler(Self::handle_run_rebase_action);
         client.add_entity_request_handler(Self::handle_squash_commits);
         client.add_entity_request_handler(Self::handle_git_init);
         client.add_entity_request_handler(Self::handle_push);
@@ -4627,6 +4637,29 @@ impl GitStore {
         Ok(merge_outcome_to_proto(outcome))
     }
 
+    async fn handle_run_rebase_action(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GitRunRebaseAction>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::GitMergeResponse> {
+        use proto::git_run_rebase_action::Action;
+        let repository_id = RepositoryId::from_proto(envelope.payload.repository_id);
+        let repository_handle = Self::repository_for_request(&this, repository_id, &mut cx)?;
+        let action = match envelope.payload.action() {
+            Action::Continue => RebaseAction::Continue,
+            Action::Skip => RebaseAction::Skip,
+            Action::Abort => RebaseAction::Abort,
+        };
+
+        let outcome = repository_handle
+            .update(&mut cx, |repository_handle, _| {
+                repository_handle.run_rebase_action(action)
+            })
+            .await??;
+
+        Ok(merge_outcome_to_proto(outcome))
+    }
+
     async fn handle_abort_merge(
         this: Entity<Self>,
         envelope: TypedEnvelope<proto::GitAbortMerge>,
@@ -6561,6 +6594,7 @@ impl RepositorySnapshot {
                 .map(|(repo_path, _)| repo_path.as_unix_str().to_owned())
                 .collect(),
             merge_message: self.merge.message.as_ref().map(|msg| msg.to_string()),
+            rebase_progress: self.merge.rebase.as_ref().map(rebase_progress_to_proto),
             project_id,
             id: self.id.to_proto(),
             abs_path: self.work_directory_abs_path.to_string_lossy().into_owned(),
@@ -6648,6 +6682,7 @@ impl RepositorySnapshot {
                 .map(|(path, _)| path.as_unix_str().to_owned())
                 .collect(),
             merge_message: self.merge.message.as_ref().map(|msg| msg.to_string()),
+            rebase_progress: self.merge.rebase.as_ref().map(rebase_progress_to_proto),
             project_id,
             id: self.id.to_proto(),
             abs_path: self.work_directory_abs_path.to_string_lossy().into_owned(),
@@ -6845,6 +6880,7 @@ impl MergeDetails {
     ) -> bool {
         log::debug!("load merge details");
         self.message = backend.merge_message().await.map(SharedString::from);
+        self.rebase = backend.rebase_progress().await;
         let heads = backend
             .revparse_batch(vec![
                 "MERGE_HEAD".into(),
@@ -10533,6 +10569,47 @@ impl Repository {
         )
     }
 
+    pub fn run_rebase_action(
+        &mut self,
+        action: RebaseAction,
+    ) -> oneshot::Receiver<Result<MergeOutcome>> {
+        let id = self.id;
+        let command = match action {
+            RebaseAction::Continue => "git rebase --continue",
+            RebaseAction::Skip => "git rebase --skip",
+            RebaseAction::Abort => "git rebase --abort",
+        };
+        self.send_job(
+            "run_rebase_action",
+            Some(command.into()),
+            move |repo, _cx| async move {
+                match repo {
+                    RepositoryState::Local(LocalRepositoryState {
+                        backend,
+                        environment,
+                        ..
+                    }) => backend.run_rebase_action(action, environment).await,
+                    RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                        use proto::git_run_rebase_action::Action;
+                        let action = match action {
+                            RebaseAction::Continue => Action::Continue,
+                            RebaseAction::Skip => Action::Skip,
+                            RebaseAction::Abort => Action::Abort,
+                        };
+                        let response = client
+                            .request(proto::GitRunRebaseAction {
+                                project_id: project_id.0,
+                                repository_id: id.to_proto(),
+                                action: action as i32,
+                            })
+                            .await?;
+                        Ok(merge_outcome_from_proto(response))
+                    }
+                }
+            },
+        )
+    }
+
     pub fn abort_merge(&mut self) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
         self.send_job(
@@ -10592,6 +10669,10 @@ impl Repository {
     }
 
     pub fn abortable_merge(&self) -> Option<AbortableMerge> {
+        // A commit that a rebase stopped on can look like a merge or a cherry-pick of its own.
+        if self.snapshot.merge.rebase.is_some() {
+            return None;
+        }
         self.snapshot
             .merge
             .merge_heads_by_conflicted_path
@@ -10758,6 +10839,11 @@ impl Repository {
             self.snapshot.merge.merge_heads_by_conflicted_path != new_merge_heads;
         self.snapshot.merge.merge_heads_by_conflicted_path = new_merge_heads;
         self.snapshot.merge.message = update.merge_message.map(SharedString::from);
+        self.snapshot.merge.rebase = update.rebase_progress.map(|progress| RebaseProgress {
+            step: progress.step,
+            total: progress.total,
+            branch: progress.branch.map(SharedString::from),
+        });
         let new_stash_entries = GitStash {
             entries: update
                 .stash_entries
