@@ -1773,14 +1773,15 @@ impl BrowserView {
         self.pending_forward = Task::ready(());
         let local_address = url::Url::parse(&url)
             .ok()
-            .filter(|address| self.is_browsing_tab() && opens_through_forward(address));
+            .filter(|address| self.webview.is_none() && opens_through_forward(address));
         if let Some(engine) = self.engine.as_mut() {
             match local_address {
                 // Whether the project is remote is checked once the workspace isn't being
                 // updated, as it is when a tab opens.
                 Some(address) => {
+                    let url = url.clone();
                     cx.defer_in(window, move |this, window, cx| {
-                        this.load_local_address(address, window, cx)
+                        this.load_local_address(url, address, window, cx)
                     });
                 }
                 None => engine.navigate(&url),
@@ -2685,6 +2686,7 @@ impl BrowserView {
     /// port from there.
     fn load_local_address(
         &mut self,
+        url: String,
         address: url::Url,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2695,7 +2697,7 @@ impl BrowserView {
             .and_then(|workspace| remote_ports::forwarding_client(workspace.read(cx), cx));
         let (Some(client), Some(remote_port)) = (client, address.port_or_known_default()) else {
             if let Some(engine) = self.engine.as_mut() {
-                engine.navigate(address.as_str());
+                engine.navigate(&url);
             }
             return;
         };
