@@ -196,6 +196,10 @@
     // Pages to keep at hand, as `{ "url": "…", "name": "…" }` (the name is optional), listed by
     // "browser: show favorites" and suggested by the address bar.
     "favorites": [],
+    // Where browser tabs opened from outside the browser go, such as by "browser: open" or by a
+    // link in a file: "active_pane", or "side_pane" (a pane to the right, which later tabs
+    // reuse). Tabs a page opens stay beside it.
+    "new_tab_placement": "active_pane",
   },
   // Image viewer settings
   "image_viewer": {

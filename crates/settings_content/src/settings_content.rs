@@ -1542,6 +1542,12 @@ pub struct BrowserSettingsContent {
     ///
     /// Default: []
     pub favorites: Option<Vec<BrowserFavorite>>,
+    /// Where browser tabs opened from outside the browser go, such as by "browser: open" or
+    /// by a link in a file: in the active pane, or in a pane beside it that later tabs reuse.
+    /// Tabs a page opens stay beside it.
+    ///
+    /// Default: active_pane
+    pub new_tab_placement: Option<BrowserNewTabPlacement>,
 }
 
 /// A page in the browser's favorites.
@@ -1577,6 +1583,30 @@ pub enum BrowserDataStorage {
     Workspace,
     /// One store in memory, forgotten when Cheetah quits.
     Ephemeral,
+}
+
+/// Where browser tabs opened from outside the browser go.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserNewTabPlacement {
+    /// In the active pane.
+    #[default]
+    ActivePane,
+    /// In a pane to the right of the active one, which later browser tabs reuse while it's
+    /// open.
+    SidePane,
 }
 
 /// Which pages reload when files change.

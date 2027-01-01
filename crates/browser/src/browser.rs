@@ -19,12 +19,13 @@ mod page_dialog;
 mod page_menu;
 mod remote_ports;
 mod site_permissions;
+mod tabs_picker;
 mod webview;
 
 pub use webview::*;
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -67,7 +68,7 @@ use ui::{
 };
 use util::ResultExt as _;
 use workspace::{
-    ItemId, Workspace, WorkspaceId,
+    ItemId, Pane, SaveIntent, SplitDirection, Workspace, WorkspaceId,
     item::{Item, ItemEvent, SerializableItem, TabContentParams},
     searchable::{
         Direction, SearchEvent, SearchOptions, SearchToken, SearchableItem, SearchableItemHandle,
@@ -134,6 +135,18 @@ actions!(
         /// Lists the sites you allowed or blocked from using the camera or microphone, and
         /// the untrusted certificates you accepted, to forget them.
         ManageSitePermissions,
+        /// Opens a new tab beside this one at the same address, with the same storage, zoom
+        /// and emulated device. An agent's tab is duplicated as a tab of your own.
+        DuplicateTab,
+        /// Closes the browser tabs in this pane. Agents' tabs stay open, since closing them
+        /// would cut off the agent using them.
+        CloseAllTabsInPane,
+        /// Closes the browser tabs in every pane. Agents' tabs stay open, since closing them
+        /// would cut off the agent using them.
+        CloseAllTabs,
+        /// Lists the open browser tabs, to switch to one. Enter shows it, and Cmd-Enter closes
+        /// it.
+        ShowTabs,
     ]
 );
 
@@ -697,6 +710,7 @@ pub struct BrowserSettings {
     pub data_storage: BrowserDataStorage,
     pub max_history_entries: u32,
     pub favorites: Vec<settings::BrowserFavorite>,
+    pub new_tab_placement: settings::BrowserNewTabPlacement,
 }
 
 const DEFAULT_SEARCH_URL: &str = "https://duckduckgo.com/?q={query}";
@@ -717,6 +731,7 @@ impl Settings for BrowserSettings {
             data_storage: browser.data_storage.unwrap_or_default(),
             max_history_entries: browser.max_history_entries.unwrap_or(10_000),
             favorites: browser.favorites.unwrap_or_default(),
+            new_tab_placement: browser.new_tab_placement.unwrap_or_default(),
         }
     }
 }
@@ -846,6 +861,14 @@ pub fn init(cx: &mut App) {
             .register_action(|workspace, _: &ManageSitePermissions, window, cx| {
                 site_permissions::toggle_modal(workspace, window, cx);
             })
+            .register_action(|workspace, _: &ShowTabs, window, cx| {
+                tabs_picker::toggle_modal(workspace, window, cx);
+            })
+            .register_action(|workspace, _: &CloseAllTabs, window, cx| {
+                for pane in workspace.panes().to_vec() {
+                    close_browsing_tabs(&pane, window, cx);
+                }
+            })
             .register_action(|workspace, action: &OpenUrl, window, cx| {
                 if is_enabled(cx) {
                     open(workspace, Some(action.url.clone()), window, cx);
@@ -879,12 +902,74 @@ fn open(
     let weak_workspace = cx.weak_entity();
     let storage = PageStorage::for_workspace(workspace.database_id(), cx.entity_id(), cx);
     let view = cx.new(|cx| BrowserView::new(url, storage, weak_workspace, window, cx));
-    workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+    match BrowserSettings::get_global(cx).new_tab_placement {
+        settings::BrowserNewTabPlacement::ActivePane => {
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+        }
+        settings::BrowserNewTabPlacement::SidePane => {
+            let pane = side_pane(workspace, window, cx);
+            workspace.add_item(pane, Box::new(view.clone()), None, true, true, window, cx);
+        }
+    }
     if !has_url {
         view.update(cx, |view, cx| {
             view.focus_address_bar(&FocusAddressBar, window, cx)
         });
     }
+}
+
+/// The pane beside the active one that browser tabs open in with `side_pane` placement, which
+/// each workspace keeps while the pane is open.
+#[derive(Default)]
+struct SidePanes(HashMap<EntityId, WeakEntity<Pane>>);
+
+impl Global for SidePanes {}
+
+fn side_pane(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Entity<Pane> {
+    let workspace_id = cx.entity_id();
+    let existing = cx
+        .try_global::<SidePanes>()
+        .and_then(|side_panes| side_panes.0.get(&workspace_id))
+        .and_then(|pane| pane.upgrade())
+        .filter(|pane| workspace.panes().contains(pane));
+    if let Some(pane) = existing {
+        return pane;
+    }
+    let pane = workspace.split_pane(
+        workspace.active_pane().clone(),
+        SplitDirection::Right,
+        window,
+        cx,
+    );
+    let side_panes = &mut cx.default_global::<SidePanes>().0;
+    side_panes.retain(|_, pane| pane.upgrade().is_some());
+    side_panes.insert(workspace_id, pane.downgrade());
+    pane
+}
+
+/// Closes the tabs in `pane` that browse the web: not agents' tabs, web views or developer
+/// tools.
+fn close_browsing_tabs(pane: &Entity<Pane>, window: &mut Window, cx: &mut App) {
+    let ids = pane
+        .read(cx)
+        .items_of_type::<BrowserView>()
+        .filter(|view| {
+            let view = view.read(cx);
+            view.is_browsing_tab() && !view.is_dev_tools
+        })
+        .map(|view| view.entity_id())
+        .collect::<HashSet<_>>();
+    if ids.is_empty() {
+        return;
+    }
+    pane.update(cx, |pane, cx| {
+        pane.close_items(window, cx, SaveIntent::Close, &|id| ids.contains(&id))
+            .detach_and_log_err(cx);
+    });
 }
 
 fn open_link(url: &str, window: &mut Window, cx: &mut App) -> bool {
@@ -2043,6 +2128,61 @@ impl BrowserView {
                 );
             });
         });
+    }
+
+    fn duplicate_tab(&mut self, _: &DuplicateTab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_browsing_tab() && self.agent.is_none() {
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let Some(pane) = workspace.read(cx).pane_for(&cx.entity()) else {
+            return;
+        };
+        let url = self.url.to_string();
+        let zoom = self.zoom;
+        let device = self.device;
+        // A duplicate of an agent's tab is the user's, so it doesn't share the agent's pages.
+        let storage = if self.agent.is_some() {
+            PageStorage::for_workspace(workspace.read(cx).database_id(), workspace.entity_id(), cx)
+        } else {
+            self.storage.clone()
+        };
+        // Showing the new tab hides this one, which is being updated here.
+        window.defer(cx, move |window, cx| {
+            let weak_workspace = workspace.downgrade();
+            let url = (!url.is_empty()).then_some(url);
+            let view = cx.new(|cx| BrowserView::new(url, storage, weak_workspace, window, cx));
+            view.update(cx, |view, cx| {
+                if view.zoom != zoom {
+                    view.set_zoom(zoom, cx);
+                }
+                if device.is_some() {
+                    view.emulate(device, window, cx);
+                }
+            });
+            pane.update(cx, |pane, cx| {
+                pane.add_item_inner(Box::new(view), true, true, true, None, window, cx);
+            });
+        });
+    }
+
+    fn close_all_tabs_in_pane(
+        &mut self,
+        _: &CloseAllTabsInPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).pane_for(&cx.entity()))
+        else {
+            return;
+        };
+        // Closing this tab releases it, and it is being updated here.
+        window.defer(cx, move |window, cx| close_browsing_tabs(&pane, window, cx));
     }
 
     fn show_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -3338,6 +3478,8 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::toggle_favorite))
             .on_action(cx.listener(Self::toggle_auto_reload))
             .on_action(cx.listener(Self::open_in_default_browser))
+            .on_action(cx.listener(Self::duplicate_tab))
+            .on_action(cx.listener(Self::close_all_tabs_in_pane))
             .on_action(
                 cx.listener(|this, action, window, cx| this.focus_address_bar(action, window, cx)),
             )
@@ -3999,6 +4141,20 @@ impl Item for BrowserView {
             .child(label)
             .children(agent_marker)
             .into_any_element()
+    }
+
+    fn tab_extra_context_menu_actions(
+        &self,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Vec<(SharedString, Box<dyn Action>)> {
+        if self.is_dev_tools || !(self.is_browsing_tab() || self.agent.is_some()) {
+            return Vec::new();
+        }
+        vec![
+            (t!("Duplicate Tab"), Box::new(DuplicateTab)),
+            (t!("Close All Browser Tabs"), Box::new(CloseAllTabsInPane)),
+        ]
     }
 
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
@@ -5333,6 +5489,179 @@ mod tests {
             view.read_with(cx, |view, _| view.url.to_string()),
             "http://localhost:30011/"
         );
+    }
+
+    fn browser_tabs(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Vec<String> {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .panes()
+                .iter()
+                .flat_map(|pane| pane.read(cx).items_of_type::<BrowserView>())
+                .map(|view| view.read(cx).url.to_string())
+                .collect()
+        })
+    }
+
+    fn open_agent_page(
+        url: &str,
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<BrowserView> {
+        let view = workspace.update_in(cx, |workspace, window, cx| {
+            let weak_workspace = cx.weak_entity();
+            let view = cx.new(|cx| {
+                BrowserView::for_agent(
+                    Some(url.into()),
+                    "chat-1".into(),
+                    weak_workspace,
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        });
+        cx.run_until_parked();
+        view
+    }
+
+    #[gpui::test]
+    async fn test_duplicate_tab(cx: &mut TestAppContext) {
+        let (_log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        open_page("example.org", &workspace, cx);
+        let view = open_page("example.com", &workspace, cx);
+        view.update(cx, |view, cx| view.set_zoom(1.5, cx));
+        open_page("example.net", &workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&view, true, true, window, cx);
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.duplicate_tab(&DuplicateTab, window, cx)
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            browser_tabs(&workspace, cx),
+            [
+                "https://example.org",
+                "https://example.com",
+                "https://example.com",
+                "https://example.net"
+            ],
+            "the duplicate goes right after the tab"
+        );
+        let duplicate = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_item_as::<BrowserView>(cx)
+            })
+            .unwrap();
+        assert_ne!(duplicate, view);
+        duplicate.read_with(cx, |duplicate, _| {
+            assert_eq!(duplicate.zoom, 1.5);
+            assert!(duplicate.agent.is_none());
+        });
+
+        // An agent's tab is duplicated as a tab of the user's.
+        let agent_view = open_agent_page("http://localhost:3000", &workspace, cx);
+        agent_view.update_in(cx, |view, window, cx| {
+            view.duplicate_tab(&DuplicateTab, window, cx)
+        });
+        cx.run_until_parked();
+        let duplicate = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_item_as::<BrowserView>(cx)
+            })
+            .unwrap();
+        duplicate.read_with(cx, |duplicate, _| {
+            assert!(duplicate.agent.is_none());
+            assert_eq!(duplicate.url.as_ref(), "http://localhost:3000");
+            assert_eq!(duplicate.storage, PageStorage::Shared);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_close_all_browser_tabs_keeps_agents_tabs(cx: &mut TestAppContext) {
+        let (_log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        open_page("example.org", &workspace, cx);
+        open_agent_page("http://localhost:3000", &workspace, cx);
+        let view = open_page("example.com", &workspace, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.close_all_tabs_in_pane(&CloseAllTabsInPane, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(browser_tabs(&workspace, cx), ["http://localhost:3000"]);
+
+        open_page("example.org", &workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane().clone();
+            workspace.split_pane(pane, SplitDirection::Right, window, cx);
+        });
+        open_page("example.net", &workspace, cx);
+        cx.dispatch_action(CloseAllTabs);
+        cx.run_until_parked();
+        assert_eq!(browser_tabs(&workspace, cx), ["http://localhost:3000"]);
+    }
+
+    #[gpui::test]
+    async fn test_new_tabs_in_a_side_pane(cx: &mut TestAppContext) {
+        let (_log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.browser.get_or_insert_default().new_tab_placement =
+                        Some(settings::BrowserNewTabPlacement::SidePane);
+                })
+            })
+        });
+        let first_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let first = open_page("example.com", &workspace, cx);
+        // Even when the first pane is active again, the next tab goes to the same side pane.
+        workspace.update_in(cx, |workspace, window, cx| {
+            window.focus(&first_pane.focus_handle(cx), cx);
+            workspace.activate_pane_in_direction(SplitDirection::Left, window, cx);
+        });
+        let second = open_page("example.org", &workspace, cx);
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.panes().len(), 2);
+            let side_pane = workspace.pane_for(&first).unwrap();
+            assert_ne!(side_pane, first_pane);
+            assert_eq!(workspace.pane_for(&second), Some(side_pane));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_tabs_picker_lists_browser_tabs(cx: &mut TestAppContext) {
+        let (_log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let first = open_page("example.com", &workspace, cx);
+        open_agent_page("http://localhost:3000", &workspace, cx);
+        open_page("example.org", &workspace, cx);
+        let tabs = workspace.read_with(cx, |workspace, cx| tabs_picker::open_tabs(workspace, cx));
+        let listed = tabs
+            .iter()
+            .map(|tab| (tab.url.to_string(), tab.agent))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            [
+                ("https://example.com".to_string(), false),
+                ("http://localhost:3000".to_string(), true),
+                ("https://example.org".to_string(), false),
+            ]
+        );
+
+        cx.dispatch_action(ShowTabs);
+        cx.run_until_parked();
+        cx.simulate_input("example.com");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        let active = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<BrowserView>(cx)
+        });
+        assert_eq!(active, Some(first));
     }
 
     #[gpui::test]

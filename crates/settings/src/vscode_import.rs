@@ -680,6 +680,13 @@ impl VsCodeSettings {
             data_storage: None,
             max_history_entries: None,
             favorites: None,
+            new_tab_placement: self.read_enum("workbench.browser.newTabPlacement", |value| {
+                match value {
+                    "activeGroup" => Some(BrowserNewTabPlacement::ActivePane),
+                    "sideGroup" => Some(BrowserNewTabPlacement::SidePane),
+                    _ => None,
+                }
+            }),
             open_links: self
                 .read_bool("workbench.browser.openLocalhostLinks")
                 .map(|opens_here| {
