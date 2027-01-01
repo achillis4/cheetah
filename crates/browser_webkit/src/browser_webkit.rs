@@ -631,6 +631,10 @@ mod macos {
             unsafe { self.webview.setCustomUserAgent(user_agent.as_deref()) };
         }
 
+        fn can_emulate_devices(&self) -> bool {
+            true
+        }
+
         fn add_startup_script(&mut self, script: &str) {
             let main_thread = self.webview.mtm();
             // SAFETY: main-thread calls on a live web view's configuration.

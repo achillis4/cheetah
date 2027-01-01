@@ -9,11 +9,11 @@
 
 mod dev_tools;
 mod downloads;
-#[cfg(target_os = "macos")]
 mod emulation;
 mod favorites;
 mod find_bar;
 mod history;
+#[cfg(target_os = "macos")]
 pub mod native_view;
 mod page_dialog;
 mod page_menu;
@@ -522,6 +522,11 @@ pub trait BrowserEngine {
     /// Sends `user_agent` instead of the engine's own from the next request on; `None` goes
     /// back to the engine's own.
     fn set_user_agent(&mut self, _user_agent: Option<&str>) {}
+    /// Whether [`Self::set_zoom`] and [`Self::set_user_agent`] work, which showing a page as a
+    /// phone or tablet would needs.
+    fn can_emulate_devices(&self) -> bool {
+        false
+    }
     /// Whether pages that have light and dark styles show their dark one; `None` follows the
     /// system.
     fn set_dark_mode(&mut self, _dark: Option<bool>) {}
@@ -2692,8 +2697,14 @@ impl BrowserView {
         self.show_toast(message, None, None, cx);
     }
 
+    fn can_emulate_devices(&self) -> bool {
+        self.engine
+            .as_ref()
+            .is_some_and(|engine| engine.can_emulate_devices())
+    }
+
     fn emulate_device(&mut self, _: &EmulateDevice, window: &mut Window, cx: &mut Context<Self>) {
-        if self.webview.is_some() {
+        if self.webview.is_some() || !self.can_emulate_devices() {
             return;
         }
         let view = cx.weak_entity();
@@ -3121,6 +3132,7 @@ impl BrowserView {
         let focus_handle = self.focus_handle.clone();
         let auto_reload = self.auto_reload.is_some();
         let agent_page = self.agent.is_some();
+        let can_emulate_devices = self.can_emulate_devices();
         PopoverMenu::new("browser-menu")
             .trigger(
                 IconButton::new("browser-menu-button", IconName::Ellipsis)
@@ -3136,7 +3148,9 @@ impl BrowserView {
                             t!("Open in Default Browser"),
                             Box::new(OpenInDefaultBrowser),
                         )
-                        .action(t!("Emulate Device…"), Box::new(EmulateDevice))
+                        .when(can_emulate_devices, |menu| {
+                            menu.action(t!("Emulate Device…"), Box::new(EmulateDevice))
+                        })
                         .when(!agent_page, |menu| {
                             menu.action(t!("Clear Browsing Data"), Box::new(ClearBrowsingData))
                         })
@@ -4110,6 +4124,9 @@ mod tests {
         }
         fn can_zoom(&self) -> bool {
             !self.0.borrow().cannot_zoom
+        }
+        fn can_emulate_devices(&self) -> bool {
+            true
         }
         fn zoom(&mut self, change: ZoomChange) {
             self.0.borrow_mut().calls.push(format!("zoom {change:?}"));
