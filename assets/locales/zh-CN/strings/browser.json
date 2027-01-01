@@ -3,7 +3,17 @@
   "Add Element to Chat": "将元素添加到聊天",
   "Add Screenshot to Chat": "将截图添加到聊天",
   "An agent is using this page, in storage apart from your logins.": "智能体正在使用此页面，其存储与你的登录信息分开。",
+  "Camera": "摄像头",
+  "Camera and microphone": "摄像头和麦克风",
+  "Cheetah remembers your answer. “browser: manage site permissions” lists your answers, to forget them.": "Cheetah 会记住你的选择。“browser: manage site permissions”会列出你的选择，可在其中忘记它们。",
+  "Microphone": "麦克风",
+  "No site has been allowed or blocked.": "没有已允许或已阻止的网站。",
   "Reload When Files Change": "文件更改时重新加载",
+  "Search sites; Enter forgets the selected answer…": "搜索网站；按 Enter 忘记所选的选择…",
   "Stop the agent from using this page.": "让智能体停止使用此页面。",
-  "Take Over": "接管"
+  "Take Over": "接管",
+  "Untrusted certificate, accepted for one more day": "不受信任的证书，已接受，还剩 1 天",
+  "Untrusted certificate, accepted for {days} more days": "不受信任的证书，已接受，还剩 {days} 天",
+  "{device}: allowed": "{device}：已允许",
+  "{device}: blocked": "{device}：已阻止"
 }

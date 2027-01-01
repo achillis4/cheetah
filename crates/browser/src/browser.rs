@@ -14,6 +14,7 @@ mod find_bar;
 pub mod native_view;
 mod page_dialog;
 mod page_menu;
+mod site_permissions;
 mod webview;
 
 pub use webview::*;
@@ -108,6 +109,9 @@ actions!(
         AddElementToChat,
         /// Adds the console messages an agent's page has logged to the chat.
         AddConsoleLogsToChat,
+        /// Lists the sites you allowed or blocked from using the camera or microphone, and
+        /// the untrusted certificates you accepted, to forget them.
+        ManageSitePermissions,
     ]
 );
 
@@ -320,6 +324,8 @@ pub enum BrowserRequest {
     /// dropped sender, stops loading it.
     UntrustedCertificate {
         host: String,
+        /// The certificate's SHA-256 fingerprint, in hex, by which an answer is remembered.
+        fingerprint: String,
         reason: String,
         done: oneshot::Sender<bool>,
     },
@@ -721,6 +727,7 @@ pub fn open_beside(
 pub fn init(cx: &mut App) {
     workspace::set_link_opener(open_link, cx);
     workspace::register_serializable_item::<BrowserView>(cx);
+    site_permissions::init(cx);
     update_command_palette(cx);
     cx.observe_global::<SettingsStore>(update_command_palette)
         .detach();
@@ -731,6 +738,9 @@ pub fn init(cx: &mut App) {
                 if is_enabled(cx) {
                     open(workspace, None, window, cx);
                 }
+            })
+            .register_action(|workspace, _: &ManageSitePermissions, window, cx| {
+                site_permissions::toggle_modal(workspace, window, cx);
             })
             .register_action(|workspace, action: &OpenUrl, window, cx| {
                 if is_enabled(cx) {
@@ -968,8 +978,16 @@ enum PageDialogKind {
     Confirm(oneshot::Sender<bool>),
     Prompt(oneshot::Sender<Option<String>>),
     Credentials(oneshot::Sender<Option<(String, String)>>),
-    Certificate(oneshot::Sender<bool>),
-    Permission(oneshot::Sender<bool>),
+    Certificate {
+        done: oneshot::Sender<bool>,
+        host: String,
+        fingerprint: String,
+    },
+    Permission {
+        done: oneshot::Sender<bool>,
+        origin: String,
+        kind: PermissionKind,
+    },
 }
 
 impl PageDialog {
@@ -978,7 +996,7 @@ impl PageDialog {
     fn enter_accepts(&self) -> bool {
         !matches!(
             self.kind,
-            PageDialogKind::Certificate(_) | PageDialogKind::Permission(_)
+            PageDialogKind::Certificate { .. } | PageDialogKind::Permission { .. }
         )
     }
 }
@@ -1137,8 +1155,8 @@ impl BrowserView {
             PageDialogKind::Confirm(_) => "confirm",
             PageDialogKind::Prompt(_) => "prompt",
             PageDialogKind::Credentials(_)
-            | PageDialogKind::Certificate(_)
-            | PageDialogKind::Permission(_) => return None,
+            | PageDialogKind::Certificate { .. }
+            | PageDialogKind::Permission { .. } => return None,
         };
         Some((kind, dialog.message.clone()))
     }
@@ -1909,6 +1927,21 @@ impl BrowserView {
                     kind: PageDialogKind::Credentials(done),
                 }
             }
+            BrowserRequest::Permission { origin, kind, done }
+                if let Some(allowed) = site_permissions::device_decision(&origin, kind, cx) =>
+            {
+                done.send(allowed).ok();
+                return;
+            }
+            BrowserRequest::UntrustedCertificate {
+                host,
+                fingerprint,
+                done,
+                ..
+            } if site_permissions::certificate_accepted(&host, &fingerprint, cx) => {
+                done.send(true).ok();
+                return;
+            }
             BrowserRequest::Permission { origin, kind, done } => PageDialog {
                 title: match kind {
                     PermissionKind::Camera => {
@@ -1922,11 +1955,18 @@ impl BrowserView {
                         origin = origin
                     ),
                 },
-                message: t!("Cheetah remembers your answer until it quits."),
+                message: t!(
+                    "Cheetah remembers your answer. “browser: manage site permissions” lists your answers, to forget them."
+                ),
                 inputs: Vec::new(),
-                kind: PageDialogKind::Permission(done),
+                kind: PageDialogKind::Permission { done, origin, kind },
             },
-            BrowserRequest::UntrustedCertificate { host, reason, done } => PageDialog {
+            BrowserRequest::UntrustedCertificate {
+                host,
+                fingerprint,
+                reason,
+                done,
+            } => PageDialog {
                 title: t!("This connection isn't private"),
                 message: t!(
                     "The certificate of {host} isn't trusted: {reason} Someone could be pretending to be this site to read what you send it.",
@@ -1934,7 +1974,11 @@ impl BrowserView {
                     reason = reason
                 ),
                 inputs: Vec::new(),
-                kind: PageDialogKind::Certificate(done),
+                kind: PageDialogKind::Certificate {
+                    done,
+                    host,
+                    fingerprint,
+                },
             },
         };
         self.dialogs.push_back(dialog);
@@ -1988,9 +2032,21 @@ impl BrowserView {
             .into_iter();
         match dialog.kind {
             PageDialogKind::Alert(done) => done.send(()).ok(),
-            PageDialogKind::Confirm(done)
-            | PageDialogKind::Certificate(done)
-            | PageDialogKind::Permission(done) => done.send(accept).ok(),
+            PageDialogKind::Confirm(done) => done.send(accept).ok(),
+            PageDialogKind::Certificate {
+                done,
+                host,
+                fingerprint,
+            } => {
+                if accept {
+                    site_permissions::accept_certificate(host, fingerprint, cx);
+                }
+                done.send(accept).ok()
+            }
+            PageDialogKind::Permission { done, origin, kind } => {
+                site_permissions::remember_device(origin, kind, accept, cx);
+                done.send(accept).ok()
+            }
             PageDialogKind::Prompt(done) => done.send(texts.next().filter(|_| accept)).ok(),
             PageDialogKind::Credentials(done) => {
                 let credentials = texts.next().zip(texts.next()).filter(|_| accept);
@@ -2015,8 +2071,8 @@ impl BrowserView {
                 (Some(t!("Cancel")), t!("OK"))
             }
             PageDialogKind::Credentials(_) => (Some(t!("Cancel")), t!("Sign In")),
-            PageDialogKind::Certificate(_) => (Some(t!("Go Back")), t!("Proceed Anyway")),
-            PageDialogKind::Permission(_) => (Some(t!("Block")), t!("Allow")),
+            PageDialogKind::Certificate { .. } => (Some(t!("Go Back")), t!("Proceed Anyway")),
+            PageDialogKind::Permission { .. } => (Some(t!("Block")), t!("Allow")),
         };
         let enter_accepts = dialog.enter_accepts();
         // A transparent layer over the whole page keeps it from being clicked while it waits.
@@ -3109,18 +3165,36 @@ mod persistence {
     impl Domain for BrowserDb {
         const NAME: &str = stringify!(BrowserDb);
 
-        const MIGRATIONS: &[&str] = &[sql!(
-            CREATE TABLE browser_tabs (
-                workspace_id INTEGER,
-                item_id INTEGER UNIQUE,
-                url TEXT NOT NULL,
-                title TEXT NOT NULL,
+        const MIGRATIONS: &[&str] = &[
+            sql!(
+                CREATE TABLE browser_tabs (
+                    workspace_id INTEGER,
+                    item_id INTEGER UNIQUE,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL,
 
-                PRIMARY KEY(workspace_id, item_id),
-                FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
-                ON DELETE CASCADE
-            ) STRICT;
-        )];
+                    PRIMARY KEY(workspace_id, item_id),
+                    FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+                    ON DELETE CASCADE
+                ) STRICT;
+            ),
+            sql!(
+                CREATE TABLE site_permissions (
+                    origin TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    allowed INTEGER NOT NULL,
+
+                    PRIMARY KEY(origin, kind)
+                ) STRICT;
+                CREATE TABLE certificate_exceptions (
+                    host TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    accepted_at INTEGER NOT NULL,
+
+                    PRIMARY KEY(host, fingerprint)
+                ) STRICT;
+            ),
+        ];
     }
 
     db::static_connection!(BrowserDb, [WorkspaceDb]);
@@ -3135,6 +3209,55 @@ mod persistence {
             ) -> Result<()> {
                 INSERT OR REPLACE INTO browser_tabs(item_id, workspace_id, url, title)
                 VALUES (?, ?, ?, ?)
+            }
+        }
+
+        query! {
+            pub async fn save_site_permission(
+                origin: String,
+                kind: String,
+                allowed: bool
+            ) -> Result<()> {
+                INSERT OR REPLACE INTO site_permissions(origin, kind, allowed)
+                VALUES (?, ?, ?)
+            }
+        }
+
+        query! {
+            pub fn site_permissions() -> Result<Vec<(String, String, bool)>> {
+                SELECT origin, kind, allowed FROM site_permissions
+            }
+        }
+
+        query! {
+            pub async fn delete_site_permission(origin: String, kind: String) -> Result<()> {
+                DELETE FROM site_permissions WHERE origin = ? AND kind = ?
+            }
+        }
+
+        query! {
+            pub async fn save_certificate_exception(
+                host: String,
+                fingerprint: String,
+                accepted_at: i64
+            ) -> Result<()> {
+                INSERT OR REPLACE INTO certificate_exceptions(host, fingerprint, accepted_at)
+                VALUES (?, ?, ?)
+            }
+        }
+
+        query! {
+            pub fn certificate_exceptions() -> Result<Vec<(String, String, i64)>> {
+                SELECT host, fingerprint, accepted_at FROM certificate_exceptions
+            }
+        }
+
+        query! {
+            pub async fn delete_certificate_exception(
+                host: String,
+                fingerprint: String
+            ) -> Result<()> {
+                DELETE FROM certificate_exceptions WHERE host = ? AND fingerprint = ?
             }
         }
 
@@ -4249,6 +4372,7 @@ mod tests {
         requests
             .unbounded_send(BrowserRequest::UntrustedCertificate {
                 host: "self-signed.test".into(),
+                fingerprint: "ab12".into(),
                 reason: "It is self-signed.".into(),
                 done,
             })
@@ -4257,6 +4381,55 @@ mod tests {
         cx.dispatch_action(menu::Confirm);
         cx.run_until_parked();
         assert_eq!(proceed.try_recv().unwrap(), Some(false));
+    }
+
+    #[gpui::test]
+    async fn test_answers_to_sites_are_remembered(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        let requests = log.borrow().requests.clone().unwrap();
+        let ask = |cx: &mut VisualTestContext| {
+            let (done, answer) = oneshot::channel();
+            requests
+                .unbounded_send(BrowserRequest::Permission {
+                    origin: "https://example.com".into(),
+                    kind: PermissionKind::Camera,
+                    done,
+                })
+                .unwrap();
+            cx.run_until_parked();
+            answer
+        };
+        let mut first = ask(cx);
+        assert!(view.read_with(cx, |view, _| !view.dialogs.is_empty()));
+        view.update_in(cx, |view, window, cx| view.answer_dialog(true, window, cx));
+        cx.run_until_parked();
+        assert_eq!(first.try_recv().unwrap(), Some(true));
+        let mut second = ask(cx);
+        assert!(view.read_with(cx, |view, _| view.dialogs.is_empty()));
+        assert_eq!(second.try_recv().unwrap(), Some(true));
+
+        let certificate = |cx: &mut VisualTestContext| {
+            let (done, answer) = oneshot::channel();
+            requests
+                .unbounded_send(BrowserRequest::UntrustedCertificate {
+                    host: "self-signed.test".into(),
+                    fingerprint: "ab12".into(),
+                    reason: "It is self-signed.".into(),
+                    done,
+                })
+                .unwrap();
+            cx.run_until_parked();
+            answer
+        };
+        let mut first = certificate(cx);
+        view.update_in(cx, |view, window, cx| view.answer_dialog(true, window, cx));
+        cx.run_until_parked();
+        assert_eq!(first.try_recv().unwrap(), Some(true));
+        let mut second = certificate(cx);
+        assert!(view.read_with(cx, |view, _| view.dialogs.is_empty()));
+        assert_eq!(second.try_recv().unwrap(), Some(true));
     }
 
     #[gpui::test]

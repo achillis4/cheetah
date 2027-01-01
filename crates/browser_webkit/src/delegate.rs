@@ -2,12 +2,7 @@
 //! popups and, later, dialogs, uploads, downloads and logins. It turns those into the browser
 //! crate's events and requests.
 
-use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet},
-    ffi::c_void,
-    path::PathBuf,
-};
+use std::{cell::RefCell, collections::HashMap, ffi::c_void, path::PathBuf};
 
 use block2::{DynBlock, RcBlock};
 use browser::{BrowserEvent, BrowserRequest, EngineChannels, EnginePage, PermissionKind};
@@ -54,10 +49,6 @@ type CertificateKey = (String, Vec<u8>);
 type ChallengeHandler = RcBlock<dyn Fn(NSURLSessionAuthChallengeDisposition, *mut NSURLCredential)>;
 
 thread_local! {
-    /// Untrusted certificates the user chose to accept, until Cheetah quits.
-    static CERTIFICATE_EXCEPTIONS: RefCell<HashSet<CertificateKey>> = RefCell::default();
-    /// What the user answered when a site asked to use a device, until Cheetah quits.
-    static PERMISSIONS: RefCell<HashMap<(String, PermissionKind), bool>> = RefCell::default();
     /// Certificates the user is being asked about, with the challenges waiting for the answer.
     /// A page opens several connections at once, and each one is challenged.
     static PENDING_CERTIFICATES: RefCell<HashMap<CertificateKey, Vec<oneshot::Sender<bool>>>> =
@@ -398,35 +389,18 @@ define_class!(
                 _ => PermissionKind::CameraAndMicrophone,
             };
             let origin = security_origin(origin);
-            let key = (origin.clone(), kind);
-            let decision = |granted: bool| {
-                if granted {
-                    WKPermissionDecision::Grant
-                } else {
-                    WKPermissionDecision::Deny
-                }
-            };
-            if let Some(granted) =
-                PERMISSIONS.with(|permissions| permissions.borrow().get(&key).copied())
-            {
-                decision_handler.call((decision(granted),));
-                return;
-            }
+            // The tab answers at once when the user has answered for the site before.
             let (done, answer) = oneshot::channel();
             self.request(BrowserRequest::Permission { origin, kind, done });
             let decision_handler = decision_handler.copy();
             self.executor()
                 .spawn(async move {
-                    // A request dropped unanswered, as when its tab closes, isn't remembered.
-                    let granted = match answer.await {
-                        Ok(granted) => {
-                            PERMISSIONS
-                                .with(|permissions| permissions.borrow_mut().insert(key, granted));
-                            granted
-                        }
-                        Err(_) => false,
+                    let decision = if answer.await.unwrap_or(false) {
+                        WKPermissionDecision::Grant
+                    } else {
+                        WKPermissionDecision::Deny
                     };
-                    decision_handler.call((decision(granted),));
+                    decision_handler.call((decision,));
                 })
                 .detach();
         }
@@ -513,8 +487,14 @@ async fn ask_about_certificate(
     });
     if !already_asking {
         let (done, user_answer) = oneshot::channel();
+        let fingerprint = key.1.iter().map(|byte| format!("{byte:02x}")).collect();
         requests
-            .unbounded_send(BrowserRequest::UntrustedCertificate { host, reason, done })
+            .unbounded_send(BrowserRequest::UntrustedCertificate {
+                host,
+                fingerprint,
+                reason,
+                done,
+            })
             .ok();
         let accepted = user_answer.await.unwrap_or(false);
         let waiting = PENDING_CERTIFICATES
@@ -740,12 +720,9 @@ impl PageDelegate {
                     }
                     Err(reason) => reason,
                 };
+                // The tab answers at once for a certificate the user accepted before.
                 let key = (host.clone(), fingerprint);
-                let accepted = CERTIFICATE_EXCEPTIONS
-                    .with(|exceptions| exceptions.borrow().contains(&key))
-                    || ask_about_certificate(key.clone(), host, reason, &requests).await;
-                if accepted {
-                    CERTIFICATE_EXCEPTIONS.with(|exceptions| exceptions.borrow_mut().insert(key));
+                if ask_about_certificate(key, host, reason, &requests).await {
                     let pointer = SecTrustPointer(trust.as_concrete_TypeRef().cast());
                     // SAFETY: `credentialForTrust:` takes a valid `SecTrustRef`.
                     let credential: Retained<NSURLCredential> =
