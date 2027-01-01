@@ -319,6 +319,8 @@ fn send(tab: u64, event: &Event) {
 
 /// The directory for cookies, site data and the cache.
 const PROFILE_VARIABLE: &str = "CHEETAH_BROWSER_PROFILE";
+/// Set to draw WebGL on the processor when there is no graphics card for it.
+const SOFTWARE_WEBGL_VARIABLE: &str = "CHEETAH_BROWSER_SOFTWARE_WEBGL";
 /// Removes what sites left in the profile, instead of showing pages.
 const CLEAR_ARGUMENT: &str = "--clear-data";
 const DOWNLOADS_VARIABLE: &str = "CHEETAH_BROWSER_DOWNLOADS";
@@ -643,6 +645,9 @@ wrap_app! {
                 "disable-gpu-compositing",
             ] {
                 command_line.append_switch(Some(&switch.into()));
+            }
+            if std::env::var_os(SOFTWARE_WEBGL_VARIABLE).is_some() {
+                command_line.append_switch(Some(&"enable-unsafe-swiftshader".into()));
             }
             // The desktop's keyring would encrypt cookies, but pages stay blank while Chromium
             // waits for a keyring. Only the user can read the profile's directory.

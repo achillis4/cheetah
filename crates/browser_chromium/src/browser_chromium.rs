@@ -22,9 +22,9 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow};
 use browser::{
-    BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, BrowserRequest, Download,
-    DownloadState, EngineChannels, FileRequest, PageEdit, PageMenu, PermissionKind, ScriptDialog,
-    ScriptDialogKind, ZoomChange,
+    BrowserEngine, BrowserEngineProvider, BrowserEvent, BrowserInput, BrowserRequest,
+    BrowserSettings, Download, DownloadState, EngineChannels, FileRequest, PageEdit, PageMenu,
+    PermissionKind, ScriptDialog, ScriptDialogKind, ZoomChange,
 };
 use futures::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, FutureExt as _, StreamExt as _,
@@ -37,12 +37,14 @@ use gpui::{
     SurfaceFrame, SurfaceId, Task, Window, point, px, size,
 };
 use serde::{Deserialize, Serialize};
+use settings::Settings as _;
 
 const HOST_BINARY: &str = "cheetah-chromium-host";
 /// Next to Cheetah's executable, with the libraries and resources Chromium loads.
 const HOST_DIRECTORY: &str = "cheetah-chromium-host";
 
 const PROFILE_VARIABLE: &str = "CHEETAH_BROWSER_PROFILE";
+const SOFTWARE_WEBGL_VARIABLE: &str = "CHEETAH_BROWSER_SOFTWARE_WEBGL";
 const CLEAR_ARGUMENT: &str = "--clear-data";
 const DOWNLOADS_VARIABLE: &str = "CHEETAH_BROWSER_DOWNLOADS";
 
@@ -399,7 +401,11 @@ struct Host {
 impl Host {
     fn start(cx: &mut App) -> Result<Self> {
         let binary = host_binary()?;
-        let mut child = smol::process::Command::new(&binary)
+        let mut command = smol::process::Command::new(&binary);
+        if BrowserSettings::get_global(cx).software_webgl {
+            command.env(SOFTWARE_WEBGL_VARIABLE, "1");
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

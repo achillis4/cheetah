@@ -705,6 +705,7 @@ impl VsCodeSettings {
                         BrowserLinks::Never
                     }
                 }),
+            software_webgl: None,
         })
     }
 

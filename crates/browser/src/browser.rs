@@ -766,6 +766,7 @@ pub struct BrowserSettings {
     pub favorites: Vec<settings::BrowserFavorite>,
     pub new_tab_placement: settings::BrowserNewTabPlacement,
     pub show_in_title_bar: settings::BrowserShowInTitleBar,
+    pub software_webgl: bool,
 }
 
 const DEFAULT_SEARCH_URL: &str = "https://duckduckgo.com/?q={query}";
@@ -788,6 +789,7 @@ impl Settings for BrowserSettings {
             favorites: browser.favorites.unwrap_or_default(),
             new_tab_placement: browser.new_tab_placement.unwrap_or_default(),
             show_in_title_bar: browser.show_in_title_bar.unwrap_or_default(),
+            software_webgl: browser.software_webgl.unwrap_or_default(),
         }
     }
 }

@@ -203,6 +203,9 @@
     // Whether the title bar has a button for browser tabs: true, false, or "when_open" (while a
     // browser tab is open). It opens a tab when none is open, and otherwise lists them.
     "show_in_title_bar": "when_open",
+    // Whether the processor draws WebGL when there is no graphics card for it. Chromium advises
+    // against this for pages you don't trust. Takes effect once no browser tab is open.
+    "software_webgl": false,
   },
   // Image viewer settings
   "image_viewer": {

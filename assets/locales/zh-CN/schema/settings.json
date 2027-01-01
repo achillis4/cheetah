@@ -769,6 +769,7 @@
   "Whether the git panel should open on startup.\n\nDefault: false": "是否在启动时打开 Git 面板。\n\n默认值：false",
   "Whether the hover popover sticks when the mouse moves toward it,\nallowing interaction with its contents before it disappears.\n\nDefault: true": "鼠标移向悬停弹窗时是否保持显示，以便在其消失前与其中的内容交互。\n\n默认值：true",
   "Whether the line numbers on editors gutter are relative or not.\nWhen \"enabled\" shows relative number of buffer lines, when \"wrapped\" shows\nrelative number of display lines.\n\nDefault: \"disabled\"": "编辑器装订线中的行号是否为相对行号。设为 \"enabled\" 时显示缓冲区行的相对行号，设为 \"wrapped\" 时显示显示行的相对行号。\n\n默认值：\"disabled\"",
+  "Whether the processor draws WebGL when there is no graphics card for it. Chromium\nadvises against this for pages you don't trust. Takes effect once no browser tab is open.\n\nDefault: false": "没有可用的显卡时是否由处理器绘制 WebGL。Chromium 不建议对不受信任的页面这样做。所有浏览器标签页关闭后生效。\n\n默认值：false",
   "Whether the project panel should open on startup.\n\nDefault: true": "是否在启动时打开项目面板。\n\n默认值：true",
   "Whether the terminal panel should open on startup.\n\nDefault: false": "是否在启动时打开终端面板。\n\n默认值：false",
   "Whether the terminal panel should use flexible (proportional) sizing.\n\nDefault: true": "终端面板是否使用弹性（按比例）尺寸。\n\n默认值：true",

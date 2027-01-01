@@ -1295,6 +1295,7 @@ dependencies = [
  "paths",
  "serde",
  "serde_json",
+ "settings",
  "smol",
  "tempfile",
 ]

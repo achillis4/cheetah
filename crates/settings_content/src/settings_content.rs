@@ -1510,6 +1510,11 @@ pub struct BrowserSettingsContent {
     ///
     /// Default: "never"
     pub open_links: Option<BrowserLinks>,
+    /// Whether the processor draws WebGL when there is no graphics card for it. Chromium
+    /// advises against this for pages you don't trust. Takes effect once no browser tab is open.
+    ///
+    /// Default: false
+    pub software_webgl: Option<bool>,
     /// Whether pages are shown in their light or dark style, for pages that have both.
     ///
     /// Default: theme

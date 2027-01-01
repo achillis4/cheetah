@@ -305,7 +305,7 @@ fn general_page(cx: &App) -> SettingsPage {
         ]
     }
 
-    fn browser_section() -> [SettingsPageItem; 2] {
+    fn browser_section() -> [SettingsPageItem; 3] {
         [
             SettingsPageItem::SectionHeader(n!("Browser")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -323,6 +323,29 @@ fn general_page(cx: &App) -> SettingsPage {
                     },
                     write: |settings_content, value, _| {
                         settings_content.browser.get_or_insert_default().open_links = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Software WebGL"),
+                description: n!(
+                    "Let the processor draw WebGL when there is no graphics card for it, on Linux. Chromium advises against this for pages you don't trust. Takes effect once no browser tab is open."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("browser.software_webgl"),
+                    pick: |settings_content| {
+                        settings_content
+                            .browser
+                            .as_ref()
+                            .and_then(|browser| browser.software_webgl.as_ref())
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .browser
+                            .get_or_insert_default()
+                            .software_webgl = value;
                     },
                 }),
                 metadata: None,
