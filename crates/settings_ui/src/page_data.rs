@@ -1033,9 +1033,24 @@ fn appearance_page() -> SettingsPage {
         ]
     }
 
-    fn ui_font_section() -> [SettingsPageItem; 6] {
+    fn ui_font_section() -> [SettingsPageItem; 7] {
         [
             SettingsPageItem::SectionHeader(n!("UI Font")),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Window Zoom Level"),
+                description: n!(
+                    "How far the whole window is zoomed. 0 is 100%, and each step zooms by 20%."
+                ),
+                field: Box::new(SettingField {
+                    json_path: Some("window_zoom_level"),
+                    pick: |settings_content| settings_content.workspace.window_zoom_level.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.workspace.window_zoom_level = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: n!("Font Family"),
                 description: n!("Font family for UI elements."),

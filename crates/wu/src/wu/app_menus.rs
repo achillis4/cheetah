@@ -6,18 +6,9 @@ use wu_actions::{Quit, debug_panel, dev, git_panel, project_panel};
 
 pub fn app_menus(cx: &mut App) -> Vec<Menu> {
     let mut view_items = vec![
-        MenuItem::action(
-            t!("Zoom In"),
-            wu_actions::IncreaseBufferFontSize { persist: false },
-        ),
-        MenuItem::action(
-            t!("Zoom Out"),
-            wu_actions::DecreaseBufferFontSize { persist: false },
-        ),
-        MenuItem::action(
-            t!("Reset Zoom"),
-            wu_actions::ResetBufferFontSize { persist: false },
-        ),
+        MenuItem::action(t!("Zoom In"), wu_actions::ZoomInWindow),
+        MenuItem::action(t!("Zoom Out"), wu_actions::ZoomOutWindow),
+        MenuItem::action(t!("Reset Zoom"), wu_actions::ResetWindowZoom),
         MenuItem::action(
             t!("Reset All Zoom"),
             wu_actions::ResetAllZoom { persist: false },

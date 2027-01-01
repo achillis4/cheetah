@@ -157,6 +157,7 @@ pub use workspace_settings::{
     AccessibleMode, ActivityBarSettings, AutosaveSetting, BottomDockLayout, EncodingDisplayOptions,
     FocusFollowsMouse, RestoreOnStartupBehavior, StatusBarSettings, TabBarSettings,
     WorkspaceSettings, closing_last_window_quits_app, observe_accessible_mode,
+    step_window_zoom_level, window_zoom_factor,
 };
 use wu_actions::{Spawn, theme::ToggleMode};
 
@@ -976,11 +977,26 @@ pub fn prompt_for_open_path_and_open(
     .detach();
 }
 
+/// Zooms every window as `window_zoom_level` says, now and whenever it changes.
+fn observe_window_zoom(cx: &mut App) {
+    let mut zoom = window_zoom_factor(WorkspaceSettings::get_global(cx).window_zoom_level);
+    cx.set_window_zoom(zoom);
+    cx.observe_global::<SettingsStore>(move |cx| {
+        let new_zoom = window_zoom_factor(WorkspaceSettings::get_global(cx).window_zoom_level);
+        if new_zoom != zoom {
+            zoom = new_zoom;
+            cx.set_window_zoom(zoom);
+        }
+    })
+    .detach();
+}
+
 pub fn init(app_state: Arc<AppState>, cx: &mut App) {
     component::init();
     theme_preview::init(cx);
     toast_layer::init(cx);
     history_manager::init(app_state.fs.clone(), cx);
+    observe_window_zoom(cx);
 
     cx.on_app_quit(flush_windows_serialization_on_quit).detach();
 
@@ -10240,7 +10256,7 @@ pub fn client_side_decorations(
                 })
                 .when(is_resizable, |div| {
                     div.on_mouse_move(move |e, window, cx| {
-                        let size = window.window_bounds().get_bounds().size;
+                        let size = window.viewport_size();
                         let pos = e.position;
 
                         let new_edge =
@@ -10257,7 +10273,7 @@ pub fn client_side_decorations(
                         }
                     })
                     .on_mouse_down(MouseButton::Left, move |e, window, _| {
-                        let size = window.window_bounds().get_bounds().size;
+                        let size = window.viewport_size();
                         let pos = e.position;
 
                         let edge = match resize_edge(
@@ -10315,16 +10331,13 @@ pub fn client_side_decorations(
                 canvas(
                     |_bounds, window, _| {
                         window.insert_hitbox(
-                            Bounds::new(
-                                point(px(0.0), px(0.0)),
-                                window.window_bounds().get_bounds().size,
-                            ),
+                            Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()),
                             HitboxBehavior::Normal,
                         )
                     },
                     move |_bounds, hitbox, window, cx| {
                         let mouse = window.mouse_position();
-                        let size = window.window_bounds().get_bounds().size;
+                        let size = window.viewport_size();
                         let Some(edge) =
                             resize_edge(mouse, theme::CLIENT_SIDE_DECORATION_SHADOW, size, tiling)
                         else {

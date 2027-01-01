@@ -189,7 +189,25 @@ pub struct ResetUiFontSize {
     pub persist: bool,
 }
 
-/// Resets all zoom levels (UI and buffer font sizes, including in the agent panel) to their default values.
+/// Zooms the whole window in by one step, as VS Code's View: Zoom In does.
+#[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
+#[action(namespace = cheetah)]
+#[serde(deny_unknown_fields)]
+pub struct ZoomInWindow;
+
+/// Zooms the whole window out by one step, as VS Code's View: Zoom Out does.
+#[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
+#[action(namespace = cheetah)]
+#[serde(deny_unknown_fields)]
+pub struct ZoomOutWindow;
+
+/// Resets the whole window's zoom to 100%.
+#[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
+#[action(namespace = cheetah)]
+#[serde(deny_unknown_fields)]
+pub struct ResetWindowZoom;
+
+/// Resets all zoom levels (the window's zoom, and the UI and buffer font sizes, including in the agent panel) to their default values.
 #[derive(PartialEq, Clone, Default, Debug, Deserialize, JsonSchema, Action)]
 #[action(namespace = cheetah)]
 #[serde(deny_unknown_fields)]

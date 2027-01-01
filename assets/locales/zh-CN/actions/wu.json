@@ -163,7 +163,7 @@
     "name": "重新加载扩展"
   },
   "cheetah::ResetAllZoom": {
-    "description": "将所有缩放级别（界面和编辑器字号，包括智能体面板中的）恢复为默认值。",
+    "description": "将所有缩放级别（窗口缩放，以及界面和编辑器字号，包括智能体面板中的）恢复为默认值。",
     "name": "重置所有缩放"
   },
   "cheetah::ResetBufferFontSize": {
@@ -177,6 +177,10 @@
   "cheetah::ResetUiFontSize": {
     "description": "将界面字号恢复为默认值。",
     "name": "重置界面字号"
+  },
+  "cheetah::ResetWindowZoom": {
+    "description": "将整个窗口的缩放恢复为 100%。",
+    "name": "重置窗口缩放"
   },
   "cheetah::RevealLogInFileManager": {
     "description": "在系统文件管理器中显示 Cheetah 的日志文件。",
@@ -213,5 +217,13 @@
   "cheetah::Zoom": {
     "description": "缩放窗口。",
     "name": "缩放"
+  },
+  "cheetah::ZoomInWindow": {
+    "description": "将整个窗口放大一级，与 VS Code 的“视图: 放大”相同。",
+    "name": "放大窗口"
+  },
+  "cheetah::ZoomOutWindow": {
+    "description": "将整个窗口缩小一级，与 VS Code 的“视图: 缩小”相同。",
+    "name": "缩小窗口"
   }
 }

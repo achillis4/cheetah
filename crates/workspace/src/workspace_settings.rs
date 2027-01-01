@@ -11,6 +11,30 @@ pub use settings::{
 };
 use settings::{CommandAliasTarget, SettingsStore};
 
+/// Each window zoom level zooms by this factor, as in VS Code.
+const WINDOW_ZOOM_STEP: f32 = 1.2;
+const MIN_WINDOW_ZOOM: f32 = 0.3;
+const MAX_WINDOW_ZOOM: f32 = 5.;
+/// The levels the zoom actions stop at: the last whole steps within the zoom's limits.
+const MIN_WINDOW_ZOOM_LEVEL: f32 = -6.;
+const MAX_WINDOW_ZOOM_LEVEL: f32 = 8.;
+
+/// The factor the window is zoomed by at `level`, within 30% and 500%.
+pub fn window_zoom_factor(level: f32) -> f32 {
+    if !level.is_finite() {
+        return 1.;
+    }
+    WINDOW_ZOOM_STEP
+        .powf(level)
+        .clamp(MIN_WINDOW_ZOOM, MAX_WINDOW_ZOOM)
+}
+
+/// The level `steps` whole steps in (positive) or out (negative) from `level`.
+pub fn step_window_zoom_level(level: f32, steps: f32) -> f32 {
+    let level = if level.is_finite() { level } else { 0. };
+    (level + steps).clamp(MIN_WINDOW_ZOOM_LEVEL, MAX_WINDOW_ZOOM_LEVEL)
+}
+
 #[derive(RegisterSetting)]
 pub struct WorkspaceSettings {
     pub active_pane_modifiers: ActivePanelModifiers,
@@ -27,6 +51,7 @@ pub struct WorkspaceSettings {
     pub restore_on_file_reopen: bool,
     pub reveal_if_open: bool,
     pub drop_target_size: f32,
+    pub window_zoom_level: f32,
     pub use_system_path_prompts: bool,
     pub use_system_prompts: bool,
     pub accessible_mode: bool,
@@ -126,6 +151,7 @@ impl Settings for WorkspaceSettings {
             restore_on_file_reopen: workspace.restore_on_file_reopen.unwrap(),
             reveal_if_open: workspace.reveal_if_open.unwrap(),
             drop_target_size: workspace.drop_target_size.unwrap(),
+            window_zoom_level: workspace.window_zoom_level.unwrap(),
             use_system_path_prompts: workspace.use_system_path_prompts.unwrap(),
             use_system_prompts: workspace.use_system_prompts.unwrap(),
             accessible_mode: workspace.accessible_mode.unwrap(),
@@ -254,5 +280,26 @@ impl Settings for StatusBarSettings {
             git_branch_button: status_bar.git_branch_button.unwrap(),
             active_encoding_button: status_bar.active_encoding_button.unwrap(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_zoom_levels_are_steps_of_a_fifth_within_limits() {
+        assert_eq!(window_zoom_factor(0.), 1.);
+        assert!((window_zoom_factor(1.) - 1.2).abs() < 1e-6);
+        assert!((window_zoom_factor(-2.) - 1. / 1.44).abs() < 1e-6);
+        assert_eq!(window_zoom_factor(20.), 5.);
+        assert_eq!(window_zoom_factor(-20.), 0.3);
+        assert_eq!(window_zoom_factor(f32::NAN), 1.);
+
+        assert_eq!(step_window_zoom_level(0., 1.), 1.);
+        assert_eq!(step_window_zoom_level(0.5, -1.), -0.5);
+        assert_eq!(step_window_zoom_level(8., 1.), 8.);
+        assert_eq!(step_window_zoom_level(-6., -1.), -6.);
+        assert_eq!(step_window_zoom_level(f32::INFINITY, -1.), -1.);
     }
 }

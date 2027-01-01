@@ -83,6 +83,13 @@ pub struct WorkspaceSettingsContent {
     /// Default: `0.2` (20% of the smaller dimension of the workspace)
     #[serde(serialize_with = "serialize_optional_f32_with_two_decimal_places")]
     pub drop_target_size: Option<f32>,
+    /// How far the whole window is zoomed, as in VS Code's `window.zoomLevel`. 0 is 100%, and
+    /// each step up or down zooms by 20%. Everything in the window scales: text, icons, spacing
+    /// and the pages in browser tabs. The zoom stays between 30% and 500%.
+    ///
+    /// Default: 0
+    #[serde(serialize_with = "serialize_optional_f32_with_two_decimal_places")]
+    pub window_zoom_level: Option<f32>,
     /// Whether to close the window when using 'close active item' on a workspace with no tabs
     ///
     /// Default: auto ("on" on macOS, "off" otherwise)

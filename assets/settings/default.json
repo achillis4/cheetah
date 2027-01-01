@@ -292,6 +292,10 @@
   // E.g. 0.25 == If you drop onto the top/bottom quarter of the pane a new vertical split will be used
   //              If you drop onto the left/right quarter of the pane a new horizontal split will be used
   "drop_target_size": 0.2,
+  // How far the whole window is zoomed, as in VS Code's `window.zoomLevel`. 0 is 100%, and
+  // each step up or down zooms by 20%, up to 500% and down to 30%. Text, icons, spacing and
+  // the pages in browser tabs all scale.
+  "window_zoom_level": 0,
   // Whether the window should be closed when using 'close active item' on a window with no tabs.
   // May take 3 values:
   //  1. Use the current platform's convention
