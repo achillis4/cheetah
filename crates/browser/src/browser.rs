@@ -11,6 +11,7 @@ mod dev_tools;
 mod downloads;
 #[cfg(target_os = "macos")]
 mod emulation;
+mod favorites;
 mod find_bar;
 mod history;
 pub mod native_view;
@@ -117,6 +118,11 @@ actions!(
         ShowHistory,
         /// Forgets every page browser tabs visited.
         ClearHistory,
+        /// Lists the pages in `browser.favorites`. Enter opens one in the active tab, and
+        /// Cmd-Enter in a new tab.
+        ShowFavorites,
+        /// Adds the page to the favorites, or removes it when it's one.
+        ToggleFavorite,
         /// Shows the page as a phone or tablet would: at its viewport size and with its
         /// browser's user agent.
         EmulateDevice,
@@ -683,6 +689,7 @@ pub struct BrowserSettings {
     pub auto_reload: BrowserAutoReload,
     pub data_storage: BrowserDataStorage,
     pub max_history_entries: u32,
+    pub favorites: Vec<settings::BrowserFavorite>,
 }
 
 const DEFAULT_SEARCH_URL: &str = "https://duckduckgo.com/?q={query}";
@@ -702,6 +709,7 @@ impl Settings for BrowserSettings {
             auto_reload: browser.auto_reload.unwrap_or_default(),
             data_storage: browser.data_storage.unwrap_or_default(),
             max_history_entries: browser.max_history_entries.unwrap_or(10_000),
+            favorites: browser.favorites.unwrap_or_default(),
         }
     }
 }
@@ -821,6 +829,9 @@ pub fn init(cx: &mut App) {
                 history::toggle_modal(workspace, window, cx);
             })
             .register_action(|_, _: &ClearHistory, _, cx| history::clear(cx))
+            .register_action(|workspace, _: &ShowFavorites, window, cx| {
+                favorites::toggle_modal(workspace, window, cx);
+            })
             .register_action(|workspace, _: &ManageSitePermissions, window, cx| {
                 site_permissions::toggle_modal(workspace, window, cx);
             })
@@ -2588,6 +2599,19 @@ impl BrowserView {
         cx.notify();
     }
 
+    fn toggle_favorite(&mut self, _: &ToggleFavorite, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_browsing_tab() || self.url.is_empty() {
+            return;
+        }
+        let added = favorites::toggle(self.url.to_string(), self.title.to_string(), cx);
+        let message = if added {
+            t!("Added to favorites.")
+        } else {
+            t!("Removed from favorites.")
+        };
+        self.show_toast(message, None, None, cx);
+    }
+
     fn emulate_device(&mut self, _: &EmulateDevice, window: &mut Window, cx: &mut Context<Self>) {
         if self.webview.is_some() {
             return;
@@ -2782,6 +2806,22 @@ impl BrowserView {
                         .label_size(LabelSize::Small)
                         .tooltip(Tooltip::for_action_title(t!("Reset Zoom"), &ResetZoom))
                         .on_click(cx.listener(|this, _, _, cx| this.zoom(ZoomChange::Reset, cx))),
+                )
+            })
+            .when(self.is_browsing_tab() && !self.url.is_empty(), |this| {
+                let favorite = favorites::is_favorite(&self.url, cx);
+                this.child(
+                    IconButton::new("browser-favorite", IconName::Star)
+                        .toggle_state(favorite)
+                        .selected_icon_color(Color::Accent)
+                        .tooltip(Tooltip::text(if favorite {
+                            t!("Remove from Favorites")
+                        } else {
+                            t!("Add to Favorites")
+                        }))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_favorite(&ToggleFavorite, window, cx)
+                        })),
                 )
             })
             .child(self.render_menu())
@@ -2986,6 +3026,7 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::hard_reload))
             .on_action(cx.listener(Self::clear_browsing_data))
             .on_action(cx.listener(Self::emulate_device))
+            .on_action(cx.listener(Self::toggle_favorite))
             .on_action(cx.listener(Self::toggle_auto_reload))
             .on_action(cx.listener(Self::open_in_default_browser))
             .on_action(
@@ -4811,6 +4852,49 @@ mod tests {
         cx.dispatch_action(ClearHistory);
         cx.run_until_parked();
         assert_eq!(cx.update(|_, cx| history::search("", cx)).await, []);
+    }
+
+    #[gpui::test]
+    async fn test_toggle_favorite_writes_settings(cx: &mut TestAppContext) {
+        let (_, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|_, cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        let view = open_page("example.com", &workspace, cx);
+        view.update(cx, |view, _| view.title = "Example Domain".into());
+        let url = view.read_with(cx, |view, _| view.url.to_string());
+
+        cx.dispatch_action(ToggleFavorite);
+        cx.run_until_parked();
+        let written = fs::Fs::load(fs.as_ref(), paths::settings_file())
+            .await
+            .unwrap();
+        let written: serde_json::Value = serde_json_lenient::from_str(&written).unwrap();
+        assert_eq!(
+            written["browser"]["favorites"],
+            serde_json::json!([{ "url": url, "name": "Example Domain" }])
+        );
+
+        // The store reads the file back as the app's watcher would.
+        cx.update(|_, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.browser.get_or_insert_default().favorites =
+                        Some(vec![settings::BrowserFavorite {
+                            url: url.clone(),
+                            name: None,
+                        }]);
+                })
+            })
+        });
+        assert!(cx.update(|_, cx| favorites::is_favorite(&url, cx)));
+        cx.dispatch_action(ToggleFavorite);
+        cx.run_until_parked();
+        let written = fs::Fs::load(fs.as_ref(), paths::settings_file())
+            .await
+            .unwrap();
+        let written: serde_json::Value = serde_json_lenient::from_str(&written).unwrap();
+        assert_eq!(written["browser"]["favorites"], serde_json::json!([]));
     }
 
     #[gpui::test]

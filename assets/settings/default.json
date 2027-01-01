@@ -193,6 +193,9 @@
     // How many visited pages the history keeps, for the History picker and the address bar's
     // suggestions; 0 keeps none. Tabs in ephemeral storage and agents' tabs are never kept.
     "max_history_entries": 10000,
+    // Pages to keep at hand, as `{ "url": "…", "name": "…" }` (the name is optional), listed by
+    // "browser: show favorites" and suggested by the address bar.
+    "favorites": [],
   },
   // Image viewer settings
   "image_viewer": {

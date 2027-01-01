@@ -1537,6 +1537,21 @@ pub struct BrowserSettingsContent {
     ///
     /// Default: 10000
     pub max_history_entries: Option<u32>,
+    /// Pages to keep at hand, listed by "browser: show favorites" and suggested by the
+    /// address bar. "browser: toggle favorite" adds or removes a tab's page.
+    ///
+    /// Default: []
+    pub favorites: Option<Vec<BrowserFavorite>>,
+}
+
+/// A page in the browser's favorites.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BrowserFavorite {
+    /// The page's address.
+    pub url: String,
+    /// What the page is listed as; its address when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// Where browser tabs keep cookies, caches and site data.

@@ -1,5 +1,6 @@
 {
   "A host extensions' web view pages may load from, when the extension lists it too,\nor `*` for any host an extension lists.": "扩展的 Web 视图页面可以从中加载内容的主机（扩展也需列出该主机），或用 `*` 表示扩展列出的任何主机。",
+  "A page in the browser's favorites.": "浏览器收藏中的一个页面。",
   "A store for each workspace, kept between runs.": "每个工作区一个存储，在多次运行之间保留。",
   "Give agents tools that open and use pages in Cheetah's built-in browser, as tabs in the\nchat's window. Needs `browser.enabled`.\n\nDefault: true": "为智能体提供在 Cheetah 内置浏览器中打开并使用网页的工具，网页以标签页形式显示在对话所在的窗口中。需要 `browser.enabled`。\n\n默认值：true",
   "How many visited pages the history keeps, for the History picker and the address\nbar's suggestions; 0 keeps none. Tabs in ephemeral storage and agents' tabs are never\nkept.\n\nDefault: 10000": "历史记录保留多少个已访问页面，供历史记录选择器和地址栏建议使用；0 表示不保留。临时存储中的标签页和代理的标签页从不保留。\n\n默认值：10000",
@@ -9,6 +10,9 @@
   "One store in memory, forgotten when Cheetah quits.": "内存中的一个存储，Cheetah 退出时清除。",
   "Pages opened from files, and pages served from this computer when a file in the\nproject changes.": "从文件打开的页面，以及当项目中的文件更改时由本机提供的页面。",
   "Pages opened from files, when a file in their folder changes.": "从文件打开的页面，在其所在文件夹中的文件更改时重新加载。",
+  "Pages to keep at hand, listed by \"browser: show favorites\" and suggested by the\naddress bar. \"browser: toggle favorite\" adds or removes a tab's page.\n\nDefault: []": "常用页面，由“browser: show favorites”列出，并由地址栏建议。“browser: toggle favorite”可添加或移除标签页的页面。\n\n默认值：[]",
+  "The page's address.": "页面的地址。",
+  "What the page is listed as; its address when unset.": "页面在列表中显示的名称；未设置时显示其地址。",
   "Where browser tabs keep cookies, caches and site data.": "浏览器标签页在何处保存 Cookie、缓存和网站数据。",
   "Where new tabs keep cookies, caches and site data: shared by all workspaces, kept\napart for each workspace, or kept in memory until Cheetah quits.\n\nDefault: global": "新标签页在何处保存 Cookie、缓存和网站数据：所有工作区共用、每个工作区分开保存，或保存在内存中直到 Cheetah 退出。\n\n默认值：global",
   "Which editor opens files, by glob: the view type of an extension's custom editor, or\n`default` for the text editor. A glob without `/` matches the file name; one with `/`\nmatches the path in the project folder. When several match, the longest wins.\n\nDefault: {}": "按 glob 指定用哪个编辑器打开文件：扩展自定义编辑器的视图类型，或用 `default` 表示文本编辑器。不含 `/` 的 glob 匹配文件名；含 `/` 的 glob 匹配项目文件夹中的路径。有多个匹配时，最长的生效。\n\n默认值：{}",
