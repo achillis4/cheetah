@@ -37,10 +37,14 @@ jobs:
         if: hashFiles('crates/browser_webview2/Cargo.toml') != ''
         shell: pwsh
         run: |
-          cargo test -p browser_webview2 2>&1 | Tee-Object -FilePath test-webview2.log
+          $runtime = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue
+          "WebView2 Runtime $($runtime.pv), session $((Get-Process -Id $PID).SessionId), interactive $([Environment]::UserInteractive)" | Tee-Object -FilePath test-webview2.log
+          # One test at a time, so that a crash shows which test it was in.
+          cargo test -p browser_webview2 -- --test-threads=1 2>&1 | Tee-Object -Append -FilePath test-webview2.log
           exit $LASTEXITCODE
 
       - name: Check the app
+        if: success() || failure()
         run: cargo check -p wu
 
       - uses: actions/upload-artifact@v4
