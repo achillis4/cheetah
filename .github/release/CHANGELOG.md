@@ -5,7 +5,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 ## Unreleased
 
 - Let pages in the browser on Linux use your camera, microphone and clipboard once you allow it.
-- Say why a page could not be opened in the browser on Linux too, and add the page to the favorites with `Ctrl+D` (`Cmd+D` on macOS).
+- Add the page in the browser to the favorites with `Ctrl+D` (`Cmd+D` on macOS).
 - Clear cookies, caches and site data with "Clear Browsing Data" in the browser on Linux too. Open pages are loaded again.
 - Show WebGL pages on Linux computers without a graphics card, with the new `browser.software_webgl` setting. It is off by default, as Chromium advises against it for pages you don't trust.
 - Open PDF files in a tab. They load again when they change, at the page you were on, and work in remote projects too. Linux only for now. It needs the browser to be on (`browser.enabled`).
