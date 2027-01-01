@@ -66,6 +66,7 @@ mod input;
 mod markdown_actions;
 mod navigation;
 mod peek;
+mod rename_preview;
 mod rewrap;
 mod selection;
 
@@ -205,6 +206,7 @@ use project::{
 };
 use rand::seq::SliceRandom;
 use regex::Regex;
+use rename_preview::RenamePreview;
 use rpc::{ErrorCode, ErrorExt};
 use scroll::{Autoscroll, ScrollAnchor, ScrollManager, SharedScrollAnchor};
 use selections_collection::{MutableSelectionsCollection, SelectionsCollection};
@@ -1530,6 +1532,13 @@ pub struct RenameState {
     pub old_name: Arc<str>,
     pub editor: Entity<Editor>,
     block_id: CustomBlockId,
+}
+
+struct PreparedRename {
+    buffer: Entity<Buffer>,
+    position: text::Anchor,
+    old_name: Arc<str>,
+    new_name: String,
 }
 
 struct InvalidationStack<T>(Vec<T>);
@@ -3511,9 +3520,10 @@ impl Editor {
                     return None;
                 }
                 Some(excerpt_range)
-            })?;
+            });
 
-            if let Some(excerpt_range) = cursor_excerpt {
+            // The editor can have been closed since.
+            if let Some(excerpt_range) = cursor_excerpt.ok().flatten() {
                 let all_edits_within_excerpt = buffer.read_with(cx, |buffer, _| {
                     let excerpt_range = excerpt_range.context.to_offset(buffer);
                     buffer
@@ -7983,6 +7993,7 @@ impl Editor {
                             height: Some(1),
                             render: Arc::new({
                                 let rename_editor = rename_editor.clone();
+                                let focus_handle = this.focus_handle.clone();
                                 move |cx: &mut BlockContext| {
                                     let mut text_style = cx.editor_style.text.clone();
                                     if let Some(highlight_style) = old_highlight_id
@@ -7990,10 +8001,27 @@ impl Editor {
                                     {
                                         text_style = text_style.highlight(highlight_style);
                                     }
-                                    div()
+                                    let preview_hint = h_flex()
+                                        .flex_none()
+                                        .pr(cx.margins.right + px(8.))
+                                        .gap_1()
+                                        .child(
+                                            Label::new(t!("Preview"))
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                        .child(
+                                            KeyBinding::for_action_in(
+                                                &PreviewRename,
+                                                &focus_handle,
+                                                cx,
+                                            )
+                                            .size(rems_from_px(12_f32)),
+                                        );
+                                    h_flex()
                                         .block_mouse_except_scroll()
                                         .pl(cx.anchor_x)
-                                        .child(EditorElement::new(
+                                        .child(div().flex_1().min_w_0().child(EditorElement::new(
                                             &rename_editor,
                                             EditorStyle {
                                                 background: cx.theme().system().transparent,
@@ -8008,7 +8036,8 @@ impl Editor {
                                                 },
                                                 ..EditorStyle::default()
                                             },
-                                        ))
+                                        )))
+                                        .child(preview_hint)
                                         .into_any_element()
                                 }
                             }),
@@ -8036,29 +8065,17 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<()>>> {
-        if self.read_only(cx) {
-            return None;
-        }
-        let rename = self.take_rename(false, window, cx)?;
-        let new_name = rename.editor.read(cx).text(cx);
-        if new_name.trim().is_empty() {
-            return Some(Task::ready(Ok(())));
-        }
-
         let workspace = self.workspace()?.downgrade();
-        let (buffer, start) = self
-            .buffer
-            .read(cx)
-            .text_anchor_for_position(rename.range.start, cx)?;
-        let (end_buffer, _) = self
-            .buffer
-            .read(cx)
-            .text_anchor_for_position(rename.range.end, cx)?;
-        if buffer != end_buffer {
-            return None;
-        }
-
-        let old_name = rename.old_name;
+        self.pending_rename.as_ref()?;
+        let Some(PreparedRename {
+            buffer,
+            position: start,
+            old_name,
+            new_name,
+        }) = self.prepare_rename(window, cx)
+        else {
+            return Some(Task::ready(Ok(())));
+        };
 
         let rename = self.semantics_provider.as_ref()?.perform_rename(
             &buffer,
@@ -8088,6 +8105,73 @@ impl Editor {
             })?;
             Ok(())
         }))
+    }
+
+    pub fn preview_rename(
+        &mut self,
+        _: &PreviewRename,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<()>>> {
+        let workspace = self.workspace()?.downgrade();
+        let project = self.project.clone()?;
+        self.pending_rename.as_ref()?;
+        let Some(PreparedRename {
+            buffer,
+            position,
+            old_name,
+            new_name,
+        }) = self.prepare_rename(window, cx)
+        else {
+            return Some(Task::ready(Ok(())));
+        };
+        let preview = project.update(cx, |project, cx| {
+            project.preview_rename(buffer.clone(), position, new_name.clone(), cx)
+        });
+        Some(cx.spawn_in(window, async move |editor, cx| {
+            let preview = preview.await?;
+            if preview.edits.is_empty() && !preview.changes_files {
+                return Ok(());
+            }
+            workspace.update_in(cx, |workspace, window, cx| {
+                let rename = rename_preview::Rename {
+                    project,
+                    workspace: workspace.weak_handle(),
+                    editor,
+                    buffer,
+                    position,
+                    old_name,
+                    new_name,
+                };
+                let item = cx.new(|cx| RenamePreview::new(rename, preview, cx));
+                workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+            })
+        }))
+    }
+
+    /// Closes the rename editor and returns what was entered in it.
+    fn prepare_rename(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PreparedRename> {
+        if self.read_only(cx) {
+            return None;
+        }
+        let rename = self.take_rename(false, window, cx)?;
+        let new_name = rename.editor.read(cx).text(cx);
+        if new_name.trim().is_empty() {
+            return None;
+        }
+        let buffer = self.buffer.read(cx);
+        let (start_buffer, position) = buffer.text_anchor_for_position(rename.range.start, cx)?;
+        let (end_buffer, _) = buffer.text_anchor_for_position(rename.range.end, cx)?;
+        (start_buffer == end_buffer).then_some(PreparedRename {
+            buffer: start_buffer,
+            position,
+            old_name: rename.old_name,
+            new_name,
+        })
     }
 
     fn take_rename(

@@ -40,6 +40,7 @@
   "Open docs": "打开文档",
   "Prepare call hierarchy": "准备调用层次结构",
   "Prepare rename": "准备重命名",
+  "Preview rename": "预览重命名",
   "Rename": "重命名",
   "Semantic tokens delta": "增量语义标记",
   "Semantic tokens full": "完整语义标记",

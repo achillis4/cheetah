@@ -590,6 +590,7 @@
     "context": "Editor && renaming",
     "bindings": {
       "enter": "editor::ConfirmRename",
+      "ctrl-enter": "editor::PreviewRename",
     },
   },
   {

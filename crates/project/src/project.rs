@@ -872,6 +872,19 @@ pub struct DirectoryItem {
     pub is_dir: bool,
 }
 
+#[derive(Debug, Default)]
+pub struct RenamePreview {
+    pub edits: Vec<RenameEdit>,
+    /// Whether files are created, renamed or deleted too.
+    pub changes_files: bool,
+}
+
+#[derive(Debug)]
+pub struct RenameEdit {
+    pub location: Location,
+    pub new_text: Arc<str>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DocumentColor {
     pub lsp_range: lsp::Range,
@@ -3739,6 +3752,23 @@ impl Project {
                 new_name,
                 push_to_history,
             },
+            cx,
+        )
+    }
+
+    /// What [`Self::perform_rename`] would change.
+    pub fn preview_rename<T: ToPointUtf16>(
+        &mut self,
+        buffer: Entity<Buffer>,
+        position: T,
+        new_name: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<RenamePreview>> {
+        let position = position.to_point_utf16(buffer.read(cx));
+        self.request_lsp(
+            buffer,
+            LanguageServerToQuery::FirstCapable,
+            PreviewRename { position, new_name },
             cx,
         )
     }

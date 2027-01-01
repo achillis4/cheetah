@@ -575,6 +575,7 @@
     "use_key_equivalents": true,
     "bindings": {
       "enter": "editor::ConfirmRename",
+      "ctrl-enter": "editor::PreviewRename",
     },
   },
   {

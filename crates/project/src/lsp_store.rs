@@ -34,7 +34,7 @@ use crate::{
     CodeAction, Completion, CompletionDisplayOptions, CompletionResponse, CompletionSource,
     CoreCompletion, Hover, InlayHint, InlayId, LocationLink, LspAction, LspPullDiagnostics,
     ManifestProvidersStore, ProjectItem, ProjectPath, ProjectTransaction, PulledDiagnostics,
-    ResolveState, Symbol,
+    RenameEdit, RenamePreview, ResolveState, Symbol,
     buffer_store::{BufferStore, BufferStoreEvent},
     environment::ProjectEnvironment,
     lsp_command::{self, *},
@@ -3652,15 +3652,7 @@ impl LocalLspStore {
         })
     }
 
-    pub(crate) async fn deserialize_workspace_edit(
-        this: Entity<LspStore>,
-        edit: lsp::WorkspaceEdit,
-        push_to_history: bool,
-        language_server: Arc<LanguageServer>,
-        cx: &mut AsyncApp,
-    ) -> Result<ProjectTransaction> {
-        let fs = this.read_with(cx, |this, _| this.as_local().unwrap().fs.clone());
-
+    fn workspace_edit_operations(edit: lsp::WorkspaceEdit) -> Vec<lsp::DocumentChangeOperation> {
         let mut operations = Vec::new();
         if let Some(document_changes) = edit.document_changes {
             match document_changes {
@@ -3680,7 +3672,88 @@ impl LocalLspStore {
                 })
             }));
         }
+        operations
+    }
 
+    /// Finds what a workspace edit would change, without changing anything.
+    pub(crate) async fn preview_workspace_edit(
+        this: Entity<LspStore>,
+        edit: lsp::WorkspaceEdit,
+        server_id: LanguageServerId,
+        cx: &mut AsyncApp,
+    ) -> Result<RenamePreview> {
+        let mut preview = RenamePreview::default();
+        let mut original_uris = HashMap::default();
+        for operation in Self::workspace_edit_operations(edit) {
+            let operation = match operation {
+                lsp::DocumentChangeOperation::Edit(operation) => operation,
+                lsp::DocumentChangeOperation::Op(operation) => {
+                    preview.changes_files = true;
+                    if let lsp::ResourceOp::Rename(operation) = operation {
+                        original_uris.insert(operation.new_uri, operation.old_uri);
+                    }
+                    continue;
+                }
+            };
+            // The file has not been renamed yet, so its text is still in the old one.
+            let uri = original_uris
+                .get(&operation.text_document.uri)
+                .unwrap_or(&operation.text_document.uri)
+                .clone();
+            let buffer = this
+                .update(cx, |this, cx| {
+                    this.open_local_buffer_via_lsp(uri, server_id, cx)
+                })
+                .await?;
+            let mut edits = Vec::new();
+            for edit in operation.edits {
+                let edit = match edit {
+                    Edit::Plain(edit) => edit,
+                    Edit::Annotated(edit) => edit.text_edit,
+                    Edit::Snippet(edit) => TextEdit {
+                        range: edit.range,
+                        new_text: Snippet::parse(&edit.snippet.value)?.text,
+                    },
+                };
+                if !edits.contains(&edit) {
+                    edits.push(edit);
+                }
+            }
+            let edits = this
+                .update(cx, |this, cx| {
+                    let local = this.as_local_mut().context("the project is not local")?;
+                    anyhow::Ok(local.edits_from_lsp(
+                        &buffer,
+                        edits,
+                        server_id,
+                        operation.text_document.version,
+                        cx,
+                    ))
+                })?
+                .await?;
+            preview
+                .edits
+                .extend(edits.into_iter().map(|(range, new_text)| RenameEdit {
+                    location: Location {
+                        buffer: buffer.clone(),
+                        range,
+                    },
+                    new_text,
+                }));
+        }
+        Ok(preview)
+    }
+
+    pub(crate) async fn deserialize_workspace_edit(
+        this: Entity<LspStore>,
+        edit: lsp::WorkspaceEdit,
+        push_to_history: bool,
+        language_server: Arc<LanguageServer>,
+        cx: &mut AsyncApp,
+    ) -> Result<ProjectTransaction> {
+        let fs = this.read_with(cx, |this, _| this.as_local().unwrap().fs.clone());
+
+        let operations = Self::workspace_edit_operations(edit);
         let mut project_transaction = ProjectTransaction::default();
         for operation in operations {
             match operation {
@@ -4760,6 +4833,7 @@ impl LspStore {
         client.add_entity_request_handler(Self::handle_lsp_command::<GetDocumentSymbols>);
         client.add_entity_request_handler(Self::handle_lsp_command::<PrepareRename>);
         client.add_entity_request_handler(Self::handle_lsp_command::<PerformRename>);
+        client.add_entity_request_handler(Self::handle_lsp_command::<PreviewRename>);
         client.add_entity_request_handler(Self::handle_lsp_command::<LinkedEditingRange>);
 
         client.add_entity_request_handler(Self::handle_execute_lsp_command);

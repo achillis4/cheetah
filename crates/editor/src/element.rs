@@ -870,6 +870,13 @@ impl EditorElement {
                     cx.propagate();
                 }
             });
+            register_action(editor, window, |editor, action, window, cx| {
+                if let Some(task) = editor.preview_rename(action, window, cx) {
+                    editor.detach_and_notify_err(task, window, cx);
+                } else {
+                    cx.propagate();
+                }
+            });
         }
     }
 

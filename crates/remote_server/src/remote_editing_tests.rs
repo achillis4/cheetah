@@ -1348,6 +1348,23 @@ async fn test_remote_lsp(cx: &mut TestAppContext, server_cx: &mut TestAppContext
         }))
     });
 
+    let preview = project
+        .update(cx, |project, cx| {
+            project.preview_rename(buffer.clone(), 3, "two".to_string(), cx)
+        })
+        .await
+        .unwrap();
+    assert!(!preview.changes_files);
+    let [edit] = preview.edits.as_slice() else {
+        panic!("{:?}", preview.edits);
+    };
+    assert_eq!(edit.location.buffer, buffer);
+    assert_eq!(edit.new_text.as_ref(), "two");
+    buffer.read_with(cx, |buffer, _| {
+        assert_eq!(edit.location.range.to_offset(buffer), 3..6);
+        assert_eq!(buffer.text(), "fn one() -> usize { 1 }")
+    });
+
     project
         .update(cx, |project, cx| {
             project.perform_rename(buffer.clone(), 3, "two".to_string(), cx)

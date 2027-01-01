@@ -637,6 +637,7 @@
     "use_key_equivalents": true,
     "bindings": {
       "enter": "editor::ConfirmRename",
+      "cmd-enter": "editor::PreviewRename",
     },
   },
   {

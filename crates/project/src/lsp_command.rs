@@ -5,7 +5,7 @@ use crate::{
     DocumentHighlight, DocumentSymbol, Hover, HoverBlock, HoverBlockKind, InlayHint,
     InlayHintLabel, InlayHintLabelPart, InlayHintLabelPartTooltip, InlayHintTooltip, Location,
     LocationLink, LspAction, LspPullDiagnostics, MarkupContent, PrepareRenameResponse, ProjectPath,
-    ProjectTransaction, PulledDiagnostics, ResolveState,
+    ProjectTransaction, PulledDiagnostics, RenameEdit, RenamePreview, ResolveState,
     lsp_store::{LocalLspStore, LspDocumentLink, LspFoldingRange, LspStore},
 };
 use anyhow::{Context as _, Result};
@@ -182,6 +182,12 @@ pub(crate) struct PerformRename {
     pub position: PointUtf16,
     pub new_name: String,
     pub push_to_history: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct PreviewRename {
+    pub position: PointUtf16,
+    pub new_name: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1279,6 +1285,133 @@ impl LspCommand for PerformRename {
     }
 
     fn buffer_id_from_proto(message: &proto::PerformRename) -> Result<BufferId> {
+        BufferId::new(message.buffer_id)
+    }
+}
+
+#[async_trait(?Send)]
+impl LspCommand for PreviewRename {
+    type Response = RenamePreview;
+    type LspRequest = lsp::request::Rename;
+    type ProtoRequest = proto::PreviewRename;
+
+    fn display_name(&self) -> &str {
+        i18n::n!("Preview rename")
+    }
+
+    fn check_capabilities(&self, capabilities: AdapterServerCapabilities) -> bool {
+        capabilities
+            .server_capabilities
+            .rename_provider
+            .is_some_and(|capability| match capability {
+                OneOf::Left(enabled) => enabled,
+                OneOf::Right(_) => true,
+            })
+    }
+
+    fn to_lsp(
+        &self,
+        path: &Path,
+        _: &Buffer,
+        _: &Arc<LanguageServer>,
+        _: &App,
+    ) -> Result<lsp::RenameParams> {
+        Ok(lsp::RenameParams {
+            text_document_position: make_lsp_text_document_position(path, self.position)?,
+            new_name: self.new_name.clone(),
+            work_done_progress_params: Default::default(),
+        })
+    }
+
+    async fn response_from_lsp(
+        self,
+        message: Option<lsp::WorkspaceEdit>,
+        lsp_store: Entity<LspStore>,
+        _: Entity<Buffer>,
+        server_id: LanguageServerId,
+        mut cx: AsyncApp,
+    ) -> Result<RenamePreview> {
+        let Some(edit) = message else {
+            return Ok(RenamePreview::default());
+        };
+        LocalLspStore::preview_workspace_edit(lsp_store, edit, server_id, &mut cx).await
+    }
+
+    fn to_proto(&self, project_id: u64, buffer: &Buffer) -> proto::PreviewRename {
+        proto::PreviewRename {
+            project_id,
+            buffer_id: buffer.remote_id().into(),
+            position: Some(language::proto::serialize_anchor(
+                &buffer.anchor_before(self.position),
+            )),
+            new_name: self.new_name.clone(),
+            version: serialize_version(&buffer.version()),
+        }
+    }
+
+    async fn from_proto(
+        message: proto::PreviewRename,
+        _: Entity<LspStore>,
+        buffer: Entity<Buffer>,
+        mut cx: AsyncApp,
+    ) -> Result<Self> {
+        let position = message
+            .position
+            .and_then(deserialize_anchor)
+            .context("invalid position")?;
+        buffer
+            .update(&mut cx, |buffer, _| {
+                buffer.wait_for_version(deserialize_version(&message.version))
+            })
+            .await?;
+        Ok(Self {
+            position: buffer.read_with(&cx, |buffer, _| position.to_point_utf16(buffer)),
+            new_name: message.new_name,
+        })
+    }
+
+    fn response_to_proto(
+        response: RenamePreview,
+        lsp_store: &mut LspStore,
+        peer_id: PeerId,
+        _: &clock::Global,
+        cx: &mut App,
+    ) -> proto::PreviewRenameResponse {
+        proto::PreviewRenameResponse {
+            edits: response
+                .edits
+                .iter()
+                .map(|edit| proto::RenameEdit {
+                    location: Some(location_to_proto(&edit.location, lsp_store, peer_id, cx)),
+                    new_text: edit.new_text.to_string(),
+                })
+                .collect(),
+            changes_files: response.changes_files,
+        }
+    }
+
+    async fn response_from_proto(
+        self,
+        message: proto::PreviewRenameResponse,
+        lsp_store: Entity<LspStore>,
+        _: Entity<Buffer>,
+        mut cx: AsyncApp,
+    ) -> Result<RenamePreview> {
+        let mut edits = Vec::with_capacity(message.edits.len());
+        for edit in message.edits {
+            let location = edit.location.context("missing location")?;
+            edits.push(RenameEdit {
+                location: location_from_proto(location, &lsp_store, &mut cx).await?,
+                new_text: edit.new_text.into(),
+            });
+        }
+        Ok(RenamePreview {
+            edits,
+            changes_files: message.changes_files,
+        })
+    }
+
+    fn buffer_id_from_proto(message: &proto::PreviewRename) -> Result<BufferId> {
         BufferId::new(message.buffer_id)
     }
 }

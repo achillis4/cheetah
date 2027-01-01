@@ -496,6 +496,24 @@ message PerformRename {
   repeated VectorClockEntry version = 5;
 }
 
+message PreviewRename {
+  uint64 project_id = 1;
+  uint64 buffer_id = 2;
+  Anchor position = 3;
+  string new_name = 4;
+  repeated VectorClockEntry version = 5;
+}
+
+message PreviewRenameResponse {
+  repeated RenameEdit edits = 1;
+  bool changes_files = 2;
+}
+
+message RenameEdit {
+  Location location = 1;
+  string new_text = 2;
+}
+
 message OnTypeFormatting {
   uint64 project_id = 1;
   uint64 buffer_id = 2;

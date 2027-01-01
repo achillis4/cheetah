@@ -36108,6 +36108,81 @@ async fn test_empty_rename_is_no_op(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_rename_preview(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let capabilities = lsp::ServerCapabilities {
+        rename_provider: Some(lsp::OneOf::Left(true)),
+        ..Default::default()
+    };
+    let mut cx = EditorLspTestContext::new_rust(capabilities, cx).await;
+    let _rename_handler =
+        cx.set_request_handler::<lsp::request::Rename, _, _>(|uri, params, _| async move {
+            let edit = |line, start| {
+                lsp::TextEdit::new(
+                    lsp::Range::new(
+                        lsp::Position::new(line, start),
+                        lsp::Position::new(line, start + 3),
+                    ),
+                    params.new_name.clone(),
+                )
+            };
+            Ok(Some(lsp::WorkspaceEdit {
+                changes: Some([(uri, vec![edit(1, 4), edit(0, 4), edit(1, 10)])].into()),
+                ..Default::default()
+            }))
+        });
+
+    let open_preview = async |cx: &mut EditorLspTestContext| {
+        cx.update_editor(|editor, window, cx| editor.rename(&Rename, window, cx))
+            .expect("rename was not started")
+            .await
+            .unwrap();
+        cx.update_editor(|editor, window, cx| {
+            let rename_editor = editor.pending_rename().unwrap().editor.clone();
+            rename_editor.update(cx, |editor, cx| editor.set_text("new", window, cx));
+            editor.preview_rename(&PreviewRename, window, cx)
+        })
+        .expect("the preview was not started")
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        let workspace = cx.workspace.clone();
+        cx.update(|_, cx| workspace.read(cx).active_item_as::<RenamePreview>(cx))
+            .expect("the preview is open")
+    };
+
+    cx.set_state("let oˇld = 1;\nuse old + old;");
+    let preview = open_preview(&mut cx).await;
+    cx.assert_editor_state("let oˇld = 1;\nuse old + old;");
+    cx.update(|window, cx| {
+        preview.update(cx, |preview, cx| {
+            assert_eq!(preview.lines_for_test(), ["let old = 1;", "use old + old;", "use old + old;"]);
+            preview.select(1..2, false, cx);
+            preview.apply(window, cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.assert_editor_state("let newˇ = 1;\nuse old + new;");
+    let workspace = cx.workspace.clone();
+    cx.update(|_, cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .active_item_as::<RenamePreview>(cx)
+                .is_none()
+        )
+    });
+    cx.update_editor(|editor, window, cx| editor.undo(&Undo, window, cx));
+    assert_eq!(cx.buffer_text(), "let old = 1;\nuse old + old;");
+
+    let preview = open_preview(&mut cx).await;
+    cx.update_buffer(|buffer, cx| buffer.edit([(4..7, "other")], None, cx));
+    cx.update(|window, cx| preview.update(cx, |preview, cx| preview.apply(window, cx)));
+    cx.run_until_parked();
+    assert_eq!(cx.buffer_text(), "let other = 1;\nuse old + old;");
+}
+
+#[gpui::test]
 async fn test_bookmarks_tab_auto_refresh(cx: &mut TestAppContext) {
     let (workspace, _pane, project, editor, mut cx) = init_bookmarks_tab_test(
         cx,
