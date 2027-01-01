@@ -1248,6 +1248,7 @@ dependencies = [
  "db",
  "dirs",
  "editor",
+ "file_icons",
  "fs",
  "futures",
  "fuzzy",
@@ -1278,6 +1279,7 @@ dependencies = [
  "url",
  "util",
  "workspace",
+ "worktree",
  "wu_actions",
 ]
 

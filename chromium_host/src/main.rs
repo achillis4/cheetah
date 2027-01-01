@@ -578,6 +578,7 @@ struct Tab {
     zoom_percent: Cell<u32>,
     dev_tools: RefCell<Option<DevTools>>,
     permission_requests: RefCell<HashMap<u64, PermissionRequest>>,
+    reload_at_next_url: Cell<bool>,
     /// What a new search looks for, until its first match is selected.
     new_search: RefCell<Option<CefString>>,
     /// Those in progress.
@@ -599,6 +600,7 @@ impl Default for Tab {
             zoom_percent: Cell::new(100),
             dev_tools: RefCell::default(),
             permission_requests: RefCell::default(),
+            reload_at_next_url: Cell::default(),
             new_search: RefCell::default(),
             downloads: RefCell::default(),
         }
@@ -831,7 +833,12 @@ fn handle(id: u64, command: Command) {
         }
         Command::Back => browser.go_back(),
         Command::Forward => browser.go_forward(),
-        Command::Reload => browser.reload(),
+        Command::Reload => match pdf_viewer(&browser) {
+            Some(viewer) => {
+                send_to_process(&viewer, ProcessId::RENDERER, PDF_SCRIPT_MESSAGE, PDF_PAGE)
+            }
+            None => browser.reload(),
+        },
         Command::Resize {
             width,
             height,
@@ -982,7 +989,14 @@ fn handle(id: u64, command: Command) {
             }
         }
         Command::Zoom { change } => {
-            if let Some(host) = host {
+            if let Some(viewer) = pdf_viewer(&browser) {
+                let script = match change {
+                    Zoom::In => "document.querySelector('pdf-viewer').viewport.zoomIn()",
+                    Zoom::Out => "document.querySelector('pdf-viewer').viewport.zoomOut()",
+                    Zoom::Reset => "document.querySelector('pdf-viewer').viewport.setZoom(1)",
+                };
+                send_to_process(&viewer, ProcessId::RENDERER, PDF_SCRIPT_MESSAGE, script);
+            } else if let Some(host) = host {
                 host.zoom(match change {
                     Zoom::In => ZoomCommand::IN,
                     Zoom::Out => ZoomCommand::OUT,
@@ -1256,6 +1270,51 @@ struct DevTools {
     _observer: Option<Registration>,
 }
 
+/// Runs a script in the PDF viewer.
+const PDF_SCRIPT_MESSAGE: &str = "cheetah-pdf-script";
+/// Carries the number that the script came to, or nothing.
+const PDF_PAGE_MESSAGE: &str = "cheetah-pdf-page";
+/// The viewer is an extension inside Chromium, which sites can't open.
+const PDF_VIEWER_URL: &str = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/";
+const PDF_PAGE: &str = "document.querySelector('pdf-viewer').viewport.getMostVisiblePage() + 1";
+
+fn pdf_viewer(browser: &Browser) -> Option<Frame> {
+    let mut identifiers = CefStringList::new();
+    browser.frame_identifiers(Some(&mut identifiers));
+    identifiers.into_iter().find_map(|identifier| {
+        let frame = browser.frame_by_identifier(Some(&identifier.as_str().into()))?;
+        CefString::from(&frame.url())
+            .to_string()
+            .starts_with(PDF_VIEWER_URL)
+            .then_some(frame)
+    })
+}
+
+/// The viewer would go back to the first page, so the address names the one on screen first.
+fn reload_pdf(browser: &Browser, state: &Tab, page: &str) {
+    if let Some(frame) = browser.main_frame()
+        && !page.is_empty()
+    {
+        let url = CefString::from(&frame.url()).to_string();
+        let page_url = format!("{}#page={page}", url.split('#').next().unwrap_or(&url));
+        if page_url != url {
+            state.reload_at_next_url.set(true);
+            frame.load_url(Some(&page_url.as_str().into()));
+            return;
+        }
+    }
+    browser.reload();
+}
+
+fn send_to_process(frame: &Frame, process: ProcessId, name: &str, text: &str) {
+    if let Some(mut message) = process_message_create(Some(&name.into()))
+        && let Some(arguments) = message.argument_list()
+    {
+        arguments.set_string(0, Some(&text.into()));
+        frame.send_process_message(process, Some(&mut message));
+    }
+}
+
 /// `inspector.html` is the same, with a copy of the page inside.
 const DEV_TOOLS_URL: &str = "devtools://devtools/bundled/devtools_app.html?ws=cheetah";
 const DEV_TOOLS_MESSAGE: &str = "cheetah-dev-tools";
@@ -1393,12 +1452,13 @@ wrap_v8_handler! {
                 .filter(|argument| argument.is_string() != 0)
                 .map(|argument| CefString::from(&argument.string_value()));
             let frame = v8_context_get_current_context().and_then(|context| context.frame());
-            if let (Some(text), Some(frame)) = (text, frame)
-                && let Some(mut message) = process_message_create(Some(&DEV_TOOLS_MESSAGE.into()))
-                && let Some(arguments) = message.argument_list()
-            {
-                arguments.set_string(0, Some(&text));
-                frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            if let (Some(text), Some(frame)) = (text, frame) {
+                send_to_process(
+                    &frame,
+                    ProcessId::BROWSER,
+                    DEV_TOOLS_MESSAGE,
+                    &text.to_string(),
+                );
             }
             1
         }
@@ -1409,6 +1469,43 @@ wrap_render_process_handler! {
     struct HostRenderProcessHandler;
 
     impl RenderProcessHandler {
+        fn on_process_message_received(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _source: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> ::std::os::raw::c_int {
+            let script = message
+                .filter(|message| {
+                    CefString::from(&message.name()).to_string() == PDF_SCRIPT_MESSAGE
+                })
+                .and_then(|message| message.argument_list())
+                .map(|arguments| CefString::from(&arguments.string(0)));
+            let (Some(frame), Some(script)) = (frame, script) else {
+                return 0;
+            };
+            let (mut page, mut exception) = (None, None);
+            if let Some(context) = frame.v8_context() {
+                context.eval(
+                    Some(&script),
+                    None,
+                    0,
+                    Some(&mut page),
+                    Some(&mut exception),
+                );
+            }
+            if script.to_string() == PDF_PAGE {
+                // Without an answer the PDF would never be loaded again.
+                let page = page
+                    .filter(|page| page.is_int() != 0)
+                    .map(|page| page.int_value().to_string())
+                    .unwrap_or_default();
+                send_to_process(frame, ProcessId::BROWSER, PDF_PAGE_MESSAGE, &page);
+            }
+            1
+        }
+
         fn on_context_created(
             &self,
             _browser: Option<&mut Browser>,
@@ -1456,22 +1553,27 @@ wrap_client! {
     impl Client {
         fn on_process_message_received(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             _source: ProcessId,
             message: Option<&mut ProcessMessage>,
         ) -> ::std::os::raw::c_int {
-            let message = message
-                .filter(|message| {
-                    CefString::from(&message.name()).to_string() == DEV_TOOLS_MESSAGE
-                })
-                .and_then(|message| message.argument_list())
+            let Some(message) = message else {
+                return 0;
+            };
+            let name = CefString::from(&message.name()).to_string();
+            let text = message
+                .argument_list()
                 .map(|arguments| CefString::from(&arguments.string(0)).to_string());
-            if let (Some(state), Some(message)) = (tab(self.tab), message) {
-                message_from_dev_tools(&state, &message);
-                return 1;
+            let (Some(text), Some(browser), Some(state)) = (text, browser, tab(self.tab)) else {
+                return 0;
+            };
+            match name.as_str() {
+                DEV_TOOLS_MESSAGE => message_from_dev_tools(&state, &text),
+                PDF_PAGE_MESSAGE => reload_pdf(browser, &state, &text),
+                _ => return 0,
             }
-            0
+            1
         }
 
         fn render_handler(&self) -> Option<RenderHandler> {
@@ -1722,11 +1824,16 @@ wrap_display_handler! {
 
         fn on_address_change(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
             if frame.is_some_and(|frame| frame.is_main() != 0) {
+                if let (Some(state), Some(browser)) = (tab(self.tab), browser)
+                    && state.reload_at_next_url.take()
+                {
+                    browser.reload();
+                }
                 send(
                     self.tab,
                     &Event::Url {
