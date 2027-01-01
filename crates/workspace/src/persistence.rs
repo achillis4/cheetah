@@ -5367,7 +5367,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[gpui::test]
-    async fn test_close_window_platform_default_still_removes_from_session(
+    async fn test_close_window_platform_default_removes_from_session_but_remembers_it(
         cx: &mut gpui::TestAppContext,
     ) {
         crate::tests::init_test(cx);
@@ -5379,6 +5379,7 @@ mod tests {
         let project2 = Project::test(fs.clone(), [dir2.as_path()], cx).await;
 
         let db = cx.update(|cx| WorkspaceDb::global(cx));
+        let kvp = cx.update(|cx| db::kvp::KeyValueStore::global(cx));
         let ws1_id = db.next_id().await.unwrap();
         let ws2_id = db.next_id().await.unwrap();
 
@@ -5425,6 +5426,23 @@ mod tests {
             .map(|workspace| workspace.workspace_id)
             .collect::<Vec<_>>();
         assert_eq!(restored_ids, Vec::new());
+
+        // As in VS Code, quitting now reopens the window that was closed last.
+        let mut reopened_ids =
+            crate::last_closed_window_locations(&db, &kvp, &session_id, fs.as_ref())
+                .await
+                .expect("the closed window is remembered")
+                .into_iter()
+                .map(|workspace| workspace.workspace_id)
+                .collect::<Vec<_>>();
+        reopened_ids.sort_by_key(|id| id.0);
+        assert_eq!(reopened_ids, vec![ws1_id, ws2_id]);
+        assert!(
+            crate::last_closed_window_locations(&db, &kvp, "another-session", fs.as_ref())
+                .await
+                .is_none(),
+            "only the session the window was closed in reopens it"
+        );
     }
 
     #[gpui::test]

@@ -3497,6 +3497,11 @@ impl Workspace {
             let save_last_workspace = close_intent != CloseIntent::ReplaceWindow
                 && remaining_workspaces == 0
                 && closing_last_window_quits;
+            // On macOS the app keeps running without windows. As in VS Code, quitting right
+            // after reopens the window that was closed last.
+            let closing_last_window_keeps_app_running = close_intent == CloseIntent::CloseWindow
+                && remaining_workspaces == 0
+                && !closing_last_window_quits;
 
             // Hot-exit silently writes dirty buffers to the DB; only allow it
             // if the workspace will be reachable again, either via session
@@ -3531,6 +3536,12 @@ impl Workspace {
                 && !save_last_workspace
                 && save_result.as_ref().is_ok_and(|&res| res)
             {
+                if closing_last_window_keeps_app_running {
+                    this.update_in(cx, |this, window, cx| {
+                        this.remember_last_closed_window(window, cx)
+                    })?
+                    .await;
+                }
                 this.update_in(cx, |this, window, cx| this.remove_from_session(window, cx))?
                     .await;
             }
@@ -6413,6 +6424,42 @@ impl Workspace {
         }
     }
 
+    /// Adds this workspace to the ones of the last window closed in this session, which
+    /// [`last_closed_window_locations`] reopens if the session ends with no windows.
+    fn remember_last_closed_window(&self, window: &Window, cx: &App) -> Task<()> {
+        let (Some(session_id), Some(workspace_id)) = (self.session_id.clone(), self.database_id())
+        else {
+            return Task::ready(());
+        };
+        let window_id = window.window_handle().window_id().as_u64();
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        // A window's workspaces close one after another, so each adds itself to the list.
+        let mut last_closed = kvp
+            .read_kvp(LAST_CLOSED_WINDOW_KEY)
+            .log_err()
+            .flatten()
+            .and_then(|json| serde_json::from_str::<LastClosedWindow>(&json).log_err())
+            .filter(|last_closed| {
+                last_closed.session_id == session_id && last_closed.window_id == window_id
+            })
+            .unwrap_or_else(|| LastClosedWindow {
+                session_id,
+                window_id,
+                workspace_ids: Vec::new(),
+            });
+        if !last_closed.workspace_ids.contains(&workspace_id) {
+            last_closed.workspace_ids.push(workspace_id);
+        }
+        let Some(json) = serde_json::to_string(&last_closed).log_err() else {
+            return Task::ready(());
+        };
+        cx.background_spawn(async move {
+            kvp.write_kvp(LAST_CLOSED_WINDOW_KEY.to_string(), json)
+                .await
+                .log_err();
+        })
+    }
+
     fn remove_from_session(&mut self, window: &mut Window, cx: &mut App) -> Task<()> {
         self.session_id.take();
         self.serialize_workspace_internal(window, cx)
@@ -8836,6 +8883,37 @@ pub async fn last_session_workspace_locations(
     db.last_session_workspace_locations(last_session_id, last_session_window_stack, fs)
         .await
         .log_err()
+}
+
+const LAST_CLOSED_WINDOW_KEY: &str = "last_closed_window";
+
+/// The workspaces of the last window closed while the app kept running.
+#[derive(serde::Serialize, Deserialize)]
+struct LastClosedWindow {
+    session_id: String,
+    window_id: u64,
+    workspace_ids: Vec<WorkspaceId>,
+}
+
+/// The workspaces of the last window closed in the session `last_session_id`. On macOS the app
+/// keeps running when its last window closes; if it then quits, the session has no windows,
+/// and these are what VS Code would reopen.
+pub async fn last_closed_window_locations(
+    db: &WorkspaceDb,
+    kvp: &db::kvp::KeyValueStore,
+    last_session_id: &str,
+    fs: &dyn fs::Fs,
+) -> Option<Vec<SessionWorkspace>> {
+    let last_closed = kvp
+        .read_kvp(LAST_CLOSED_WINDOW_KEY)
+        .log_err()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<LastClosedWindow>(&json).log_err())
+        .filter(|last_closed| last_closed.session_id == last_session_id)?;
+    db.workspace_locations_by_ids(last_closed.workspace_ids, fs)
+        .await
+        .log_err()
+        .filter(|locations| !locations.is_empty())
 }
 
 pub async fn restore_multiworkspace(

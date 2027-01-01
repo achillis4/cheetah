@@ -1408,6 +1408,16 @@ pub(crate) async fn restorable_workspace_locations(
                     locations.reverse();
                 }
 
+                if locations.is_none() {
+                    locations = workspace::last_closed_window_locations(
+                        &db,
+                        &kvp,
+                        &last_session_id,
+                        app_state.fs.as_ref(),
+                    )
+                    .await;
+                }
+
                 locations
             } else {
                 None
