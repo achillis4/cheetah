@@ -41,8 +41,9 @@ use xkbc::x11::ffi::{XKB_X11_MIN_MAJOR_XKB_VERSION, XKB_X11_MIN_MINOR_XKB_VERSIO
 use xkbcommon::xkb::{self as xkbc, STATE_LAYOUT_EFFECTIVE};
 
 use super::{
-    ButtonOrScroll, ScrollDirection, X11Display, X11WindowStatePtr, XcbAtoms, XimCallbackEvent,
-    XimHandler, button_or_scroll_from_event_detail, check_reply,
+    ButtonOrScroll, DragPosition, DragState, ExternalDrag, ScrollDirection, X11Display,
+    X11WindowStatePtr, XcbAtoms, XimCallbackEvent, XimHandler, button_or_scroll_from_event_detail,
+    check_reply,
     clipboard::{self, Clipboard},
     get_reply, get_valuator_axis_index, handle_connection_error, modifiers_from_state,
     pressed_button_from_mask, xcb_flush,
@@ -53,17 +54,18 @@ use crate::linux::{
     get_xkb_compose_state, is_within_click_distance, keystroke_from_xkb,
     keystroke_underlying_dead_key, log_cursor_icon_warning, modifiers_from_xkb, new_xkb_context,
     open_uri_internal,
-    platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES},
+    platform::{DOUBLE_CLICK_INTERVAL, SCROLL_LINES, file_uri_list},
     reveal_path_internal,
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
 use crate::linux::{LinuxCommon, LinuxKeyboardLayout, X11Window, modifiers_from_xinput_info};
 
 use gpui::{
-    ActiveTouches, AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, DisplayId, FileDropEvent,
-    Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, Pixels, PlatformDisplay,
-    PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point, RequestFrameOptions, ScrollDelta,
-    Size, TouchPhase, WindowButtonLayout, WindowParams, point, px,
+    ActiveTouches, AnyWindowHandle, Bounds, ClipboardItem, CursorStyle, DisplayId,
+    ExternalDragPayload, FileDropEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    Pixels, PlatformDisplay, PlatformInput, PlatformKeyboardLayout, PlatformWindow, Point,
+    RequestFrameOptions, ScrollDelta, Size, TouchPhase, WindowButtonLayout, WindowParams, point,
+    px,
 };
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 
@@ -233,6 +235,7 @@ pub struct X11ClientState {
     pub(crate) clipboard: Clipboard,
     pub(crate) clipboard_item: Option<ClipboardItem>,
     pub(crate) xdnd_state: Xdnd,
+    external_drag: Option<ExternalDrag>,
 }
 
 #[derive(Clone)]
@@ -243,11 +246,39 @@ impl X11ClientStatePtr {
         self.0.upgrade().map(X11Client)
     }
 
+    pub fn start_external_drag(
+        &self,
+        x_window: xproto::Window,
+        payload: &ExternalDragPayload,
+    ) -> bool {
+        let Some(client) = self.get_client() else {
+            return false;
+        };
+        let mut state = client.0.borrow_mut();
+        let ExternalDragPayload::Files(paths) = payload;
+        let uri_list = file_uri_list(paths);
+        if uri_list.is_empty() {
+            return false;
+        }
+        state.external_drag = ExternalDrag::start(
+            &state.xcb_connection,
+            &state.atoms,
+            x_window,
+            uri_list.into_bytes(),
+        )
+        .log_err();
+        state.external_drag.is_some()
+    }
+
     pub fn drop_window(&self, x_window: u32) {
         let Some(client) = self.get_client() else {
             return;
         };
         let mut state = client.0.borrow_mut();
+
+        if let Some(mut drag) = state.external_drag.take_if(|drag| drag.source == x_window) {
+            drag.leave(&state.xcb_connection, &state.atoms);
+        }
 
         if let Some(window_ref) = state.windows.remove(&x_window)
             && let Some(RefreshState::PeriodicRefresh {
@@ -615,6 +646,7 @@ impl X11Client {
             clipboard,
             clipboard_item: None,
             xdnd_state: Xdnd::default(),
+            external_drag: None,
         }))))
     }
 
@@ -914,6 +946,57 @@ impl X11Client {
             .map(|window_reference| window_reference.window.clone())
     }
 
+    fn update_external_drag(
+        &self,
+        source: xproto::Window,
+        update: impl FnOnce(&mut ExternalDrag, &XCBConnection, &XcbAtoms) -> DragState,
+    ) {
+        let mut state = self.0.borrow_mut();
+        let Some(mut drag) = state.external_drag.take_if(|drag| drag.source == source) else {
+            return;
+        };
+        let drag_state = update(&mut drag, &state.xcb_connection, &state.atoms);
+        let has_ended = drag_state == DragState::Ended;
+        // The pointer stays grabbed by this window, which makes its cursor the one shown.
+        state.show_cursor_style(
+            source,
+            if has_ended || drag.is_dropped() {
+                CursorStyle::Arrow
+            } else if drag.is_accepted() {
+                CursorStyle::DragCopy
+            } else {
+                CursorStyle::OperationNotAllowed
+            },
+        );
+        if !has_ended {
+            state.external_drag = Some(drag);
+            return;
+        }
+        drop(state);
+        if let Some(window) = self.get_window(source) {
+            window.handle_input(PlatformInput::FileDrop(FileDropEvent::Ended));
+        }
+    }
+
+    fn cancel_external_drag(&self) -> bool {
+        let Some(source) = self
+            .0
+            .borrow()
+            .external_drag
+            .as_ref()
+            .map(|drag| drag.source)
+        else {
+            return false;
+        };
+        self.update_external_drag(source, |drag, connection, atoms| {
+            if !drag.is_dropped() {
+                drag.leave(connection, atoms);
+            }
+            DragState::Ended
+        });
+        true
+    }
+
     fn handle_event(&self, event: Event) -> Option<()> {
         match event {
             Event::UnmapNotify(event) => {
@@ -960,7 +1043,21 @@ impl X11Client {
                         })
                 }
 
-                if event.type_ == state.atoms.XdndEnter {
+                if event.type_ == state.atoms.XdndStatus {
+                    drop(state);
+                    self.update_external_drag(window.x_window, |drag, connection, atoms| {
+                        drag.status_received(connection, atoms, atom, (arg1 & 0x1) == 0x1)
+                    });
+                } else if event.type_ == state.atoms.XdndFinished {
+                    drop(state);
+                    self.update_external_drag(window.x_window, |drag, _, _| {
+                        if drag.is_finished_by(atom) {
+                            DragState::Ended
+                        } else {
+                            DragState::Dragging
+                        }
+                    });
+                } else if event.type_ == state.atoms.XdndEnter {
                     state.xdnd_state.other_window = atom;
                     if (arg1 & 0x1) == 0x1 {
                         state.xdnd_state.drag_type = xdnd_get_supported_atom(
@@ -1027,6 +1124,15 @@ impl X11Client {
                     window
                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
                     self.0.borrow_mut().xdnd_state = Xdnd::default();
+                }
+            }
+            Event::SelectionRequest(event) => {
+                let state = self.0.borrow();
+                if event.selection == state.atoms.XdndSelection
+                    && let Some(drag) = &state.external_drag
+                {
+                    drag.send_files(&state.xcb_connection, &state.atoms, &event)
+                        .log_err();
                 }
             }
             Event::SelectionNotify(event) => {
@@ -1181,6 +1287,12 @@ impl X11Client {
             }
             Event::KeyPress(event) => {
                 let window = self.get_window(event.event)?;
+                let is_escape = xkb_state_for_key_event(&self.0.borrow().xkb, event.state)
+                    .key_get_one_sym(event.detail.into())
+                    == xkbc::Keysym::Escape;
+                if is_escape && self.cancel_external_drag() {
+                    return Some(());
+                }
                 let mut state = self.0.borrow_mut();
 
                 let modifiers = modifiers_from_state(event.state);
@@ -1271,6 +1383,16 @@ impl X11Client {
                 if state.xinput_support.touch && is_touch_emulation(event.flags, event.detail) {
                     return Some(());
                 }
+                // A program that files were dropped on may never say that it is done.
+                if state
+                    .external_drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.is_dropped())
+                {
+                    drop(state);
+                    self.cancel_external_drag();
+                    state = self.0.borrow_mut();
+                }
 
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
@@ -1354,6 +1476,18 @@ impl X11Client {
                 let modifiers = modifiers_from_xinput_info(event.mods);
                 state.modifiers = modifiers;
 
+                if state.external_drag.is_some() {
+                    drop(state);
+                    if let Some(ButtonOrScroll::Button(MouseButton::Left)) =
+                        button_or_scroll_from_event_detail(event.detail)
+                    {
+                        self.update_external_drag(window.x_window, |drag, connection, atoms| {
+                            drag.button_released(connection, atoms, event.time)
+                        });
+                    }
+                    return Some(());
+                }
+
                 let position = point(
                     px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
                     px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
@@ -1383,33 +1517,27 @@ impl X11Client {
                 {
                     return Some(());
                 }
+                if let Some(drag) = &state.external_drag {
+                    let is_dropped = drag.is_dropped();
+                    drop(state);
+                    if !is_dropped {
+                        let position = DragPosition {
+                            x: event.root_x >> 16,
+                            y: event.root_y >> 16,
+                            time: event.time,
+                        };
+                        self.update_external_drag(window.x_window, |drag, connection, atoms| {
+                            drag.pointer_moved(connection, atoms, event.root, position);
+                            DragState::Dragging
+                        });
+                    }
+                    return Some(());
+                }
                 state.restore_cursor_after_hide();
                 if window.is_blocked() {
                     // We want to set the cursor to the default arrow
                     // when the window is blocked
-                    let style = CursorStyle::Arrow;
-
-                    let current_style = state
-                        .cursor_styles
-                        .get(&window.x_window)
-                        .unwrap_or(&CursorStyle::Arrow);
-                    if *current_style != style
-                        && let Some(cursor) = state.get_cursor_icon(style)
-                    {
-                        state.cursor_styles.insert(window.x_window, style);
-                        check_reply(
-                            || "Failed to set cursor style",
-                            state.xcb_connection.change_window_attributes(
-                                window.x_window,
-                                &ChangeWindowAttributesAux {
-                                    cursor: Some(cursor),
-                                    ..Default::default()
-                                },
-                            ),
-                        )
-                        .log_err();
-                        state.xcb_connection.flush().log_err();
-                    };
+                    state.show_cursor_style(window.x_window, CursorStyle::Arrow);
                 }
                 let pressed_button = pressed_button_from_mask(event.button_mask[0]);
                 let position = point(
@@ -1464,11 +1592,15 @@ impl X11Client {
                 drop(state);
 
                 let window = self.get_window(event.event)?;
-                window.handle_input(PlatformInput::MouseExited(gpui::MouseExitEvent {
-                    pressed_button,
-                    position,
-                    modifiers,
-                }));
+                // While the button is down, the window still follows the pointer, and can hand what
+                // is dragged to other programs.
+                if pressed_button != Some(MouseButton::Left) {
+                    window.handle_input(PlatformInput::MouseExited(gpui::MouseExitEvent {
+                        pressed_button,
+                        position,
+                        modifiers,
+                    }));
+                }
                 window.set_hovered(false);
             }
             Event::XinputHierarchy(event) => {
@@ -2193,6 +2325,30 @@ impl X11ClientState {
                 }
             })
             .expect("Failed to initialize window refresh timer")
+    }
+
+    fn show_cursor_style(&mut self, x_window: xproto::Window, style: CursorStyle) {
+        let current_style = self
+            .cursor_styles
+            .get(&x_window)
+            .unwrap_or(&CursorStyle::Arrow);
+        if *current_style != style
+            && let Some(cursor) = self.get_cursor_icon(style)
+        {
+            self.cursor_styles.insert(x_window, style);
+            check_reply(
+                || "Failed to set cursor style",
+                self.xcb_connection.change_window_attributes(
+                    x_window,
+                    &ChangeWindowAttributesAux {
+                        cursor: Some(cursor),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .log_err();
+            self.xcb_connection.flush().log_err();
+        }
     }
 
     fn get_cursor_icon(&mut self, style: CursorStyle) -> Option<xproto::Cursor> {
