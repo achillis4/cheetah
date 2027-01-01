@@ -6764,6 +6764,9 @@ impl EditorElement {
         if let Some(mouse_context_menu) = layout.mouse_context_menu.as_mut() {
             mouse_context_menu.paint(window, cx);
         }
+        if let Some(color_picker) = layout.color_picker.as_mut() {
+            color_picker.paint(window, cx);
+        }
     }
 
     fn shape_line_number(
@@ -9592,6 +9595,15 @@ impl Element for EditorElement {
                         cx,
                     );
 
+                    let color_picker = self.layout_color_picker(
+                        &snapshot,
+                        start_row..end_row,
+                        content_origin,
+                        line_height,
+                        window,
+                        cx,
+                    );
+
                     window.with_element_namespace("crease_toggles", |window| {
                         self.prepaint_crease_toggles(
                             &mut crease_toggles,
@@ -9798,6 +9810,7 @@ impl Element for EditorElement {
                         selections,
                         diff_hunk_controls,
                         mouse_context_menu,
+                        color_picker,
                         test_indicators,
                         bookmarks,
                         breakpoints,
@@ -10021,6 +10034,7 @@ pub struct EditorLayout {
     diff_hunk_controls: Vec<AnyElement>,
     crease_trailers: Vec<Option<CreaseTrailerLayout>>,
     mouse_context_menu: Option<AnyElement>,
+    color_picker: Option<AnyElement>,
     tab_invisible: ShapedLine,
     space_invisible: ShapedLine,
     sticky_buffer_header: Option<AnyElement>,

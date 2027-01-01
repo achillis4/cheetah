@@ -38,6 +38,14 @@ impl LspColorData {
         }
     }
 
+    pub fn color_for_inlay(&self, id: InlayId) -> Option<(Range<Anchor>, DocumentColor)> {
+        self.buffer_colors.values().find_map(|buffer_colors| {
+            let index = buffer_colors.inlay_colors.get(&id)?;
+            let (range, color, _) = buffer_colors.colors.get(*index)?;
+            Some((range.clone(), color.clone()))
+        })
+    }
+
     pub fn render_mode_updated(
         &mut self,
         new_render_mode: DocumentColorsRenderMode,
@@ -389,7 +397,7 @@ mod tests {
     };
 
     use futures::StreamExt;
-    use gpui::{Rgba, TestAppContext};
+    use gpui::{Focusable as _, Modifiers, Rgba, TestAppContext, point, px};
     use language::FakeLspAdapter;
     use languages::rust_lang;
     use project::{FakeFs, Project};
@@ -401,7 +409,8 @@ mod tests {
     };
 
     use crate::{
-        Editor, LSP_REQUEST_DEBOUNCE_TIMEOUT, actions::MoveToEnd, editor_tests::init_test,
+        DisplayPoint, DisplayRow, Editor, LSP_REQUEST_DEBOUNCE_TIMEOUT, actions::MoveToEnd,
+        editor_tests::init_test, test::editor_lsp_test_context::EditorLspTestContext,
     };
 
     fn extract_color_inlays(editor: &Editor, cx: &gpui::App) -> Vec<Rgba> {
@@ -411,6 +420,104 @@ mod tests {
             .filter_map(|inlay| inlay.get_color())
             .map(Rgba::from)
             .collect()
+    }
+
+    #[gpui::test]
+    async fn test_pick_color(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = EditorLspTestContext::new_rust(
+            lsp::ServerCapabilities {
+                color_provider: Some(lsp::ColorProviderCapability::Simple(true)),
+                ..lsp::ServerCapabilities::default()
+            },
+            cx,
+        )
+        .await;
+        cx.set_request_handler::<lsp::request::DocumentColor, _, _>(|_, _, _| async move {
+            Ok(vec![lsp::ColorInformation {
+                range: lsp::Range::new(lsp::Position::new(0, 6), lsp::Position::new(0, 10)),
+                color: lsp::Color {
+                    red: 1.0,
+                    green: 0.0,
+                    blue: 0.0,
+                    alpha: 1.0,
+                },
+            }])
+        });
+        cx.set_request_handler::<lsp::request::ColorPresentationRequest, _, _>(
+            |_, params, _| async move {
+                let color = params.color;
+                let [red, green, blue] =
+                    [color.red, color.green, color.blue].map(|channel| (channel * 255.) as u8);
+                Ok([
+                    format!("rgb({red}, {green}, {blue})"),
+                    format!("#{red:02x}{green:02x}{blue:02x}"),
+                ]
+                .map(|text| lsp::ColorPresentation {
+                    label: text.clone(),
+                    text_edit: Some(lsp::TextEdit::new(params.range, text)),
+                    additional_text_edits: None,
+                })
+                .to_vec())
+            },
+        );
+        cx.set_state("ˇcolor=#f00;");
+        cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+        cx.executor().advance_clock(LSP_REQUEST_DEBOUNCE_TIMEOUT);
+        cx.run_until_parked();
+
+        let swatch_position = cx.update_editor(|editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            let column = (0..10)
+                .find(|column| {
+                    snapshot
+                        .inlay_starting_at(DisplayPoint::new(DisplayRow(0), *column))
+                        .is_some()
+                })
+                .expect("the color is shown");
+            DisplayPoint::new(DisplayRow(0), column)
+        });
+        let swatch = cx.pixel_position_for(swatch_position);
+        cx.simulate_click(swatch + point(px(3.), px(3.)), Modifiers::default());
+        cx.run_until_parked();
+        let picker = cx.update_editor(|editor, _, _| {
+            editor
+                .color_picker
+                .as_ref()
+                .expect("a click opens the picker")
+                .picker
+                .clone()
+        });
+
+        cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| {
+                picker.set_color_for_test(0., 1., 0.5, window, cx);
+                picker.set_color_for_test(2. / 3., 1., 1., window, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.assert_editor_state("ˇcolor=#0000ff;");
+
+        cx.update(|window, cx| {
+            picker.update(cx, |picker, cx| picker.show_next_presentation(window, cx))
+        });
+        cx.run_until_parked();
+        cx.assert_editor_state("ˇcolor=rgb(0, 0, 255);");
+
+        cx.update(|window, cx| window.focus(&picker.focus_handle(cx), cx));
+        cx.run_until_parked();
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        cx.update_editor(|editor, window, cx| {
+            assert!(editor.color_picker.is_none());
+            editor.undo(&Default::default(), window, cx);
+        });
+        cx.assert_editor_state("ˇcolor=#f00;");
+
+        cx.update_editor(|editor, _, _| editor.set_read_only(true));
+        cx.simulate_click(swatch + point(px(3.), px(3.)), Modifiers::default());
+        cx.run_until_parked();
+        cx.update_editor(|editor, _, _| assert!(editor.color_picker.is_none()));
     }
 
     #[gpui::test(iterations = 10)]

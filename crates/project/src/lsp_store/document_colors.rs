@@ -236,6 +236,23 @@ impl LspStore {
         Some(new_task)
     }
 
+    pub fn server_for_document_color(
+        &self,
+        buffer_id: BufferId,
+        color: &DocumentColor,
+    ) -> Option<LanguageServerId> {
+        let colors = &self
+            .lsp_data
+            .get(&buffer_id)?
+            .document_colors
+            .as_ref()?
+            .colors;
+        colors
+            .iter()
+            .find(|(_, colors)| colors.contains(color))
+            .map(|(server_id, _)| *server_id)
+    }
+
     pub fn resolve_color_presentation(
         &mut self,
         mut color: DocumentColor,

@@ -9,6 +9,7 @@ use gpui::{
     deferred, point, px,
 };
 use multi_buffer::MultiBufferRow;
+use project::InlayId;
 use settings::Settings;
 use sum_tree::Bias;
 use text::SelectionGoal;
@@ -262,6 +263,41 @@ impl EditorElement {
             )
         })?;
 
+        element.prepaint_as_root(position, AvailableSpace::min_size(), window, cx);
+        Some(element)
+    }
+
+    pub(super) fn layout_color_picker(
+        &self,
+        editor_snapshot: &EditorSnapshot,
+        visible_range: Range<DisplayRow>,
+        content_origin: gpui::Point<Pixels>,
+        line_height: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let (picker, position) = self.editor.update(cx, |editor, cx| {
+            let popover = editor.color_picker.as_ref()?;
+            let picker = popover.picker.clone();
+            let source = popover.position.to_display_point(editor_snapshot);
+            if !visible_range.contains(&source.row()) {
+                return None;
+            }
+            let position = editor.display_to_pixel_point(source, editor_snapshot, window, cx)?;
+            Some((
+                picker,
+                content_origin + position + point(px(0.), line_height),
+            ))
+        })?;
+        let mut element = deferred(
+            anchored()
+                .position(position)
+                .child(picker)
+                .anchor(gpui::Anchor::TopLeft)
+                .snap_to_window_with_margin(px(8.)),
+        )
+        .with_priority(1)
+        .into_any();
         element.prepaint_as_root(position, AvailableSpace::min_size(), window, cx);
         Some(element)
     }
@@ -542,6 +578,18 @@ impl EditorElement {
             && editor.hovered_inlay_hint_command().is_some_and(|command| {
                 command.contains_point(&position_map.snapshot, point_for_position)
             })
+        {
+            cx.stop_propagation();
+            return;
+        }
+
+        // An element in the text, such as a color, counts as its first character.
+        if !event.modifiers.modified()
+            && text_hitbox.is_hovered(window)
+            && let Some(inlay_id @ InlayId::Color(_)) = position_map
+                .snapshot
+                .inlay_starting_at(point_for_position.exact_unclipped)
+            && editor.toggle_color_picker(inlay_id, window, cx)
         {
             cx.stop_propagation();
             return;

@@ -372,6 +372,7 @@ impl<'a> Iterator for InlayChunks<'a> {
                                     div()
                                         .relative()
                                         .size_3p5()
+                                        .cursor_pointer()
                                         .child(
                                             div()
                                                 .absolute()
@@ -1123,6 +1124,16 @@ impl InlaySnapshot {
                     }
                 }
             }
+        }
+    }
+
+    /// The inlay that starts at the point.
+    pub fn inlay_starting_at_point(&self, point: InlayPoint) -> Option<InlayId> {
+        let mut cursor = self.transforms.cursor::<Dimensions<InlayPoint, Point>>(());
+        cursor.seek(&point, Bias::Right);
+        match cursor.item() {
+            Some(Transform::Inlay(inlay)) if cursor.start().0 == point => Some(inlay.id),
+            _ => None,
         }
     }
 

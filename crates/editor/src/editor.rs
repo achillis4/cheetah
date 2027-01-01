@@ -15,6 +15,7 @@ mod bracket_colorization;
 mod clangd_ext;
 pub mod code_context_menus;
 mod code_lens;
+mod color_picker;
 pub mod display_map;
 mod document_colors;
 mod document_links;
@@ -124,6 +125,7 @@ use code_context_menus::{
 };
 use code_lens::CodeLensState;
 use collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use color_picker::ColorPickerPopover;
 use convert_case::{Case, Casing};
 use cursor_animation::CursorAnimationStates;
 use display_map::*;
@@ -1131,6 +1133,8 @@ pub struct Editor {
 
     selection_drag_state: SelectionDragState,
     colors: Option<LspColorData>,
+    color_picker: Option<ColorPickerPopover>,
+    color_picker_task: Task<()>,
     code_lens: Option<CodeLensState>,
     post_scroll_update: Task<()>,
     last_scrolled_at: Option<Instant>,
@@ -2449,6 +2453,8 @@ impl Editor {
             runnables: RunnableData::new(),
             pull_diagnostics_task: Task::ready(()),
             colors: None,
+            color_picker: None,
+            color_picker_task: Task::ready(()),
             code_lens: None,
             refresh_colors_task: Task::ready(()),
             refresh_code_lens_task: Task::ready(()),
@@ -3418,6 +3424,7 @@ impl Editor {
         dismissed |= self.hide_signature_help(cx, SignatureHelpHiddenBy::Escape);
         dismissed |= self.hide_context_menu(window, cx).is_some();
         dismissed |= self.mouse_context_menu.take().is_some();
+        dismissed |= self.color_picker.take().is_some();
         dismissed |= self.snippet_stack.pop().is_some();
         dismissed |= self.close_peek(window, cx);
 

@@ -2170,6 +2170,14 @@ impl DisplaySnapshot {
         DisplayPoint(self.block_snapshot.clip_point(point.0, bias))
     }
 
+    pub fn inlay_starting_at(&self, point: DisplayPoint) -> Option<InlayId> {
+        let inlay_point = self.display_point_to_inlay_point(point, Bias::Left);
+        self.block_snapshot
+            .tab_snapshot
+            .fold_snapshot
+            .inlay_starting_at_point(inlay_point)
+    }
+
     pub fn inlay_bias_at(&self, point: DisplayPoint) -> Option<Bias> {
         let wrap_point = self.block_snapshot.to_wrap_point(point.0, Bias::Left);
         let tab_point = self.block_snapshot.to_tab_point(wrap_point);

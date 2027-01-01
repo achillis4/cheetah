@@ -27,6 +27,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Move or copy a tab into a window of its own, from its menu or with Ctrl+K O. Edits, language servers and Git are shared with the main window
 - Drag a tab out of its window to open it in a new one, or into another window of the project. The windows open again with the project
 - Drag files from the Explorer to other programs on X11, which only worked on Wayland and macOS
+- Click the square in front of a color to change it with a color picker, as rgb, hex or hsl
 - Fetch from the remote every few minutes with `git.auto_fetch`, which is off by default.
 - Finish a rebase that stops on conflicts in the Git panel, which shows "Rebasing 2 of 5" with buttons to continue, skip the commit or abort. It works for a rebase started in a terminal too.
 - Open links from files, terminals and previews in Cheetah's own browser: set `browser.open_links` to `"local"` for pages on this computer, or to `"always"`.
