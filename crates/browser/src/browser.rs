@@ -2517,6 +2517,7 @@ impl BrowserView {
             .occlude()
             .flex()
             .justify_center()
+            .items_start()
             .child(
                 v_flex()
                     .id("browser-dialog")
