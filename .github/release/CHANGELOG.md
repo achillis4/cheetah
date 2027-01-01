@@ -2,6 +2,25 @@
 
 All notable user-facing changes to Cheetah are listed here, newest first. Versions up to 1.8.1 were released as Wu.
 
+## Unreleased
+
+- Let pages in the browser on Linux use your camera, microphone and clipboard once you allow it.
+- Say why a page could not be opened in the browser on Linux too, and add the page to the favorites with `Ctrl+D` (`Cmd+D` on macOS).
+- Clear cookies, caches and site data with "Clear Browsing Data" in the browser on Linux too. Open pages are loaded again.
+- Show WebGL pages on Linux computers without a graphics card, with the new `browser.software_webgl` setting. It is off by default, as Chromium advises against it for pages you don't trust.
+- Open PDF files in a tab. They load again when they change, at the page you were on, and work in remote projects too. Linux only for now. It needs the browser to be on (`browser.enabled`).
+- Move or copy a tab into a window of its own, from its menu or with Ctrl+K O. Edits, language servers and Git are shared with the main window
+- Drag a tab out of its window to open it in a new one, or into another window of the project. The windows open again with the project
+- Drag files from the Explorer to other programs on X11, which only worked on Wayland and macOS
+- Click the square in front of a color to change it with a color picker, as rgb, hex or hsl
+- Press `Ctrl+Enter` (`Cmd+Enter` on macOS) in the rename box to see every change first and leave some of them out
+- Errors and warnings that a task prints now show in the editor and in the Problems list. Add `"problem_matcher": "$gcc"` (or `$rustc`, `$tsc`, `$eslint-stylish`, `$go`, or your own pattern) to the task. Tasks from `.vscode/tasks.json` keep the matcher they have.
+- The terminal marks commands that succeeded in green and those that failed in red, next to the prompt. `Ctrl+Up` and `Ctrl+Down` (`Cmd` on macOS) scroll from command to command. It works in local terminals with bash, zsh and fish; `terminal.shell_integration` turns it off.
+- In projects opened over SSH, `projects: show forwarded ports` lists the ports that are open on this computer and the ones that programs listen on over there. Ports can be forwarded and stopped from the list, and a `localhost` link in the terminal forwards its port by itself.
+- Play audio and video files in a tab. Formats that the built-in browser lacks, such as H.264 video, offer to open in the default app. Linux only for now, and it needs the browser to be on (`browser.enabled`).
+- Fetch from the remote every few minutes with `git.auto_fetch`, which is off by default.
+- Finish a rebase that stops on conflicts in the Git panel, which shows "Rebasing 2 of 5" with buttons to continue, skip the commit or abort. It works for a rebase started in a terminal too.
+
 ## 1.9.2 - 2026-12-31
 
 - Draw every type of Mermaid diagram correctly, including symbols and labels that were missing.
@@ -19,22 +38,6 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Browse the web in a tab: turn on `browser.enabled`, then use `browser: open`. On macOS pages are shown by the system's WebKit (macOS 14 or later). On Linux they are shown by Chromium, which comes with Cheetah and adds about 330 MB. Sign-ins are kept until you delete the `browser` folder in `~/.local/share/cheetah`.
 - Use more of the web in the browser on Linux: pages can ask questions, take uploads and download files to your Downloads folder, and you can find text, zoom, open a menu with the right mouse button, and type with an input method. Links that ask for a new window open in a new tab.
 - Inspect web pages in the browser on Linux: `browser: toggle dev tools` (F12) or "Inspect" in the page's menu opens Chromium's developer tools beside the page.
-- Let pages in the browser on Linux use your camera, microphone and clipboard once you allow it.
-- Say why a page could not be opened in the browser on Linux too, and add the page to the favorites with `Ctrl+D` (`Cmd+D` on macOS).
-- Clear cookies, caches and site data with "Clear Browsing Data" in the browser on Linux too. Open pages are loaded again.
-- Show WebGL pages on Linux computers without a graphics card, with the new `browser.software_webgl` setting. It is off by default, as Chromium advises against it for pages you don't trust.
-- Open PDF files in a tab. They load again when they change, at the page you were on, and work in remote projects too. Linux only for now. It needs the browser to be on (`browser.enabled`).
-- Move or copy a tab into a window of its own, from its menu or with Ctrl+K O. Edits, language servers and Git are shared with the main window
-- Drag a tab out of its window to open it in a new one, or into another window of the project. The windows open again with the project
-- Drag files from the Explorer to other programs on X11, which only worked on Wayland and macOS
-- Click the square in front of a color to change it with a color picker, as rgb, hex or hsl
-- Press `Ctrl+Enter` (`Cmd+Enter` on macOS) in the rename box to see every change first and leave some of them out
-- Errors and warnings that a task prints now show in the editor and in the Problems list. Add `"problem_matcher": "$gcc"` (or `$rustc`, `$tsc`, `$eslint-stylish`, `$go`, or your own pattern) to the task. Tasks from `.vscode/tasks.json` keep the matcher they have.
-- The terminal marks commands that succeeded in green and those that failed in red, next to the prompt. `Ctrl+Up` and `Ctrl+Down` (`Cmd` on macOS) scroll from command to command. It works in local terminals with bash, zsh and fish; `terminal.shell_integration` turns it off.
-- In projects opened over SSH, `projects: show forwarded ports` lists the ports that are open on this computer and the ones that programs listen on over there. Ports can be forwarded and stopped from the list, and a `localhost` link in the terminal forwards its port by itself.
-- Play audio and video files in a tab. Formats that the built-in browser lacks, such as H.264 video, offer to open in the default app. Linux only for now, and it needs the browser to be on (`browser.enabled`).
-- Fetch from the remote every few minutes with `git.auto_fetch`, which is off by default.
-- Finish a rebase that stops on conflicts in the Git panel, which shows "Rebasing 2 of 5" with buttons to continue, skip the commit or abort. It works for a rebase started in a terminal too.
 - Open links from files, terminals and previews in Cheetah's own browser: set `browser.open_links` to `"local"` for pages on this computer, or to `"always"`.
 - Keep browser tabs when a workspace reopens, with history (`browser: show history`), favorites (the star in the address bar, `browser: show favorites`) and address bar suggestions from both.
 - Reload pages opened from files when a file in their folder changes (`browser.auto_reload`), hard reload, zoom, and find text in pages, on macOS.
