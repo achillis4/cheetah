@@ -10,7 +10,13 @@ impl BrowserView {
             && self
                 .engine
                 .as_ref()
-                .is_some_and(|engine| engine.can_open_dev_tools())
+                .is_some_and(|engine| engine.can_open_dev_tools() || engine.has_inspector_window())
+    }
+
+    fn inspector_window_engine(&mut self) -> Option<&mut Box<dyn crate::BrowserEngine>> {
+        self.engine
+            .as_mut()
+            .filter(|engine| engine.has_inspector_window())
     }
 
     pub(crate) fn toggle_dev_tools(
@@ -21,6 +27,8 @@ impl BrowserView {
     ) {
         if self.is_dev_tools {
             cx.emit(BrowserViewEvent::Closed);
+        } else if let Some(engine) = self.inspector_window_engine() {
+            engine.toggle_inspector_window();
         } else if let Some(tools) = self.dev_tools.as_ref().and_then(WeakEntity::upgrade) {
             tools.update(cx, |_, cx| cx.emit(BrowserViewEvent::Closed));
         } else if self.can_open_dev_tools() {
@@ -37,6 +45,10 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(engine) = self.inspector_window_engine() {
+            engine.inspect_in_window();
+            return;
+        }
         let Some(tools) = self.dev_tools.as_ref().and_then(WeakEntity::upgrade) else {
             self.open_dev_tools(Some(position), window, cx);
             return;

@@ -6,6 +6,8 @@
 #[cfg(target_os = "macos")]
 mod delegate;
 #[cfg(target_os = "macos")]
+mod inspector;
+#[cfg(target_os = "macos")]
 mod webview;
 
 use anyhow::Result;
@@ -339,6 +341,8 @@ mod macos {
         /// Kept, since WebKit discards a named world's globals once nothing holds the world,
         /// and scripts in it rely on what earlier ones left.
         isolated_world: Retained<WKContentWorld>,
+        /// WebKit's Web Inspector, when this WebKit has the private methods it takes.
+        inspector: Option<crate::inspector::Inspector>,
     }
 
     impl WebKitEngine {
@@ -440,6 +444,9 @@ mod macos {
                 foreground_executor,
                 background_executor,
             } = context.clone();
+            // SAFETY: main-thread call on a live configuration.
+            let preferences = unsafe { configuration.preferences() };
+            crate::inspector::enable_developer_extras(&preferences);
             // SAFETY: created on the main thread.
             let webview = unsafe {
                 WKWebView::initWithFrame_configuration(
@@ -502,6 +509,7 @@ mod macos {
             let isolated_world = unsafe {
                 WKContentWorld::worldWithName(&NSString::from_str(ISOLATED_WORLD_NAME), main_thread)
             };
+            let inspector = crate::inspector::Inspector::new(&webview, main_thread);
             Self {
                 webview,
                 parent,
@@ -516,6 +524,7 @@ mod macos {
                 detach_task: None,
                 _state_task: state_task,
                 isolated_world,
+                inspector,
             }
         }
     }
@@ -638,6 +647,22 @@ mod macos {
             let user_agent = user_agent.map(NSString::from_str);
             // SAFETY: main-thread call on a live web view.
             unsafe { self.webview.setCustomUserAgent(user_agent.as_deref()) };
+        }
+
+        fn has_inspector_window(&self) -> bool {
+            self.inspector.is_some()
+        }
+
+        fn toggle_inspector_window(&mut self) {
+            if let Some(inspector) = &self.inspector {
+                inspector.toggle();
+            }
+        }
+
+        fn inspect_in_window(&mut self) {
+            if let Some(inspector) = &self.inspector {
+                inspector.select_element();
+            }
         }
 
         fn can_emulate_devices(&self) -> bool {
@@ -848,6 +873,9 @@ mod macos {
                         &NSString::from_str(WINDOW_KEY_PATH),
                     );
                 }
+            }
+            if let Some(inspector) = &self.inspector {
+                inspector.close();
             }
             self.give_up_keyboard_focus();
             self.webview.removeFromSuperview();

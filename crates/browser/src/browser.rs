@@ -509,6 +509,15 @@ pub trait BrowserEngine {
     }
     /// Selects what is at a position in the developer tools that are open.
     fn inspect(&mut self, _position: Point<Pixels>) {}
+    /// Whether the engine has developer tools in a window of its own, as WebKit's Web
+    /// Inspector, instead of an engine for a tab.
+    fn has_inspector_window(&self) -> bool {
+        false
+    }
+    /// Shows or closes the engine's inspector window.
+    fn toggle_inspector_window(&mut self) {}
+    /// Shows the engine's inspector window, picking the element the user clicks next.
+    fn inspect_in_window(&mut self) {}
     fn can_zoom(&self) -> bool {
         false
     }
@@ -4510,6 +4519,8 @@ mod tests {
         requests: Option<mpsc::UnboundedSender<BrowserRequest>>,
         script_results: VecDeque<serde_json::Value>,
         native: bool,
+        /// Makes the engine keep its developer tools in a window of its own, as WebKit does.
+        inspector_window: bool,
         focus_count: usize,
         bounds: Option<Bounds<Pixels>>,
     }
@@ -4588,6 +4599,15 @@ mod tests {
         }
         fn can_emulate_devices(&self) -> bool {
             true
+        }
+        fn has_inspector_window(&self) -> bool {
+            self.0.borrow().inspector_window
+        }
+        fn toggle_inspector_window(&mut self) {
+            self.0.borrow_mut().calls.push("inspector window".into());
+        }
+        fn inspect_in_window(&mut self) {
+            self.0.borrow_mut().calls.push("inspect in window".into());
         }
         fn zoom(&mut self, change: ZoomChange) {
             self.0.borrow_mut().calls.push(format!("zoom {change:?}"));
@@ -6343,6 +6363,31 @@ mod tests {
             assert!(view.element_comments().is_empty());
             assert!(!view.is_commenting());
         });
+    }
+
+    #[gpui::test]
+    async fn test_developer_tools_in_the_engines_window(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        log.borrow_mut().inspector_window = true;
+        take_calls(&log);
+
+        cx.dispatch_action(ToggleDevTools);
+        cx.run_until_parked();
+        view.update_in(cx, |view, window, cx| {
+            view.inspect(gpui::point(px(10.), px(10.)), window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(take_calls(&log), ["inspector window", "inspect in window"]);
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.items_of_type::<BrowserView>(cx).count(),
+                1,
+                "no developer tools tab"
+            );
+        });
+        view.read_with(cx, |view, _| assert!(view.can_open_dev_tools()));
     }
 
     #[gpui::test]
