@@ -134,6 +134,9 @@ pub fn test_settings() -> &'static str {
         util::merge_non_null_json_value_into(
             serde_json::json!({
                 "format_on_save": "on",
+                // Zed's defaults, which the tests ported from Zed were written against.
+                "remove_trailing_whitespace_on_save": true,
+                "ensure_final_newline_on_save": true,
                 "ui_font_family": "Courier",
                 "ui_font_features": {},
                 "ui_font_size": 14,
@@ -150,6 +153,9 @@ pub fn test_settings() -> &'static str {
         util::merge_non_null_json_value_into(
             serde_json::json!({
                 "format_on_save": "on",
+                // Zed's defaults, which the tests ported from Zed were written against.
+                "remove_trailing_whitespace_on_save": true,
+                "ensure_final_newline_on_save": true,
                 "ui_font_family": "Courier New",
                 "ui_font_features": {},
                 "ui_font_size": 14,

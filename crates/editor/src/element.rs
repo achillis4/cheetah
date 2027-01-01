@@ -12169,7 +12169,19 @@ mod tests {
         }
 
         init_test(cx, |_| {});
-        cx.update(|cx| crate::git::set_blame_renderer(FixedWidthBlameRenderer, cx));
+        cx.update(|cx| {
+            crate::git::set_blame_renderer(FixedWidthBlameRenderer, cx);
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .git
+                        .get_or_insert_default()
+                        .inline_blame
+                        .get_or_insert_default()
+                        .enabled = Some(true);
+                });
+            });
+        });
 
         let fs = project::FakeFs::new(cx.executor());
         fs.insert_tree(

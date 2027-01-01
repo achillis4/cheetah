@@ -7066,6 +7066,11 @@ mod tests {
             editor::init(cx);
             command_palette_hooks::init(cx);
             set_engine_provider(FakeProvider(log.clone()), cx);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.browser.get_or_insert_default().enabled = Some(false);
+                });
+            });
             crate::init(cx);
         });
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
