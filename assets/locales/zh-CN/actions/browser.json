@@ -3,6 +3,10 @@
     "name": "将区域截图添加到聊天",
     "description": "让你在页面上拖出一个矩形，并将其截图附加到聊天。"
   },
+  "browser::AddCommentsToChat": {
+    "name": "将评论添加到聊天",
+    "description": "将对页面元素的评论添加到聊天，并清除它们。"
+  },
   "browser::AddConsoleLogsToChat": {
     "name": "将控制台日志添加到聊天",
     "description": "将智能体页面记录的控制台消息添加到聊天。"
@@ -30,6 +34,10 @@
   "browser::CloseAllTabsInPane": {
     "name": "关闭窗格中的所有浏览器标签页",
     "description": "关闭此窗格中的浏览器标签页。智能体的标签页保持打开，因为关闭它们会中断正在使用它们的智能体。"
+  },
+  "browser::CommentOnElements": {
+    "name": "评论元素",
+    "description": "打开或关闭评论模式：点击页面中的元素，或在获得焦点的元素上按 Enter，即可为其添加评论，并以编号图钉标记。"
   },
   "browser::DuplicateTab": {
     "name": "复制标签页",

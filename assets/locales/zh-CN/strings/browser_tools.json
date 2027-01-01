@@ -1,5 +1,6 @@
 {
   "Allow": "允许",
+  "Comment {number}: {comment}": "评论 {number}：{comment}",
   "Computed style: {styles}": "计算样式：{styles}",
   "Console messages from {url}:": "来自 {url} 的控制台消息：",
   "Deny": "拒绝",

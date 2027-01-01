@@ -1,16 +1,14 @@
 //! The browser's page menu actions that add a page to a chat.
 
 use browser::{
-    AddAreaScreenshotToChat, AddConsoleLogsToChat, AddElementToChat, AddScreenshotToChat,
-    BrowserView,
+    AddAreaScreenshotToChat, AddCommentsToChat, AddConsoleLogsToChat, AddElementToChat,
+    AddScreenshotToChat, BrowserView,
 };
 use gpui::{App, AsyncWindowContext, Entity, Focusable as _, WeakEntity};
 use i18n::t;
 use serde_json::Value;
 use util::ResultExt as _;
 use workspace::{Toast, Workspace, notifications::NotificationId};
-
-const ELEMENT_PICKER: &str = include_str!("element_picker.js");
 
 pub(crate) fn init(cx: &mut App) {
     browser::enable_chat_actions(cx);
@@ -57,8 +55,9 @@ pub(crate) fn init(cx: &mut App) {
                 return;
             };
             view.read(cx).focus_handle(cx).focus(window, cx);
-            let Some(picked) = view.update(cx, |view, _| view.evaluate_isolated(ELEMENT_PICKER))
-            else {
+            let Some(picked) = view.update(cx, |view, _| {
+                view.evaluate_isolated(browser::ELEMENT_PICKER)
+            }) else {
                 return;
             };
             cx.spawn_in(window, async move |workspace, cx| {
@@ -71,6 +70,33 @@ pub(crate) fn init(cx: &mut App) {
                 add(&workspace, Vec::new(), Some(element_text(&element)), cx);
             })
             .detach();
+        });
+        workspace.register_action(|workspace, _: &AddCommentsToChat, window, cx| {
+            let Some(view) = workspace.active_item_as::<BrowserView>(cx) else {
+                return;
+            };
+            let comments = view.update(cx, |view, cx| view.take_element_comments(cx));
+            if comments.is_empty() {
+                return;
+            }
+            let text = comments
+                .iter()
+                .map(|comment| {
+                    format!(
+                        "{}\n{}",
+                        t!(
+                            "Comment {number}: {comment}",
+                            number = comment.number,
+                            comment = comment.text
+                        ),
+                        element_text(&comment.element)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !agent_chat::add_to_chat(workspace, Vec::new(), Some(text), window, cx) {
+                show_toast(workspace, t!("Open a chat first.").to_string(), cx);
+            }
         });
         workspace.register_action(|workspace, _: &AddConsoleLogsToChat, window, cx| {
             let Some(view) = workspace.active_item_as::<BrowserView>(cx) else {

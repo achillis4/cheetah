@@ -9,6 +9,7 @@
 
 mod dev_tools;
 mod downloads;
+mod element_comments;
 mod emulation;
 mod favorites;
 mod find_bar;
@@ -33,6 +34,7 @@ use std::{
 };
 
 pub use downloads::{Download, DownloadState};
+pub use element_comments::{ELEMENT_PICKER, ElementComment};
 pub use page_dialog::{ScriptDialog, ScriptDialogKind};
 pub use page_menu::{PageEdit, PageMenu};
 
@@ -114,6 +116,11 @@ actions!(
         AddScreenshotToChat,
         /// Lets you drag a rectangle over the page, and attaches a screenshot of it to the chat.
         AddAreaScreenshotToChat,
+        /// Turns on or off the mode where clicking an element of the page, or pressing Enter on
+        /// the focused one, adds a comment on it, marked by a numbered pin.
+        CommentOnElements,
+        /// Adds the comments on the page's elements to the chat, and clears them.
+        AddCommentsToChat,
         /// Lets you pick an element of the page, and adds its markup to the chat.
         AddElementToChat,
         /// Adds the console messages an agent's page has logged to the chat.
@@ -1287,6 +1294,7 @@ pub struct BrowserView {
     /// The window's zoom when the content bounds were last given to the engine.
     window_zoom: f32,
     area_selection: Option<AreaSelection>,
+    element_comments: element_comments::ElementComments,
     /// Whether the content area was drawn since the tab was last hidden.
     shown: bool,
     zoom: f32,
@@ -1772,6 +1780,7 @@ impl BrowserView {
             content_bounds: None,
             window_zoom: 1.,
             area_selection: None,
+            element_comments: Default::default(),
             shown: false,
             zoom,
             device: None,
@@ -1968,6 +1977,10 @@ impl BrowserView {
             }
             BrowserEvent::UrlChanged(url) => {
                 let url = self.shown_address(url);
+                // Comments are on elements of the page that was shown.
+                if url != self.url.as_ref() {
+                    self.clear_element_comments(cx);
+                }
                 if !same_origin(&self.url, &url) {
                     self.favicon = None;
                     self._favicon_task = Task::ready(());
@@ -3525,6 +3538,7 @@ impl BrowserView {
                                     t!("Add Area Screenshot to Chat"),
                                     Box::new(AddAreaScreenshotToChat),
                                 )
+                                .action(t!("Comment on Elements"), Box::new(CommentOnElements))
                                 .action(t!("Add Element to Chat"), Box::new(AddElementToChat))
                                 .when(agent_page, |menu| {
                                     menu.action(
@@ -3747,6 +3761,7 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::toggle_auto_reload))
             .on_action(cx.listener(Self::open_in_default_browser))
             .on_action(cx.listener(Self::duplicate_tab))
+            .on_action(cx.listener(Self::toggle_commenting))
             .on_action(cx.listener(Self::close_all_tabs_in_pane))
             .on_action(
                 cx.listener(|this, action, window, cx| this.focus_address_bar(action, window, cx)),
@@ -3851,6 +3866,7 @@ impl Render for BrowserView {
                         this.child(self.render_dialog(dialog, cx))
                     })
                     .children(self.render_area_selection(cx))
+                    .children(self.render_element_comments(cx))
                     .when_some(self.overlay(cx), |this, overlay| {
                         this.child(
                             div()
@@ -6194,6 +6210,112 @@ mod tests {
                 && (area.size.height - expected.size.height).abs() < 0.01,
             "{area:?} at scale {scale}"
         );
+    }
+
+    #[gpui::test]
+    async fn test_comments_on_elements(cx: &mut TestAppContext) {
+        let (log, workspace, mut cx) = browser_workspace(cx).await;
+        let cx = &mut cx;
+        let view = open_page("example.com", &workspace, cx);
+        view.update(cx, |view, cx| view.set_zoom(2., cx));
+        cx.run_until_parked();
+        let element = |selector: &str, y: f64| {
+            serde_json::json!({
+                "selector": selector,
+                "markup": "<button>Buy</button>",
+                "url": "https://example.com/",
+                "styles": {},
+                "rect": { "x": 10.0, "y": y, "width": 40.0, "height": 20.0 },
+            })
+        };
+        log.borrow_mut().script_results.extend([
+            element("#buy", 30.),
+            element("#sell", 90.),
+            // Where the tracker finds the first element after the page scrolls.
+            serde_json::json!([{ "x": 10.0, "y": 5.0, "width": 40.0, "height": 20.0 }]),
+        ]);
+        take_calls(&log);
+        cx.dispatch_action(CommentOnElements);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.is_commenting());
+            assert!(view.element_comments.draft.is_some());
+        });
+
+        cx.simulate_input("Make it blue");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            let comments = view.element_comments();
+            assert_eq!(comments.len(), 1);
+            assert_eq!(comments[0].number, 1);
+            assert_eq!(comments[0].text, "Make it blue");
+            assert_eq!(comments[0].element["selector"], "#buy");
+            assert_eq!(
+                comments[0].rect,
+                Some(Bounds::new(gpui::point(10., 5.), size(40., 20.))),
+                "the pin follows the element"
+            );
+            // The mode stays on: the next element was picked.
+            assert_eq!(
+                view.element_comments.draft.as_ref().unwrap().element["selector"],
+                "#sell"
+            );
+            assert_eq!(
+                view.window_point(gpui::point(10., 5.)),
+                Some(view.content_bounds.unwrap().origin + gpui::point(px(20.), px(10.)))
+            );
+        });
+        let calls = take_calls(&log);
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.contains("evaluate Isolated") && call.contains("});")),
+            "{calls:?}"
+        );
+
+        // Escape in the box cancels the comment; the picker then ends with nothing picked.
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.is_commenting());
+            assert_eq!(view.element_comments().len(), 1);
+        });
+
+        view.update(cx, |view, cx| view.remove_element_comment(1, cx));
+        view.read_with(cx, |view, _| assert!(view.element_comments().is_empty()));
+
+        // Comments go when the page changes, or when they're taken for the chat.
+        log.borrow_mut()
+            .script_results
+            .extend([element("#buy", 30.)]);
+        cx.dispatch_action(CommentOnElements);
+        cx.run_until_parked();
+        cx.simulate_input("Bigger");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        let taken = view.update(cx, |view, cx| view.take_element_comments(cx));
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].text, "Bigger");
+        view.read_with(cx, |view, _| {
+            assert!(view.element_comments().is_empty());
+            assert!(!view.is_commenting());
+        });
+
+        log.borrow_mut()
+            .script_results
+            .extend([element("#buy", 30.)]);
+        cx.dispatch_action(CommentOnElements);
+        cx.run_until_parked();
+        cx.simulate_input("Gone soon");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        let events = log.borrow().events.clone().unwrap();
+        events
+            .unbounded_send(BrowserEvent::UrlChanged("https://example.com/other".into()))
+            .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert!(view.element_comments().is_empty()));
     }
 
     #[gpui::test]

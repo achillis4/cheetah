@@ -1,6 +1,7 @@
 // Runs in the page's isolated world: outlines the element under the pointer until the user
 // clicks one, which it describes, or presses Escape, which gives null. The click doesn't reach
-// the page.
+// the page. Tab and Shift-Tab move through the page's focusable elements, as the page would,
+// and Enter picks the focused one.
 const MAX_MARKUP = 4000;
 
 function selectorFor(element) {
@@ -27,7 +28,9 @@ function describe(element) {
     styles[name] = style.getPropertyValue(name);
   }
   const markup = element.outerHTML;
+  const rect = element.getBoundingClientRect();
   return {
+    rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
     url: location.href,
     selector: selectorFor(element),
     markup: markup.length > MAX_MARKUP ? markup.slice(0, MAX_MARKUP) + "\n<!-- … -->" : markup,
@@ -66,6 +69,7 @@ return await new Promise((resolve) => {
     }
     removeEventListener("click", click, true);
     removeEventListener("keydown", key, true);
+    removeEventListener("focusin", focus, true);
     outline.remove();
     label.remove();
     resolve(value);
@@ -74,10 +78,20 @@ return await new Promise((resolve) => {
     block(event);
     finish(current ? describe(current) : null);
   };
+  const focus = (event) => {
+    const target = event.composedPath()[0];
+    if (target instanceof Element) {
+      current = target;
+      place(target);
+    }
+  };
   const key = (event) => {
     if (event.key === "Escape") {
       block(event);
       finish(null);
+    } else if (event.key === "Enter" && document.activeElement && document.activeElement !== document.body) {
+      block(event);
+      finish(describe(document.activeElement));
     }
   };
   addEventListener("pointermove", move, true);
@@ -86,4 +100,5 @@ return await new Promise((resolve) => {
   }
   addEventListener("click", click, true);
   addEventListener("keydown", key, true);
+  addEventListener("focusin", focus, true);
 });
