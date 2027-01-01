@@ -2418,12 +2418,19 @@ impl RemoteServerProjects {
         let delegate = ContainerPickerDelegate::new(cx.weak_entity());
         let picker = cx.new(|cx| Picker::uniform_list(delegate, window, cx).embedded());
         let use_podman = dev_container::use_podman(cx);
-        let wsl_distro = self.container_wsl_distro(cx);
 
         self.dev_container_task = Some(cx.spawn_in(window, {
             let picker = picker.downgrade();
-            async move |this, cx| match list_running_containers(use_podman, wsl_distro.as_deref())
-                .await
+            // Read in the task: the attach action builds this view while it updates the
+            // workspace, which `container_wsl_distro` reads.
+            async move |this, cx| match list_running_containers(
+                use_podman,
+                this.read_with(cx, |this, cx| this.container_wsl_distro(cx))
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+            )
+            .await
             {
                 Ok(containers) => {
                     picker
