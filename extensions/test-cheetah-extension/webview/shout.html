@@ -3,23 +3,13 @@
 <head>
 <meta charset="utf-8">
 <style>
-  body { font-family: var(--cheetah-font-family); color: var(--cheetah-foreground); background: var(--cheetah-background); }
+  body { font-family: var(--cheetah-font-family); color: var(--cheetah-editor-foreground); background: var(--cheetah-editor-background); }
   textarea { width: 100%; height: 80vh; font: inherit; color: inherit; background: transparent; }
 </style>
 </head>
 <body>
 <p id="path"></p>
 <textarea id="text"></textarea>
-<script>
-  const cheetah = acquireCheetahApi();
-  const text = document.getElementById("text");
-  window.addEventListener("message", (event) => {
-    const message = event.data;
-    if (message.path !== undefined) document.getElementById("path").textContent = message.path;
-    if (message.text !== undefined && message.text !== text.value) text.value = message.text;
-  });
-  text.addEventListener("change", () => cheetah.postMessage(text.value));
-  cheetah.postMessage({ ready: true });
-</script>
+<script src="shout.js"></script>
 </body>
 </html>
