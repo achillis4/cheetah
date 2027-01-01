@@ -14,7 +14,8 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use webview2_com::{
-    ContentLoadingEventHandler, CreateCoreWebView2CompositionControllerCompletedHandler,
+    AcceleratorKeyPressedEventHandler, ContentLoadingEventHandler,
+    CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
     DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FocusChangedEventHandler,
     HistoryChangedEventHandler, Microsoft::Web::WebView2::Win32::*,
@@ -22,8 +23,11 @@ use webview2_com::{
     SourceChangedEventHandler, take_pwstr,
 };
 use windows::Win32::{
-    Foundation::{HWND, POINT, RECT},
-    UI::Input::KeyboardAndMouse::SetFocus,
+    Foundation::{HWND, LPARAM, POINT, RECT, WPARAM},
+    UI::{
+        Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU},
+        WindowsAndMessaging::{PostMessageW, WM_KEYDOWN, WM_SYSKEYDOWN},
+    },
 };
 use windows_core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR};
 
@@ -511,6 +515,44 @@ fn add_event_handlers(
             })),
             &mut token,
         )?;
+        controller.controller.add_AcceleratorKeyPressed(
+            &AcceleratorKeyPressedEventHandler::create(Box::new({
+                let page = page.clone();
+                move |_, arguments| {
+                    let Some(arguments) = arguments else {
+                        return Ok(());
+                    };
+                    let mut kind = COREWEBVIEW2_KEY_EVENT_KIND::default();
+                    arguments.KeyEventKind(&mut kind)?;
+                    let message = match kind {
+                        COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN => WM_KEYDOWN,
+                        COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN => WM_SYSKEYDOWN,
+                        _ => return Ok(()),
+                    };
+                    let mut key = 0u32;
+                    arguments.VirtualKey(&mut key)?;
+                    let control = GetKeyState(VK_CONTROL.0.into()) < 0;
+                    let alt = GetKeyState(VK_MENU.0.into()) < 0;
+                    if !goes_to_app(key, control, alt) {
+                        return Ok(());
+                    }
+                    let Some(window) = page.upgrade().map(|page| page.borrow().window) else {
+                        return Ok(());
+                    };
+                    let mut lparam = 0i32;
+                    arguments.KeyEventLParam(&mut lparam)?;
+                    arguments.SetHandled(true)?;
+                    PostMessageW(
+                        Some(window),
+                        message,
+                        WPARAM(key as usize),
+                        LPARAM(lparam as isize),
+                    )?;
+                    Ok(())
+                }
+            })),
+            &mut token,
+        )?;
         controller.controller.add_GotFocus(
             &FocusChangedEventHandler::create(Box::new({
                 let events = events.clone();
@@ -538,6 +580,35 @@ fn add_event_handlers(
         )?;
     }
     Ok(())
+}
+
+/// Whether a key pressed in the page is one of Cheetah's shortcuts rather than the page's: keys
+/// with Control or Alt and function keys, except the editing keys pages handle themselves.
+fn goes_to_app(key: u32, control: bool, alt: bool) -> bool {
+    const BACKSPACE: u32 = 0x08;
+    const SHIFT: u32 = 0x10;
+    const CONTROL: u32 = 0x11;
+    const ALT: u32 = 0x12;
+    const PAGE_UP: u32 = 0x21;
+    const DOWN: u32 = 0x28;
+    const INSERT: u32 = 0x2D;
+    const DELETE: u32 = 0x2E;
+    const F1: u32 = 0x70;
+    const F24: u32 = 0x87;
+    if matches!(key, SHIFT | CONTROL | ALT) {
+        return false;
+    }
+    if (F1..=F24).contains(&key) {
+        return true;
+    }
+    // AltGr, which types characters such as `@` on many layouts, comes as Control and Alt.
+    if control == alt {
+        return false;
+    }
+    let editing = control
+        && (matches!(char::from_u32(key), Some('A' | 'C' | 'V' | 'X' | 'Y' | 'Z'))
+            || matches!(key, BACKSPACE | INSERT | DELETE | PAGE_UP..=DOWN));
+    !editing
 }
 
 fn read_string(
@@ -832,6 +903,26 @@ mod tests {
         assert!(private.in_private);
 
         assert_eq!(profile_name(&"x".repeat(100)).len(), 64);
+    }
+
+    #[test]
+    fn test_shortcuts_go_to_the_app_and_editing_keys_to_the_page() {
+        let key = |character: char| character as u32;
+        assert!(goes_to_app(key('L'), true, false));
+        assert!(goes_to_app(key('W'), true, false));
+        assert!(goes_to_app(key('P'), true, false));
+        assert!(goes_to_app(0x74, false, false), "F5");
+        assert!(goes_to_app(0x25, false, true), "Alt-Left");
+
+        assert!(!goes_to_app(key('C'), true, false));
+        assert!(!goes_to_app(key('V'), true, false));
+        assert!(!goes_to_app(key('A'), true, false));
+        assert!(!goes_to_app(key('Z'), true, false));
+        assert!(!goes_to_app(0x25, true, false), "Control-Left");
+        assert!(!goes_to_app(0x08, true, false), "Control-Backspace");
+        assert!(!goes_to_app(key('L'), false, false));
+        assert!(!goes_to_app(key('Q'), true, true), "AltGr-Q types @");
+        assert!(!goes_to_app(0x11, true, false), "Control alone");
     }
 
     #[test]
