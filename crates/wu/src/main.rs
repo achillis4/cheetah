@@ -633,6 +633,8 @@ fn main() {
         browser_webkit::init(cx);
         #[cfg(target_os = "linux")]
         browser_chromium::init(cx);
+        #[cfg(target_os = "windows")]
+        browser_webview2::init(cx);
         diagnostics::init(cx);
 
         workspace::init(app_state.clone(), cx);

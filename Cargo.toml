@@ -15,6 +15,7 @@ members = [
     "crates/browser_chromium",
     "crates/browser_tools",
     "crates/browser_webkit",
+    "crates/browser_webview2",
     "crates/buffer_diff",
     "crates/call_hierarchy",
     "crates/cli",
@@ -222,6 +223,7 @@ browser = { path = "crates/browser" }
 browser_chromium = { path = "crates/browser_chromium" }
 browser_tools = { path = "crates/browser_tools" }
 browser_webkit = { path = "crates/browser_webkit" }
+browser_webview2 = { path = "crates/browser_webview2" }
 buffer_diff = { path = "crates/buffer_diff" }
 call_hierarchy = { path = "crates/call_hierarchy" }
 cli = { path = "crates/cli" }
@@ -767,6 +769,7 @@ wax = "0.7"
 web-time = "1.1.0"
 webpki-roots = "1.0.10"
 webrtc-sys = "0.3.23"
+webview2-com = "0.38"
 wgpu = "29.0.4"
 which = "8"
 windows-core = "0.61"
