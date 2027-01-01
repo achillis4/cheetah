@@ -181,6 +181,16 @@ pub trait Extension: Send + Sync + 'static {
     async fn webview_closed(&self, _webview: u32, _id: Arc<str>) -> Result<()> {
         Ok(())
     }
+
+    /// Tells the extension that one of its custom editors opened a file.
+    async fn custom_editor_opened(&self, _webview: u32, _view_type: Arc<str>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Tells the extension that the file one of its custom editors shows changed.
+    async fn document_changed(&self, _webview: u32, _view_type: Arc<str>) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub fn parse_wasm_extension_version(extension_id: &str, wasm_bytes: &[u8]) -> Result<Version> {

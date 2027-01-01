@@ -41,9 +41,33 @@ interface webview {
     close: func(webview: u32);
 }
 
+/// The file a custom editor shows. Cheetah opens a custom editor, a web view with the page its
+/// manifest entry names, for files that one of the manifest's `custom_editors` matches, and
+/// tells the extension with `custom-editor-opened`. Text files are changed through Cheetah's
+/// buffer, so unsaved changes, saving and undo work as in the text editor.
+interface document {
+    /// The file's path, relative to its project folder.
+    path: func(webview: u32) -> result<string, string>;
+
+    /// The file's text, with its unsaved changes.
+    text: func(webview: u32) -> result<string, string>;
+
+    /// Replaces bytes `start..end` of the text with `text`. Both offsets must fall on
+    /// character boundaries.
+    edit: func(webview: u32, start: u32, end: u32, text: string) -> result<_, string>;
+
+    /// Replaces the whole text.
+    replace: func(webview: u32, text: string) -> result<_, string>;
+
+    /// The file's bytes, for custom editors declared with `binary = true`, which can't change
+    /// their files.
+    bytes: func(webview: u32) -> result<list<u8>, string>;
+}
+
 /// What an extension adds to Cheetah beyond Zed's extension API.
 world cheetah {
     import webview;
+    import document;
 
     /// Runs one of the commands the manifest declares, with arguments as JSON (`null` when it
     /// was run from the command palette).
@@ -55,4 +79,12 @@ world cheetah {
 
     /// A web view was closed, by the user or by the extension.
     export webview-closed: func(webview: u32, id: string);
+
+    /// Cheetah opened one of the manifest's custom editors for a file. `view-type` is its key
+    /// in `custom_editors`, and is also the id its page's messages come with.
+    export custom-editor-opened: func(webview: u32, view-type: string);
+
+    /// A custom editor's file changed, by an edit from any source, including the extension's
+    /// own, or by reloading from disk. Changes in quick succession are reported once.
+    export document-changed: func(webview: u32, view-type: string);
 }

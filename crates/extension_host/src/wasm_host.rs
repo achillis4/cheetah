@@ -129,6 +129,32 @@ impl extension::Extension for WasmExtension {
         .await
     }
 
+    async fn custom_editor_opened(&self, webview: u32, view_type: Arc<str>) -> Result<()> {
+        self.call_cheetah(move |cheetah, store| {
+            async move {
+                cheetah
+                    .call_custom_editor_opened(store, webview, &view_type)
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+            .boxed()
+        })
+        .await
+    }
+
+    async fn document_changed(&self, webview: u32, view_type: Arc<str>) -> Result<()> {
+        self.call_cheetah(move |cheetah, store| {
+            async move {
+                cheetah
+                    .call_document_changed(store, webview, &view_type)
+                    .await
+                    .map_err(anyhow::Error::from)
+            }
+            .boxed()
+        })
+        .await
+    }
+
     async fn language_server_command(
         &self,
         language_server_id: LanguageServerName,

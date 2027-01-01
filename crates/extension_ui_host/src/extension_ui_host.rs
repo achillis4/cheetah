@@ -14,7 +14,7 @@ use extension::{
 };
 use extension_host::ExtensionSettings;
 use futures::{FutureExt as _, future::BoxFuture};
-use gpui::{Action, App, AppContext as _, Entity, Global, TaskExt as _, WeakEntity};
+use gpui::{Action, App, AppContext as _, Entity, Global, Task, TaskExt as _, WeakEntity};
 use i18n::t;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -423,6 +423,31 @@ impl ExtensionUiProxy for UiProxy {
 
     fn close_webview(&self, _: Arc<str>, webview: u32, cx: &mut App) {
         close_webview_handle(webview, cx);
+    }
+
+    fn document_path(&self, _: Arc<str>, webview: u32, _: &mut App) -> Result<String> {
+        anyhow::bail!("web view {webview} isn't a custom editor")
+    }
+
+    fn document_text(&self, _: Arc<str>, webview: u32, _: &mut App) -> Result<String> {
+        anyhow::bail!("web view {webview} isn't a custom editor")
+    }
+
+    fn edit_document(
+        &self,
+        _: Arc<str>,
+        webview: u32,
+        _: Option<std::ops::Range<usize>>,
+        _: String,
+        _: &mut App,
+    ) -> Result<()> {
+        anyhow::bail!("web view {webview} isn't a custom editor")
+    }
+
+    fn document_bytes(&self, _: Arc<str>, webview: u32, _: &mut App) -> Task<Result<Vec<u8>>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "web view {webview} isn't a custom editor"
+        )))
     }
 }
 

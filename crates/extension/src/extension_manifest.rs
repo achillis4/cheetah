@@ -124,6 +124,10 @@ pub struct ExtensionManifest {
     /// Panels that show a page from the extension's `webview` folder. Cheetah's API only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub webview_panels: BTreeMap<Arc<str>, WebviewPanelManifestEntry>,
+    /// Pages from the extension's `webview` folder that open files in place of the text
+    /// editor, by view type. Cheetah's API only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_editors: BTreeMap<Arc<str>, CustomEditorManifestEntry>,
 }
 
 impl ExtensionManifest {
@@ -357,6 +361,39 @@ fn default_true() -> bool {
     true
 }
 
+/// Manifest entry for a custom editor: a page from the extension's `webview` folder that opens
+/// files matching its patterns.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
+pub struct CustomEditorManifestEntry {
+    /// The editor's name, shown in "Reopen With".
+    pub title: String,
+    /// Globs the files it opens match, such as `*.csv`. A glob without `/` matches the file
+    /// name; one with `/` matches the path in the project folder.
+    pub file_patterns: Vec<String>,
+    #[serde(default)]
+    pub priority: CustomEditorPriority,
+    /// The page to open, relative to the `webview` folder. Defaults to `index.html`.
+    #[serde(default)]
+    pub entry: Option<String>,
+    /// Whether the page's own scripts may run.
+    #[serde(default = "default_true")]
+    pub enable_scripts: bool,
+    /// Whether it opens binary files, which it reads as bytes and can't change, rather than
+    /// text.
+    #[serde(default)]
+    pub binary: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomEditorPriority {
+    /// Opens matching files in place of the text editor.
+    #[default]
+    Default,
+    /// Only offered through "Reopen With".
+    Option,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebviewPanelDock {
@@ -436,6 +473,7 @@ fn manifest_from_old_manifest(
         language_model_providers: Default::default(),
         commands: BTreeMap::default(),
         webview_panels: BTreeMap::default(),
+        custom_editors: BTreeMap::default(),
     }
 }
 
@@ -470,6 +508,7 @@ mod tests {
             language_model_providers: BTreeMap::default(),
             commands: BTreeMap::default(),
             webview_panels: BTreeMap::default(),
+            custom_editors: BTreeMap::default(),
         }
     }
 
@@ -567,6 +606,36 @@ mod tests {
                 .is_ok()
         );
         assert!(manifest.allow_exec("docker", &["ps"]).is_err()); // wrong first arg
+    }
+
+    #[test]
+    fn test_deserialize_custom_editors() {
+        let manifest: ExtensionManifest = toml::from_str(indoc::indoc! {r#"
+            id = "test-manifest"
+            name = "Test Manifest"
+            version = "0.0.1"
+            schema_version = 1
+
+            [custom_editors.table]
+            title = "Table"
+            file_patterns = ["*.csv", "data/*.tsv"]
+
+            [custom_editors.hex]
+            title = "Hex"
+            file_patterns = ["*"]
+            priority = "option"
+            entry = "hex.html"
+            binary = true
+        "#})
+        .expect("manifest should parse");
+        let table = &manifest.custom_editors["table"];
+        assert_eq!(table.file_patterns, ["*.csv", "data/*.tsv"]);
+        assert_eq!(table.priority, CustomEditorPriority::Default);
+        assert!(table.enable_scripts && !table.binary && table.entry.is_none());
+        let hex = &manifest.custom_editors["hex"];
+        assert_eq!(hex.priority, CustomEditorPriority::Option);
+        assert_eq!(hex.entry.as_deref(), Some("hex.html"));
+        assert!(hex.binary);
     }
 
     #[test]

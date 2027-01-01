@@ -34,6 +34,16 @@ impl CheetahExtension for TestCheetahExtension {
     }
 
     fn webview_message(&mut self, webview: Webview, id: &str, message: Value) {
+        if id == "shout" {
+            // The page asks for the text when it loads, and sends the text it wants.
+            match message {
+                Value::String(text) => {
+                    webview.document().replace(&text.to_uppercase()).ok();
+                }
+                _ => post_document(webview),
+            }
+            return;
+        }
         if message == json!("close") {
             webview.close();
             return;
@@ -49,6 +59,24 @@ impl CheetahExtension for TestCheetahExtension {
             self.greeting = None;
         }
     }
+
+    fn custom_editor_opened(&mut self, webview: Webview, view_type: &str) {
+        let path = webview.document().path().unwrap_or_default();
+        webview
+            .post_message(&json!({ "opened": view_type, "path": path }))
+            .ok();
+    }
+
+    fn document_changed(&mut self, webview: Webview, _view_type: &str) {
+        post_document(webview);
+    }
+}
+
+fn post_document(webview: Webview) {
+    match webview.document().text() {
+        Ok(text) => webview.post_message(&json!({ "text": text })).ok(),
+        Err(error) => webview.post_message(&json!({ "error": error })).ok(),
+    };
 }
 
 zed::register_cheetah_extension!(TestCheetahExtension);

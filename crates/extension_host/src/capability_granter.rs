@@ -113,6 +113,7 @@ mod tests {
             language_model_providers: BTreeMap::default(),
             commands: BTreeMap::default(),
             webview_panels: BTreeMap::default(),
+            custom_editors: BTreeMap::default(),
         }
     }
 

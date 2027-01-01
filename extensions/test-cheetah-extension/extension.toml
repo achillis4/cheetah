@@ -17,3 +17,8 @@ title = "Fail"
 title = "Notes"
 dock = "right"
 entry = "notes.html"
+
+[custom_editors.shout]
+title = "Shouting Editor"
+file_patterns = ["*.shout"]
+entry = "shout.html"

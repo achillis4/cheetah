@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -493,6 +494,30 @@ pub trait ExtensionUiProxy: Send + Sync + 'static {
     ) -> Result<()>;
 
     fn close_webview(&self, extension_id: Arc<str>, webview: u32, cx: &mut App);
+
+    /// The path, in its project folder, of the file a custom editor shows.
+    fn document_path(&self, extension_id: Arc<str>, webview: u32, cx: &mut App) -> Result<String>;
+
+    /// The text of the file a custom editor shows, with unsaved changes.
+    fn document_text(&self, extension_id: Arc<str>, webview: u32, cx: &mut App) -> Result<String>;
+
+    /// Replaces a byte range of a custom editor's file, or all of it when `range` is `None`.
+    fn edit_document(
+        &self,
+        extension_id: Arc<str>,
+        webview: u32,
+        range: Option<Range<usize>>,
+        text: String,
+        cx: &mut App,
+    ) -> Result<()>;
+
+    /// The bytes of the file a binary custom editor shows.
+    fn document_bytes(
+        &self,
+        extension_id: Arc<str>,
+        webview: u32,
+        cx: &mut App,
+    ) -> Task<Result<Vec<u8>>>;
 }
 
 impl ExtensionUiProxy for ExtensionHostProxy {
@@ -553,5 +578,45 @@ impl ExtensionUiProxy for ExtensionHostProxy {
             return;
         };
         proxy.close_webview(extension_id, webview, cx)
+    }
+
+    fn document_path(&self, extension_id: Arc<str>, webview: u32, cx: &mut App) -> Result<String> {
+        let Some(proxy) = self.ui_proxy.read().clone() else {
+            anyhow::bail!("custom editors aren't available");
+        };
+        proxy.document_path(extension_id, webview, cx)
+    }
+
+    fn document_text(&self, extension_id: Arc<str>, webview: u32, cx: &mut App) -> Result<String> {
+        let Some(proxy) = self.ui_proxy.read().clone() else {
+            anyhow::bail!("custom editors aren't available");
+        };
+        proxy.document_text(extension_id, webview, cx)
+    }
+
+    fn edit_document(
+        &self,
+        extension_id: Arc<str>,
+        webview: u32,
+        range: Option<Range<usize>>,
+        text: String,
+        cx: &mut App,
+    ) -> Result<()> {
+        let Some(proxy) = self.ui_proxy.read().clone() else {
+            anyhow::bail!("custom editors aren't available");
+        };
+        proxy.edit_document(extension_id, webview, range, text, cx)
+    }
+
+    fn document_bytes(
+        &self,
+        extension_id: Arc<str>,
+        webview: u32,
+        cx: &mut App,
+    ) -> Task<Result<Vec<u8>>> {
+        let Some(proxy) = self.ui_proxy.read().clone() else {
+            return Task::ready(Err(anyhow::anyhow!("custom editors aren't available")));
+        };
+        proxy.document_bytes(extension_id, webview, cx)
     }
 }

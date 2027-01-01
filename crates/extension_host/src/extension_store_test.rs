@@ -399,6 +399,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         language_model_providers: BTreeMap::default(),
                         commands: BTreeMap::default(),
                         webview_panels: BTreeMap::default(),
+                        custom_editors: BTreeMap::default(),
                     }),
                     dev: false,
                 },
@@ -430,6 +431,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         language_model_providers: BTreeMap::default(),
                         commands: BTreeMap::default(),
                         webview_panels: BTreeMap::default(),
+                        custom_editors: BTreeMap::default(),
                     }),
                     dev: false,
                 },
@@ -615,6 +617,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 language_model_providers: BTreeMap::default(),
                 commands: BTreeMap::default(),
                 webview_panels: BTreeMap::default(),
+                custom_editors: BTreeMap::default(),
             }),
             dev: false,
         },
@@ -1497,6 +1500,50 @@ impl extension::ExtensionUiProxy for RecordingUiProxy {
         Ok(())
     }
 
+    fn document_path(
+        &self,
+        _: Arc<str>,
+        webview: u32,
+        _: &mut gpui::App,
+    ) -> anyhow::Result<String> {
+        self.calls.lock().push(format!("path {webview}"));
+        Ok("notes/a.shout".into())
+    }
+
+    fn document_text(
+        &self,
+        _: Arc<str>,
+        webview: u32,
+        _: &mut gpui::App,
+    ) -> anyhow::Result<String> {
+        self.calls.lock().push(format!("text {webview}"));
+        Ok("quiet words".into())
+    }
+
+    fn edit_document(
+        &self,
+        _: Arc<str>,
+        webview: u32,
+        range: Option<std::ops::Range<usize>>,
+        text: String,
+        _: &mut gpui::App,
+    ) -> anyhow::Result<()> {
+        self.calls
+            .lock()
+            .push(format!("edit {webview} {range:?} {text}"));
+        Ok(())
+    }
+
+    fn document_bytes(
+        &self,
+        _: Arc<str>,
+        webview: u32,
+        _: &mut gpui::App,
+    ) -> gpui::Task<anyhow::Result<Vec<u8>>> {
+        self.calls.lock().push(format!("bytes {webview}"));
+        gpui::Task::ready(Ok(Vec::new()))
+    }
+
     fn close_webview(&self, _: Arc<str>, webview: u32, _: &mut gpui::App) {
         self.calls.lock().push(format!("close {webview}"));
     }
@@ -1608,6 +1655,39 @@ async fn test_cheetah_extension(cx: &mut TestAppContext) {
         .await
         .unwrap();
     assert_eq!(calls.lock().drain(..).collect::<Vec<_>>(), ["close 7"]);
+
+    extension
+        .custom_editor_opened(9, "shout".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        calls.lock().drain(..).collect::<Vec<_>>(),
+        [
+            "path 9",
+            r#"post 9 {"opened":"shout","path":"notes/a.shout"}"#,
+        ]
+    );
+    extension
+        .webview_message(9, "shout".into(), r#"{"ready":true}"#.into())
+        .await
+        .unwrap();
+    assert_eq!(
+        calls.lock().drain(..).collect::<Vec<_>>(),
+        ["text 9", r#"post 9 {"text":"quiet words"}"#]
+    );
+    extension
+        .webview_message(9, "shout".into(), r#""louder""#.into())
+        .await
+        .unwrap();
+    assert_eq!(
+        calls.lock().drain(..).collect::<Vec<_>>(),
+        ["edit 9 None LOUDER"]
+    );
+    extension.document_changed(9, "shout".into()).await.unwrap();
+    assert_eq!(
+        calls.lock().drain(..).collect::<Vec<_>>(),
+        ["text 9", r#"post 9 {"text":"quiet words"}"#]
+    );
 
     let error = extension
         .run_command("fail".into(), "null".into())
@@ -4491,6 +4571,7 @@ impl Extension for FakeExtension {
             language_model_providers: BTreeMap::default(),
             commands: BTreeMap::default(),
             webview_panels: BTreeMap::default(),
+            custom_editors: BTreeMap::default(),
         })
     }
 

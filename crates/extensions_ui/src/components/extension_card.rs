@@ -449,6 +449,7 @@ impl Component for ExtensionCard {
                 language_model_providers: Default::default(),
                 commands: Default::default(),
                 webview_panels: Default::default(),
+                custom_editors: Default::default(),
             })
         }
 

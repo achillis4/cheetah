@@ -1,4 +1,4 @@
-//! Cheetah's own extension API: commands and web views. Turn on the `cheetah` feature, implement
+//! Cheetah's own extension API: commands, web views and custom editors. Turn on the `cheetah` feature, implement
 //! [`CheetahExtension`] next to [`Extension`], and register the type with
 //! [`register_cheetah_extension!`](crate::register_cheetah_extension) instead of
 //! [`register_extension!`](crate::register_extension).
@@ -39,6 +39,15 @@ pub trait CheetahExtension: Extension {
 
     /// A web view was closed.
     fn webview_closed(&mut self, _webview: Webview, _id: &str) {}
+
+    /// Cheetah opened one of the manifest's `custom_editors` for a file. `view_type` is its key
+    /// in the manifest, and is also the `id` its page's messages come with. Read and change the
+    /// file through [`Webview::document`].
+    fn custom_editor_opened(&mut self, _webview: Webview, _view_type: &str) {}
+
+    /// A custom editor's file changed, by an edit from any source, including this extension's
+    /// own, or by reloading from disk.
+    fn document_changed(&mut self, _webview: Webview, _view_type: &str) {}
 }
 
 /// An open web view.
@@ -64,6 +73,46 @@ impl Webview {
     /// Closes the web view.
     pub fn close(&self) {
         wit::cheetah::extension::webview::close(self.0)
+    }
+
+    /// The file this web view shows, when it is a custom editor.
+    pub fn document(&self) -> Document {
+        Document(self.0)
+    }
+}
+
+/// The file a custom editor shows. Text files are changed through Cheetah's buffer, so the tab
+/// shows unsaved changes, and saving and undo work as in the text editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Document(u32);
+
+impl Document {
+    /// The file's path, relative to its project folder.
+    pub fn path(&self) -> Result<String, String> {
+        wit::cheetah::extension::document::path(self.0)
+    }
+
+    /// The file's text, with its unsaved changes.
+    pub fn text(&self) -> Result<String, String> {
+        wit::cheetah::extension::document::text(self.0)
+    }
+
+    /// Replaces the bytes in `range` of the text with `text`. The range must fall on character
+    /// boundaries.
+    pub fn edit(&self, range: std::ops::Range<usize>, text: &str) -> Result<(), String> {
+        let start = u32::try_from(range.start).map_err(|error| error.to_string())?;
+        let end = u32::try_from(range.end).map_err(|error| error.to_string())?;
+        wit::cheetah::extension::document::edit(self.0, start, end, text)
+    }
+
+    /// Replaces the whole text.
+    pub fn replace(&self, text: &str) -> Result<(), String> {
+        wit::cheetah::extension::document::replace(self.0, text)
+    }
+
+    /// The file's bytes, for custom editors declared with `binary = true`.
+    pub fn bytes(&self) -> Result<Vec<u8>, String> {
+        wit::cheetah::extension::document::bytes(self.0)
     }
 }
 
@@ -120,6 +169,18 @@ impl wit::Guest for Component {
     fn webview_closed(webview: u32, id: String) {
         if let Some(extension) = extension() {
             extension.webview_closed(Webview(webview), &id);
+        }
+    }
+
+    fn custom_editor_opened(webview: u32, view_type: String) {
+        if let Some(extension) = extension() {
+            extension.custom_editor_opened(Webview(webview), &view_type);
+        }
+    }
+
+    fn document_changed(webview: u32, view_type: String) {
+        if let Some(extension) = extension() {
+            extension.document_changed(Webview(webview), &view_type);
         }
     }
 }

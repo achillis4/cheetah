@@ -27,7 +27,7 @@ wasmtime::component::bindgen!({
     world: "cheetah",
 });
 
-use self::cheetah::extension::webview;
+use self::cheetah::extension::{document, webview};
 
 /// Zed's newest API and Cheetah's, for extensions built with both.
 fn linker(executor: &BackgroundExecutor) -> &'static Linker<WasmState> {
@@ -107,6 +107,58 @@ impl webview::Host for WasmState {
         })
         .await
         .map(|_| ())
+    }
+}
+
+impl document::Host for WasmState {
+    async fn path(&mut self, webview: u32) -> wasmtime::Result<Result<String, String>> {
+        self.on_ui(move |proxy, extension_id, cx| proxy.document_path(extension_id, webview, cx))
+            .await
+    }
+
+    async fn text(&mut self, webview: u32) -> wasmtime::Result<Result<String, String>> {
+        self.on_ui(move |proxy, extension_id, cx| proxy.document_text(extension_id, webview, cx))
+            .await
+    }
+
+    async fn edit(
+        &mut self,
+        webview: u32,
+        start: u32,
+        end: u32,
+        text: String,
+    ) -> wasmtime::Result<Result<(), String>> {
+        let range = Some(start as usize..end as usize);
+        self.on_ui(move |proxy, extension_id, cx| {
+            proxy.edit_document(extension_id, webview, range, text, cx)
+        })
+        .await
+    }
+
+    async fn replace(
+        &mut self,
+        webview: u32,
+        text: String,
+    ) -> wasmtime::Result<Result<(), String>> {
+        self.on_ui(move |proxy, extension_id, cx| {
+            proxy.edit_document(extension_id, webview, None, text, cx)
+        })
+        .await
+    }
+
+    async fn bytes(&mut self, webview: u32) -> wasmtime::Result<Result<Vec<u8>, String>> {
+        let proxy = self.host.proxy.clone();
+        let extension_id = self.manifest.id.clone();
+        let result: futures::future::BoxFuture<'static, Result<Vec<u8>>> = self
+            .on_main_thread(move |cx| {
+                async move {
+                    let task = cx.update(|cx| proxy.document_bytes(extension_id, webview, cx));
+                    task.await
+                }
+                .boxed_local()
+            })
+            .boxed();
+        Ok(result.await.map_err(|error| format!("{error:#}")))
     }
 }
 
