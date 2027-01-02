@@ -5521,6 +5521,7 @@ mod tests {
                 "cli",
                 "command_palette",
                 "console",
+                "csv",
                 "debug_panel",
                 "debugger",
                 "dev",

@@ -286,6 +286,7 @@ pub(crate) fn translated_setting_value(label: &str) -> Option<SharedString> {
         "QuitApp" => tc!("setting value", "Quit App"),
         "Read Only" => tc!("setting value", "Read Only"),
         "Replace" => tc!("setting value", "Replace"),
+        "Replace in Existing Window" => tc!("setting value", "Replace in Existing Window"),
         "ReplaceSubsequence" => tc!("setting value", "Replace Subsequence"),
         "ReplaceSuffix" => tc!("setting value", "Replace Suffix"),
         "Right" => tc!("setting value", "Right"),
