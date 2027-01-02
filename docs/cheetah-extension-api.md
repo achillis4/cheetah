@@ -77,7 +77,10 @@ zed_extension_api = { git = "https://github.com/achillis4/cheetah", features = [
 
 Files in the extension's `webview` folder. Load them by relative address.
 
-- Inline `<script>` is refused: put scripts in files.
+- Inline `<script>` and `onclick=` handlers are refused, with or without a nonce: put scripts
+  in files.
+- WebAssembly runs, and `blob:` addresses work for images, audio, video and workers. `eval`
+  and `new Function` are refused.
 - `acquireCheetahApi()` (also named `acquireVsCodeApi`) gives `postMessage`, `getState`,
   `setState` and `asWebviewUri(path)` for a file of the project. The extension's messages
   arrive as `message` events on `window`.

@@ -93,7 +93,9 @@ impl WebviewOptions {
 
     /// The policy sent with every file: the web view's own files, data URLs for images and
     /// fonts, inline styles, and the allowed origins. Scripts from the embedded files, and from
-    /// the folder and the allowed origins only when enabled.
+    /// the folder and the allowed origins only when enabled. Enabled scripts may also compile
+    /// WebAssembly and use `blob:` addresses for images, media and workers: those hold only
+    /// what the page's own scripts made, so injected markup gains nothing from them.
     pub fn content_security_policy(&self) -> String {
         let origins = self
             .allowed_origins
@@ -104,8 +106,13 @@ impl WebviewOptions {
         if !self.embedded_files.is_empty() {
             scripts.push(self.url(EMBEDDED_PREFIX));
         }
+        let mut blob = "";
+        let mut workers = String::new();
         if self.enable_scripts {
-            scripts.push(format!("'self'{origins}"));
+            // Not 'unsafe-eval', which would let strings run as JavaScript too.
+            scripts.push(format!("'self' 'wasm-unsafe-eval'{origins}"));
+            blob = " blob:";
+            workers = format!("; worker-src 'self' blob:{origins}");
         }
         let scripts = if scripts.is_empty() {
             "'none'".to_string()
@@ -113,9 +120,10 @@ impl WebviewOptions {
             scripts.join(" ")
         };
         format!(
-            "default-src 'none'; img-src 'self' data:{origins}; media-src 'self'{origins}; \
+            "default-src 'none'; img-src 'self' data:{blob}{origins}; \
+             media-src 'self'{blob}{origins}; \
              font-src 'self' data:{origins}; style-src 'self' 'unsafe-inline'{origins}; \
-             script-src {scripts}; connect-src 'self'{origins}; frame-src 'self'"
+             script-src {scripts}; connect-src 'self'{origins}; frame-src 'self'{workers}"
         )
     }
 
@@ -508,7 +516,13 @@ mod tests {
         options.enable_scripts = true;
         options.allowed_origins = vec!["https://cdn.example.com/".into()];
         let policy = options.content_security_policy();
-        assert!(policy.contains("script-src 'self' https://cdn.example.com;"));
+        assert!(policy.contains("script-src 'self' 'wasm-unsafe-eval' https://cdn.example.com;"));
+        assert!(policy.contains("img-src 'self' data: blob: https://cdn.example.com;"));
+        assert!(policy.contains("worker-src 'self' blob: https://cdn.example.com"));
+        assert!(!policy.contains("'unsafe-eval'"));
+        options.enable_scripts = false;
+        let policy = options.content_security_policy();
+        assert!(!policy.contains("blob:") && !policy.contains("wasm"));
         assert!(policy.contains("connect-src 'self' https://cdn.example.com;"));
         assert!(policy.starts_with("default-src 'none';"));
     }
