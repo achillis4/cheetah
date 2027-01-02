@@ -72,6 +72,12 @@ impl Settings for ExtensionSettings {
                     settings::ExtensionCapabilityContent::WebviewProjectFiles => {
                         ExtensionCapability::WebviewProjectFiles
                     }
+                    settings::ExtensionCapabilityContent::EditorAccess => {
+                        ExtensionCapability::EditorAccess
+                    }
+                    settings::ExtensionCapabilityContent::ProjectRead => {
+                        ExtensionCapability::ProjectRead
+                    }
                 })
                 .collect(),
         }

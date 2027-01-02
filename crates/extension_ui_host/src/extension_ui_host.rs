@@ -4,8 +4,10 @@
 mod custom_editors;
 mod panels;
 mod reopen_with;
+mod window_api;
 
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -15,7 +17,8 @@ use browser::{BrowserView, BrowserViewEvent, WebviewOptions};
 use collections::HashMap;
 use command_palette_hooks::{CommandPaletteExtraCommands, ExtraCommand};
 use extension::{
-    Extension, ExtensionHostProxy, ExtensionManifest, ExtensionUiProxy, WebviewRequest,
+    Extension, ExtensionHostProxy, ExtensionManifest, ExtensionUiProxy, UiRequest, UiResponse,
+    WebviewRequest,
 };
 use extension_host::ExtensionSettings;
 use futures::{FutureExt as _, future::BoxFuture};
@@ -84,6 +87,10 @@ pub fn init(cx: &mut App) {
         });
         if let Some(window) = window {
             panels::add_panels(workspace, window, cx);
+            let status_items = cx.new(window_api::ExtensionStatusItems::new);
+            workspace.status_bar().update(cx, |status_bar, cx| {
+                status_bar.add_right_item(status_items, window, cx)
+            });
         }
     })
     .detach();
@@ -208,6 +215,8 @@ struct ExtensionUi {
     custom_editors: Vec<Arc<custom_editors::CustomEditorDeclaration>>,
     webviews: HashMap<u32, OpenWebview>,
     next_webview: u32,
+    /// By extension and the item's id.
+    status_items: BTreeMap<(Arc<str>, String), window_api::ExtensionStatusItem>,
 }
 
 impl Global for ExtensionUi {}
@@ -407,6 +416,15 @@ fn register(manifest: Arc<ExtensionManifest>, calls: Arc<dyn ExtensionCalls>, cx
 struct UiProxy;
 
 impl ExtensionUiProxy for UiProxy {
+    fn ui_request(
+        &self,
+        extension_id: Arc<str>,
+        request: UiRequest,
+        cx: &mut App,
+    ) -> Task<Result<UiResponse>> {
+        window_api::handle(extension_id, request, cx)
+    }
+
     fn register_extension_ui(&self, extension: Arc<dyn Extension>, cx: &mut App) {
         register(extension.manifest(), Arc::new(extension), cx);
     }
@@ -415,6 +433,8 @@ impl ExtensionUiProxy for UiProxy {
         CommandPaletteExtraCommands::remove(&palette_owner(&extension_id), cx);
         let ui = cx.global_mut::<ExtensionUi>();
         ui.extensions.remove(&extension_id);
+        ui.status_items
+            .retain(|(extension, _), _| *extension != extension_id);
         // Panels drop their pages when their declarations go.
         ui.panels.retain(|panel| panel.extension != extension_id);
         ui.custom_editors
@@ -1437,6 +1457,170 @@ mod tests {
         assert!(
             cx.update(|_, cx| CommandPaletteExtraCommands::commands(cx))
                 .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_window_editor_and_workspace_api(cx: &mut TestAppContext) {
+        let (_engine_log, extension_log, workspace, mut cx) = setup(cx).await;
+        let cx = &mut cx;
+        let manifest: ExtensionManifest = toml::from_str(
+            r#"
+            id = "test"
+            name = "Test"
+            version = "0.1.0"
+            schema_version = 1
+
+            [commands.choose]
+            title = "Choose"
+
+            [[capabilities]]
+            kind = "editor:access"
+
+            [[capabilities]]
+            kind = "project:read"
+            "#,
+        )
+        .unwrap();
+        cx.update(|_, cx| {
+            register(
+                Arc::new(manifest),
+                Arc::new(FakeCalls(extension_log.clone())),
+                cx,
+            )
+        });
+        let request = |request: UiRequest, cx: &mut VisualTestContext| {
+            cx.cx
+                .update(|cx| UiProxy.ui_request("test".into(), request, cx))
+        };
+
+        // Nothing is read without the user's grant.
+        let error = request(UiRequest::ProjectFolders, cx).await.unwrap_err();
+        assert!(error.to_string().contains("project:read"), "{error}");
+        cx.update(|_, cx| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |content| {
+                    content.extension.granted_extension_capabilities = Some(vec![
+                        settings::ExtensionCapabilityContent::EditorAccess,
+                        settings::ExtensionCapabilityContent::ProjectRead,
+                    ]);
+                });
+            });
+        });
+
+        let worktree_id = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .project()
+                .read(cx)
+                .worktrees(cx)
+                .next()
+                .unwrap()
+                .read(cx)
+                .id()
+        });
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(
+                    (worktree_id, rel_path("notes/a.shout")),
+                    None,
+                    true,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        request(
+            UiRequest::SetStatusItem {
+                id: "pick".into(),
+                text: "Pick".into(),
+                tooltip: None,
+                command: Some("choose".into()),
+            },
+            cx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cx.update(|_, cx| cx.global::<ExtensionUi>().status_items.len()),
+            1
+        );
+
+        let choice = request(
+            UiRequest::QuickPick {
+                items: vec!["one".into(), "two".into()],
+                placeholder: "Which".into(),
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        cx.dispatch_action(menu::SelectNext);
+        cx.dispatch_action(menu::Confirm);
+        assert_eq!(choice.await.unwrap(), UiResponse::Choice(Some(1)));
+
+        request(
+            UiRequest::Insert {
+                text: "two ".into(),
+            },
+            cx,
+        )
+        .await
+        .unwrap();
+        let text = request(UiRequest::EditorText, cx).await.unwrap();
+        assert_eq!(text, UiResponse::Text(Some("two quiet words".into())));
+        assert_eq!(
+            request(UiRequest::ActivePath, cx).await.unwrap(),
+            UiResponse::Text(Some("notes/a.shout".into()))
+        );
+        assert_eq!(
+            request(
+                UiRequest::ReadProjectFile {
+                    path: "notes/a.shout".into()
+                },
+                cx
+            )
+            .await
+            .unwrap(),
+            UiResponse::Text(Some("quiet words".into()))
+        );
+        let error = request(
+            UiRequest::ReadProjectFile {
+                path: "../secret".into(),
+            },
+            cx,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("inside the project"), "{error}");
+
+        let dismissed = request(
+            UiRequest::InputBox {
+                prompt: "Name".into(),
+                value: "a".into(),
+            },
+            cx,
+        );
+        cx.run_until_parked();
+        cx.dispatch_action(menu::Cancel);
+        assert_eq!(dismissed.await.unwrap(), UiResponse::Text(None));
+
+        request(
+            UiRequest::Message {
+                level: extension::MessageLevel::Information,
+                message: "done".into(),
+                actions: Vec::new(),
+            },
+            cx,
+        )
+        .await
+        .unwrap();
+
+        cx.update(|_, cx| UiProxy.unregister_extension_ui("test".into(), cx));
+        assert_eq!(
+            cx.update(|_, cx| cx.global::<ExtensionUi>().status_items.len()),
+            0
         );
     }
 }

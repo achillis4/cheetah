@@ -1454,6 +1454,15 @@ struct RecordingUiProxy {
 }
 
 impl extension::ExtensionUiProxy for RecordingUiProxy {
+    fn ui_request(
+        &self,
+        _: Arc<str>,
+        _: extension::UiRequest,
+        _: &mut gpui::App,
+    ) -> gpui::Task<anyhow::Result<extension::UiResponse>> {
+        gpui::Task::ready(Ok(extension::UiResponse::Done))
+    }
+
     fn register_extension_ui(&self, extension: Arc<dyn Extension>, _: &mut gpui::App) {
         self.calls
             .lock()

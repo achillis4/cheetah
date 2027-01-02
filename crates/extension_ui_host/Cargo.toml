@@ -25,6 +25,7 @@ futures.workspace = true
 globset.workspace = true
 gpui.workspace = true
 i18n.workspace = true
+menu.workspace = true
 language.workspace = true
 log.workspace = true
 picker.workspace = true

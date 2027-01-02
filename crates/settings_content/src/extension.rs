@@ -73,4 +73,10 @@ pub enum ExtensionCapabilityContent {
     /// project, when the extension asks for it too.
     #[serde(rename = "webview:project-files")]
     WebviewProjectFiles,
+    /// Extensions that ask for it may read and change the focused editor, and open files.
+    #[serde(rename = "editor:access")]
+    EditorAccess,
+    /// Extensions that ask for it may read the open project's files.
+    #[serde(rename = "project:read")]
+    ProjectRead,
 }

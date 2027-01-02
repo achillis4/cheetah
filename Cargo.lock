@@ -3931,6 +3931,7 @@ dependencies = [
  "i18n",
  "language",
  "log",
+ "menu",
  "parking_lot",
  "picker",
  "project",

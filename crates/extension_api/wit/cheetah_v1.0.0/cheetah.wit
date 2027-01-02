@@ -64,10 +64,72 @@ interface document {
     bytes: func(webview: u32) -> result<list<u8>, string>;
 }
 
+/// Status bar items, pickers and messages. Since 1.1.0.
+interface window {
+    enum message-level {
+        information,
+        warning,
+        error,
+    }
+
+    record status-item {
+        /// A name of the extension's choosing; setting the same id again replaces the item.
+        id: string,
+        text: string,
+        tooltip: option<string>,
+        /// A command from the manifest's `[commands]`, run when the item is clicked.
+        command: option<string>,
+    }
+
+    set-status-item: func(item: status-item) -> result<_, string>;
+
+    remove-status-item: func(id: string) -> result<_, string>;
+
+    /// Lets the user choose one of `items`, returning its index, or `none` if they dismiss it.
+    show-quick-pick: func(items: list<string>, placeholder: string) -> result<option<u32>, string>;
+
+    /// Asks for a line of text, starting with `value`; `none` if the user dismisses it.
+    show-input-box: func(prompt: string, value: string) -> result<option<string>, string>;
+
+    /// Shows a message. With `actions` it waits for the user and returns the chosen one's
+    /// index, or `none` if they dismiss it; without, it returns `none` at once.
+    show-message: func(level: message-level, message: string, actions: list<string>) -> result<option<u32>, string>;
+}
+
+/// The editor that has the focus. Needs the `editor:access` capability. Since 1.1.0.
+interface editor {
+    /// The active file's path, relative to its project folder.
+    active-path: func() -> result<option<string>, string>;
+
+    /// The active editor's text, with its unsaved changes.
+    text: func() -> result<string, string>;
+
+    /// The selected text, one string for each cursor.
+    selections: func() -> result<list<string>, string>;
+
+    /// Replaces the selections with `text`, or inserts it at the cursors.
+    insert: func(text: string) -> result<_, string>;
+
+    /// Opens a file of the project and puts the cursor at a line and column, counted from 1.
+    open: func(path: string, line: u32, column: u32) -> result<_, string>;
+}
+
+/// The open project's files. Needs the `project:read` capability. Since 1.1.0.
+interface workspace {
+    /// The absolute paths of the project's folders.
+    folders: func() -> result<list<string>, string>;
+
+    /// The text of a file, by its path relative to the first folder.
+    read-file: func(path: string) -> result<string, string>;
+}
+
 /// What an extension adds to Cheetah beyond Zed's extension API.
 world cheetah {
     import webview;
     import document;
+    import window;
+    import editor;
+    import workspace;
 
     /// Runs one of the commands the manifest declares, with arguments as JSON (`null` when it
     /// was run from the command palette).

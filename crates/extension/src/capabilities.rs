@@ -24,4 +24,10 @@ pub enum ExtensionCapability {
     /// Lets web view pages load images, media, fonts and data files of the open project.
     #[serde(rename = "webview:project-files")]
     WebviewProjectFiles,
+    /// Lets the extension read and change the focused editor, and open files.
+    #[serde(rename = "editor:access")]
+    EditorAccess,
+    /// Lets the extension read the open project's files.
+    #[serde(rename = "project:read")]
+    ProjectRead,
 }

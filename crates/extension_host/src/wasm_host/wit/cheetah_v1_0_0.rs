@@ -3,7 +3,7 @@
 use super::since_v0_8_0;
 use crate::wasm_host::WasmState;
 use anyhow::{Context as _, Result};
-use extension::{ExtensionUiProxy as _, WebviewRequest};
+use extension::{ExtensionUiProxy as _, UiRequest, UiResponse, WebviewRequest};
 use futures::FutureExt as _;
 use gpui::BackgroundExecutor;
 use semver::Version;
@@ -14,7 +14,7 @@ use wasmtime::{
 };
 
 pub const MIN_VERSION: Version = Version::new(1, 0, 0);
-pub const MAX_VERSION: Version = Version::new(1, 0, 0);
+pub const MAX_VERSION: Version = Version::new(1, 1, 0);
 
 wasmtime::component::bindgen!({
     imports: {
@@ -27,7 +27,7 @@ wasmtime::component::bindgen!({
     world: "cheetah",
 });
 
-use self::cheetah::extension::{document, webview};
+use self::cheetah::extension::{document, editor, webview, window, workspace};
 
 /// Zed's newest API and Cheetah's, for extensions built with both.
 fn linker(executor: &BackgroundExecutor) -> &'static Linker<WasmState> {
@@ -59,6 +59,156 @@ pub async fn instantiate(
         .map_err(anyhow::Error::from)
         .context("the extension lacks Cheetah's exports")?;
     Ok((extension, cheetah))
+}
+
+impl WasmState {
+    /// Passes a window, editor or workspace call to the user interface. The answer is awaited
+    /// off the main thread's queue, which a picker waiting for the user would otherwise block.
+    async fn ui_request(&mut self, request: UiRequest) -> wasmtime::Result<Result<UiResponse, String>> {
+        let task = self
+            .on_ui(move |proxy, extension_id, cx| Ok(proxy.ui_request(extension_id, request, cx)))
+            .await?;
+        Ok(match task {
+            Ok(task) => task.await.map_err(|error| format!("{error:#}")),
+            Err(error) => Err(error),
+        })
+    }
+
+    async fn ui_done(&mut self, request: UiRequest) -> wasmtime::Result<Result<(), String>> {
+        Ok(self.ui_request(request).await?.map(|_| ()))
+    }
+
+    async fn ui_choice(&mut self, request: UiRequest) -> wasmtime::Result<Result<Option<u32>, String>> {
+        Ok(self
+            .ui_request(request)
+            .await?
+            .map(|response| match response {
+                UiResponse::Choice(choice) => choice,
+                _ => None,
+            }))
+    }
+
+    async fn ui_text(
+        &mut self,
+        request: UiRequest,
+    ) -> wasmtime::Result<Result<Option<String>, String>> {
+        Ok(self
+            .ui_request(request)
+            .await?
+            .map(|response| match response {
+                UiResponse::Text(text) => text,
+                _ => None,
+            }))
+    }
+
+    async fn ui_texts(&mut self, request: UiRequest) -> wasmtime::Result<Result<Vec<String>, String>> {
+        Ok(self
+            .ui_request(request)
+            .await?
+            .map(|response| match response {
+                UiResponse::Texts(texts) => texts,
+                _ => Vec::new(),
+            }))
+    }
+}
+
+impl window::Host for WasmState {
+    async fn set_status_item(
+        &mut self,
+        item: window::StatusItem,
+    ) -> wasmtime::Result<Result<(), String>> {
+        self.ui_done(UiRequest::SetStatusItem {
+            id: item.id,
+            text: item.text,
+            tooltip: item.tooltip,
+            command: item.command,
+        })
+        .await
+    }
+
+    async fn remove_status_item(&mut self, id: String) -> wasmtime::Result<Result<(), String>> {
+        self.ui_done(UiRequest::RemoveStatusItem { id }).await
+    }
+
+    async fn show_quick_pick(
+        &mut self,
+        items: Vec<String>,
+        placeholder: String,
+    ) -> wasmtime::Result<Result<Option<u32>, String>> {
+        self.ui_choice(UiRequest::QuickPick { items, placeholder })
+            .await
+    }
+
+    async fn show_input_box(
+        &mut self,
+        prompt: String,
+        value: String,
+    ) -> wasmtime::Result<Result<Option<String>, String>> {
+        self.ui_text(UiRequest::InputBox { prompt, value }).await
+    }
+
+    async fn show_message(
+        &mut self,
+        level: window::MessageLevel,
+        message: String,
+        actions: Vec<String>,
+    ) -> wasmtime::Result<Result<Option<u32>, String>> {
+        let level = match level {
+            window::MessageLevel::Information => extension::MessageLevel::Information,
+            window::MessageLevel::Warning => extension::MessageLevel::Warning,
+            window::MessageLevel::Error => extension::MessageLevel::Error,
+        };
+        self.ui_choice(UiRequest::Message {
+            level,
+            message,
+            actions,
+        })
+        .await
+    }
+}
+
+impl editor::Host for WasmState {
+    async fn active_path(&mut self) -> wasmtime::Result<Result<Option<String>, String>> {
+        self.ui_text(UiRequest::ActivePath).await
+    }
+
+    async fn text(&mut self) -> wasmtime::Result<Result<String, String>> {
+        Ok(self
+            .ui_text(UiRequest::EditorText)
+            .await?
+            .map(Option::unwrap_or_default))
+    }
+
+    async fn selections(&mut self) -> wasmtime::Result<Result<Vec<String>, String>> {
+        self.ui_texts(UiRequest::Selections).await
+    }
+
+    async fn insert(&mut self, text: String) -> wasmtime::Result<Result<(), String>> {
+        self.ui_done(UiRequest::Insert { text }).await
+    }
+
+    async fn open(
+        &mut self,
+        path: String,
+        line: u32,
+        column: u32,
+    ) -> wasmtime::Result<Result<(), String>> {
+        self.ui_done(UiRequest::OpenFile { path, line, column })
+            .await
+    }
+}
+
+impl workspace::Host for WasmState {
+    async fn folders(&mut self) -> wasmtime::Result<Result<Vec<String>, String>> {
+        self.ui_texts(UiRequest::ProjectFolders).await
+    }
+
+    async fn read_file(&mut self, path: String) -> wasmtime::Result<Result<String, String>> {
+        Ok(self
+            .ui_text(UiRequest::ReadProjectFile { path })
+            .await?
+            .map(Option::unwrap_or_default))
+    }
 }
 
 impl webview::Host for WasmState {

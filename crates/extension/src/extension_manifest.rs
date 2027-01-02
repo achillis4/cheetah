@@ -213,6 +213,15 @@ impl ExtensionManifest {
         self.capabilities.contains(&capability) && granted.contains(&capability)
     }
 
+    /// Whether the manifest asks for a capability without parameters and `granted` allows it.
+    pub fn has_granted(
+        &self,
+        capability: &ExtensionCapability,
+        granted: &[ExtensionCapability],
+    ) -> bool {
+        self.capabilities.contains(capability) && granted.contains(capability)
+    }
+
     pub fn allow_remote_load(&self) -> bool {
         self.remote_load().is_some()
     }

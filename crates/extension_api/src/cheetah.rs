@@ -8,12 +8,19 @@
 use crate::Extension;
 use serde_json::Value;
 
+/// The editor that has the focus. Needs the `editor:access` capability in the manifest.
+pub use wit::cheetah::extension::editor;
 pub use wit::cheetah::extension::webview::{Location, WebviewOptions};
+/// Status bar items, pickers and messages.
+pub use wit::cheetah::extension::window;
+pub use wit::cheetah::extension::window::{MessageLevel, StatusItem};
+/// The open project's files. Needs the `project:read` capability in the manifest.
+pub use wit::cheetah::extension::workspace;
 
 #[cfg(target_arch = "wasm32")]
 #[unsafe(link_section = "cheetah:api-version")]
 #[doc(hidden)]
-pub static CHEETAH_API_VERSION: [u8; 6] = [0, 1, 0, 0, 0, 0];
+pub static CHEETAH_API_VERSION: [u8; 6] = [0, 1, 0, 1, 0, 0];
 
 mod wit {
     wit_bindgen::generate!({

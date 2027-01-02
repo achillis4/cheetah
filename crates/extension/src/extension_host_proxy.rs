@@ -460,6 +460,63 @@ pub struct WebviewRequest {
     pub retain_when_hidden: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum MessageLevel {
+    Information,
+    Warning,
+    Error,
+}
+
+/// A call of the extension API that the user interface answers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiRequest {
+    SetStatusItem {
+        id: String,
+        text: String,
+        tooltip: Option<String>,
+        command: Option<String>,
+    },
+    RemoveStatusItem {
+        id: String,
+    },
+    QuickPick {
+        items: Vec<String>,
+        placeholder: String,
+    },
+    InputBox {
+        prompt: String,
+        value: String,
+    },
+    Message {
+        level: MessageLevel,
+        message: String,
+        actions: Vec<String>,
+    },
+    ActivePath,
+    EditorText,
+    Selections,
+    Insert {
+        text: String,
+    },
+    OpenFile {
+        path: String,
+        line: u32,
+        column: u32,
+    },
+    ProjectFolders,
+    ReadProjectFile {
+        path: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiResponse {
+    Done,
+    Choice(Option<u32>),
+    Text(Option<String>),
+    Texts(Vec<String>),
+}
+
 /// What extensions ask of Cheetah's UI through Cheetah's API: commands, web view panels and
 /// web views.
 pub trait ExtensionUiProxy: Send + Sync + 'static {
@@ -518,6 +575,14 @@ pub trait ExtensionUiProxy: Send + Sync + 'static {
         webview: u32,
         cx: &mut App,
     ) -> Task<Result<Vec<u8>>>;
+
+    /// Does what one of the window, editor or workspace functions of the extension API asks.
+    fn ui_request(
+        &self,
+        extension_id: Arc<str>,
+        request: UiRequest,
+        cx: &mut App,
+    ) -> Task<Result<UiResponse>>;
 }
 
 impl ExtensionUiProxy for ExtensionHostProxy {
@@ -533,6 +598,18 @@ impl ExtensionUiProxy for ExtensionHostProxy {
             return;
         };
         proxy.unregister_extension_ui(extension_id, cx)
+    }
+
+    fn ui_request(
+        &self,
+        extension_id: Arc<str>,
+        request: UiRequest,
+        cx: &mut App,
+    ) -> Task<Result<UiResponse>> {
+        let Some(proxy) = self.ui_proxy.read().clone() else {
+            return Task::ready(Err(anyhow::anyhow!("there is no user interface")));
+        };
+        proxy.ui_request(extension_id, request, cx)
     }
 
     fn open_webview(
