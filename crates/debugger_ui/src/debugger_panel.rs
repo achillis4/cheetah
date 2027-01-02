@@ -11,7 +11,7 @@ use crate::{
     persistence, spawn_task_or_modal,
 };
 use anyhow::{Context as _, Result, anyhow};
-use collections::IndexMap;
+use collections::{HashMap, IndexMap};
 use dap::adapters::DebugAdapterName;
 use dap::{DapRegistry, StartDebuggingRequestArguments};
 use dap::{client::SessionId, debugger_settings::DebuggerSettings};
@@ -26,13 +26,13 @@ use i18n::{n, t};
 use itertools::Itertools as _;
 use language::Buffer;
 use project::debugger::session::{
-    OutputToken, Session, SessionEvent, SessionQuirks, SessionState, SessionStateEvent,
+    OutputToken, Session, SessionQuirks, SessionState, SessionStateEvent,
 };
 use project::{DebugScenarioContext, Fs, ProjectPath, TaskSourceKind, WorktreeId};
 use project::{Project, debugger::session::ThreadStatus};
 use rpc::proto::{self};
 use settings::Settings;
-use std::sync::Arc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 use task::{DebugScenario, SharedTaskContext};
 
 use ui::{
@@ -53,7 +53,14 @@ use wu_actions::debug_panel::ToggleFocus;
 
 const DEBUG_PANEL_KEY: &str = "DebugPanel";
 
+/// A `serverReadyAction`, shared by a session and its child sessions so the page opens once.
+struct ServerReady {
+    action: task::ServerReadyAction,
+    opened: Cell<bool>,
+}
+
 pub struct DebugPanel {
+    server_ready: HashMap<SessionId, Rc<ServerReady>>,
     active_session: Option<Entity<DebugSession>>,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
@@ -97,6 +104,7 @@ impl DebugPanel {
 
             Self {
                 sessions_with_children: Default::default(),
+                server_ready: Default::default(),
                 active_session: None,
                 focus_handle,
                 breakpoint_list: BreakpointList::new(
@@ -225,34 +233,29 @@ impl DebugPanel {
         .detach_and_notify_err(workspace, window, cx);
     }
 
+    /// Opens the page of a `serverReadyAction` when `session`'s output says the server is ready.
     fn watch_server_ready(
         &mut self,
         session: &Entity<Session>,
-        scenario: &DebugScenario,
+        server_ready: Rc<ServerReady>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let action = match task::ServerReadyAction::from_config(&scenario.config) {
-            Ok(Some(action)) => action,
-            Ok(None) => return,
-            Err(error) => {
-                log::warn!("{}: {error:#}", scenario.label);
-                return;
-            }
-        };
+        // Child sessions, which the JavaScript adapter prints the output from, watch too.
+        self.server_ready
+            .insert(session.read(cx).session_id(), server_ready.clone());
         let mut seen = OutputToken(0);
-        let mut opened = false;
-        cx.subscribe_in(session, window, move |_, session, event, window, cx| {
-            if opened || !matches!(event, SessionEvent::ConsoleOutput) {
+        cx.observe_in(session, window, move |_, session, window, cx| {
+            if server_ready.opened.get() || !session.read(cx).has_new_output(seen) {
                 return;
             }
             let (output, token) = session.read(cx).output(seen);
             let url = output
                 .flat_map(|event| event.output.lines())
-                .find_map(|line| action.url_in(line));
+                .find_map(|line| server_ready.action.url_in(line));
             seen = token;
             if let Some(url) = url {
-                opened = true;
+                server_ready.opened.set(true);
                 // A browser tab of Cheetah's own, whatever `open_links` says about links.
                 match cx.build_action("browser::OpenUrl", Some(serde_json::json!({ "url": url }))) {
                     Ok(open) => window.dispatch_action(open, cx),
@@ -360,7 +363,19 @@ impl DebugPanel {
             return;
         };
 
-        self.watch_server_ready(&session, &scenario, window, cx);
+        match task::ServerReadyAction::from_config(&scenario.config) {
+            Ok(Some(action)) => self.watch_server_ready(
+                &session,
+                Rc::new(ServerReady {
+                    action,
+                    opened: Cell::new(false),
+                }),
+                window,
+                cx,
+            ),
+            Ok(None) => {}
+            Err(error) => log::warn!("{}: {error:#}", scenario.label),
+        }
         self.run_post_debug_task(
             &session,
             &scenario,
@@ -609,6 +624,10 @@ impl DebugPanel {
         };
         let task_context = parent_session.read(cx).task_context().clone();
         binary.request_args = request.clone();
+        let server_ready = self
+            .server_ready
+            .get(&parent_session.read(cx).session_id())
+            .cloned();
         cx.spawn_in(window, async move |this, cx| {
             let (session, task) = dap_store_handle.update(cx, |dap_store, cx| {
                 let session = dap_store.new_session(
@@ -628,6 +647,11 @@ impl DebugPanel {
             // Focus child sessions if the parent has never emitted a stopped event;
             // this improves our JavaScript experience, as it always spawns a "main" session that then spawns subsessions.
             let parent_ever_stopped = parent_session.update(cx, |this, _| this.has_ever_stopped());
+            if let Some(server_ready) = server_ready {
+                this.update_in(cx, |this, window, cx| {
+                    this.watch_server_ready(&session, server_ready, window, cx)
+                })?;
+            }
             Self::register_session(this, session, !parent_ever_stopped, cx).await?;
             task.await
         })
