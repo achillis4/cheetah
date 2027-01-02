@@ -166,7 +166,7 @@ impl ActivityBarEntry {
             }
             ActivityBarEntry::Action(entry) => (
                 (entry.action)(),
-                i18n::translate(entry.tooltip).into(),
+                i18n::translate(entry.tooltip),
                 false,
                 None,
             ),
