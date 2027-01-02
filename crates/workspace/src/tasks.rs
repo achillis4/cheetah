@@ -555,6 +555,15 @@ mod tests {
     use std::sync::Arc;
     use task::TaskTemplate;
 
+    /// The status of a process that exited with code 1.
+    fn failed_status() -> ExitStatus {
+        #[cfg(unix)]
+        // A Unix wait status holds the exit code in its second byte.
+        return std::os::unix::process::ExitStatusExt::from_raw(1 << 8);
+        #[cfg(windows)]
+        return std::os::windows::process::ExitStatusExt::from_raw(1);
+    }
+
     /// Records the commands it is asked to run; the command `fail` fails.
     struct RecordingTerminalProvider {
         commands: Arc<Mutex<Vec<String>>>,
@@ -571,8 +580,7 @@ mod tests {
             self.commands.lock().push(command.clone());
             cx.spawn(async move |_| {
                 let status = if command == "fail" {
-                    // The shape of a Unix wait status with exit code 1.
-                    <ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(1 << 8)
+                    failed_status()
                 } else {
                     ExitStatus::default()
                 };

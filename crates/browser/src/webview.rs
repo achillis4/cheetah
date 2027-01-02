@@ -595,6 +595,7 @@ mod tests {
         let project = tempfile::tempdir()?;
         fs::write(project.path().join("a.png"), "png")?;
         fs::write(project.path().join("a.js"), "alert()")?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink(project.path().join("a.js"), project.path().join("link.png"))?;
         let mut options = WebviewOptions {
             owner: "test".into(),
