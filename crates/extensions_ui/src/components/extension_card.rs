@@ -450,6 +450,7 @@ impl Component for ExtensionCard {
                 commands: Default::default(),
                 webview_panels: Default::default(),
                 custom_editors: Default::default(),
+                walkthroughs: Default::default(),
             })
         }
 

@@ -1459,6 +1459,7 @@ impl ExtensionStore {
             }
             if !extension.manifest.commands.is_empty()
                 || !extension.manifest.webview_panels.is_empty()
+                || !extension.manifest.walkthroughs.is_empty()
             {
                 self.proxy.unregister_extension_ui(extension_id.clone(), cx);
             }
@@ -1752,7 +1753,10 @@ impl ExtensionStore {
                             .register_debug_locator(extension.clone(), debug_adapter.clone());
                     }
 
-                    if !manifest.commands.is_empty() || !manifest.webview_panels.is_empty() {
+                    if !manifest.commands.is_empty()
+                        || !manifest.webview_panels.is_empty()
+                        || !manifest.walkthroughs.is_empty()
+                    {
                         this.proxy.register_extension_ui(extension.clone(), cx);
                     }
                 }

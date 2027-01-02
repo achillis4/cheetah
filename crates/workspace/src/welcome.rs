@@ -235,6 +235,38 @@ impl<const COLS: usize> Section<COLS> {
     }
 }
 
+/// The walkthroughs of installed extensions, as titles and the actions that open them.
+#[derive(Default)]
+pub struct WelcomeWalkthroughs(pub Vec<(SharedString, Box<dyn Action>)>);
+
+impl gpui::Global for WelcomeWalkthroughs {}
+
+fn render_walkthrough_links(cx: &App) -> Option<impl IntoElement> {
+    let walkthroughs = cx
+        .try_global::<WelcomeWalkthroughs>()
+        .filter(|walkthroughs| !walkthroughs.0.is_empty())?;
+    let links = walkthroughs
+        .0
+        .iter()
+        .enumerate()
+        .map(|(index, (title, action))| {
+            let action = action.boxed_clone();
+            Button::new(("walkthrough-link", index), title.clone())
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        });
+    Some(
+        v_flex()
+            .gap_1()
+            .items_start()
+            .child(
+                Label::new(t!("Walkthroughs"))
+                    .color(Color::Muted)
+                    .size(LabelSize::XSmall),
+            )
+            .children(links),
+    )
+}
+
 pub struct WelcomePage {
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
@@ -442,6 +474,7 @@ impl Render for WelcomePage {
                     )
                     .child(first_section.render(Default::default(), &self.focus_handle))
                     .child(second_section)
+                    .children(render_walkthrough_links(cx))
                     .when(!self.fallback_to_recent_projects, |this| {
                         this.child(
                             v_flex().gap_4().child(Divider::horizontal()).child(

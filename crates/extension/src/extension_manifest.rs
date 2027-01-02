@@ -128,6 +128,9 @@ pub struct ExtensionManifest {
     /// editor, by view type. Cheetah's API only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_editors: BTreeMap<Arc<str>, CustomEditorManifestEntry>,
+    /// Pages of steps that introduce the extension. Cheetah's API only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub walkthroughs: BTreeMap<Arc<str>, WalkthroughManifestEntry>,
 }
 
 impl ExtensionManifest {
@@ -356,6 +359,35 @@ pub struct CommandManifestEntry {
     pub description: Option<String>,
 }
 
+/// Manifest entry for a walkthrough.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
+pub struct WalkthroughManifestEntry {
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub steps: Vec<WalkthroughStep>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
+pub struct WalkthroughStep {
+    pub title: String,
+    /// Markdown.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// What ticks the step off. Without it, only the user does.
+    #[serde(default)]
+    pub done_when: Option<WalkthroughDoneWhen>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WalkthroughDoneWhen {
+    /// One of the manifest's `[commands]` has run.
+    Command(String),
+    /// The user's settings set this setting, by its path such as `extension.auto_update`.
+    Setting(String),
+}
+
 /// Manifest entry for a panel that shows a page from the extension's `webview` folder.
 #[derive(Clone, PartialEq, Eq, Debug, Deserialize, Serialize)]
 pub struct WebviewPanelManifestEntry {
@@ -490,6 +522,7 @@ fn manifest_from_old_manifest(
         commands: BTreeMap::default(),
         webview_panels: BTreeMap::default(),
         custom_editors: BTreeMap::default(),
+        walkthroughs: Default::default(),
     }
 }
 
@@ -525,6 +558,7 @@ mod tests {
             commands: BTreeMap::default(),
             webview_panels: BTreeMap::default(),
             custom_editors: BTreeMap::default(),
+            walkthroughs: Default::default(),
         }
     }
 

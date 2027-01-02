@@ -4,6 +4,7 @@
 mod custom_editors;
 mod panels;
 mod reopen_with;
+mod walkthroughs;
 mod window_api;
 
 use std::{
@@ -75,6 +76,7 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|_, action: &RunCommand, _, cx| {
             run_command(action.clone(), cx);
         });
+        workspace.register_action(walkthroughs::open);
         workspace.register_action(|workspace, _: &ReopenWith, window, cx| {
             reopen_with::toggle(workspace, window, cx);
         });
@@ -217,6 +219,8 @@ struct ExtensionUi {
     next_webview: u32,
     /// By extension and the item's id.
     status_items: BTreeMap<(Arc<str>, String), window_api::ExtensionStatusItem>,
+    /// Counts the walkthrough steps ticked off or back, so that open pages notice.
+    walkthrough_progress: usize,
 }
 
 impl Global for ExtensionUi {}
@@ -308,10 +312,16 @@ fn run_command(action: RunCommand, cx: &mut gpui::Context<Workspace>) {
     };
     let args = action.args.unwrap_or(serde_json::Value::Null).to_string();
     cx.spawn(async move |workspace, cx| {
-        if let Err(error) = extension.run_command(action.command.into(), args).await {
-            workspace
-                .update(cx, |_, cx| show_error(format!("{name}: {error:#}"), cx))
-                .log_err();
+        let command = action.command.clone();
+        match extension.run_command(action.command.into(), args).await {
+            Ok(()) => {
+                cx.update(|cx| walkthroughs::command_ran(&action.extension, &command, cx));
+            }
+            Err(error) => {
+                workspace
+                    .update(cx, |_, cx| show_error(format!("{name}: {error:#}"), cx))
+                    .log_err();
+            }
         }
     })
     .detach();
@@ -400,6 +410,21 @@ fn register(manifest: Arc<ExtensionManifest>, calls: Arc<dyn ExtensionCalls>, cx
                 }),
             }
         }))
+        .chain(manifest.walkthroughs.iter().map(|(id, walkthrough)| {
+            ExtraCommand {
+                name: t!(
+                    "{extension}: Walkthrough: {title}",
+                    extension = manifest.name,
+                    title = walkthrough.title
+                )
+                .to_string()
+                .into(),
+                action: Box::new(walkthroughs::OpenWalkthrough {
+                    extension: manifest.id.to_string(),
+                    walkthrough: id.to_string(),
+                }),
+            }
+        }))
         .collect();
     CommandPaletteExtraCommands::set(palette_owner(&manifest.id), commands, cx);
     let ui = cx.global_mut::<ExtensionUi>();
@@ -411,6 +436,17 @@ fn register(manifest: Arc<ExtensionManifest>, calls: Arc<dyn ExtensionCalls>, cx
         .extend(custom_editors::declarations(&manifest));
     ui.extensions
         .insert(manifest.id.clone(), LoadedExtension { manifest, calls });
+    update_welcome_links(cx);
+}
+
+fn update_welcome_links(cx: &mut App) {
+    let links = walkthroughs::welcome_links(
+        cx.global::<ExtensionUi>()
+            .extensions
+            .values()
+            .map(|extension| &extension.manifest),
+    );
+    cx.set_global(workspace::welcome::WelcomeWalkthroughs(links));
 }
 
 struct UiProxy;
@@ -435,6 +471,8 @@ impl ExtensionUiProxy for UiProxy {
         ui.extensions.remove(&extension_id);
         ui.status_items
             .retain(|(extension, _), _| *extension != extension_id);
+        update_welcome_links(cx);
+        let ui = cx.global_mut::<ExtensionUi>();
         // Panels drop their pages when their declarations go.
         ui.panels.retain(|panel| panel.extension != extension_id);
         ui.custom_editors
@@ -1622,5 +1660,78 @@ mod tests {
             cx.update(|_, cx| cx.global::<ExtensionUi>().status_items.len()),
             0
         );
+    }
+
+    #[gpui::test]
+    async fn test_walkthrough_steps_are_ticked_off(cx: &mut TestAppContext) {
+        let (_engine_log, extension_log, workspace, mut cx) = setup(cx).await;
+        let cx = &mut cx;
+        let manifest: ExtensionManifest = toml::from_str(
+            r##"
+            id = "tour"
+            name = "Tour"
+            version = "0.1.0"
+            schema_version = 1
+
+            [commands.start]
+            title = "Start"
+
+            [walkthroughs.intro]
+            title = "Getting started"
+
+            [[walkthroughs.intro.steps]]
+            title = "Start it"
+            description = "Run **Start**."
+            done_when = { command = "start" }
+
+            [[walkthroughs.intro.steps]]
+            title = "Read about it"
+            "##,
+        )
+        .unwrap();
+        cx.update(|_, cx| {
+            register(
+                Arc::new(manifest),
+                Arc::new(FakeCalls(extension_log.clone())),
+                cx,
+            )
+        });
+        cx.update(|_, cx| {
+            let links = &cx.global::<workspace::welcome::WelcomeWalkthroughs>().0;
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].0, "Tour: Getting started");
+        });
+
+        workspace.update_in(cx, |_, window, cx| {
+            window.dispatch_action(
+                Box::new(walkthroughs::OpenWalkthrough {
+                    extension: "tour".into(),
+                    walkthrough: "intro".into(),
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let item = workspace.active_item(cx).expect("the walkthrough opens");
+            assert_eq!(item.tab_content_text(0, cx), "Tour: Getting started");
+        });
+        let done = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| walkthroughs::done_steps("tour", "intro", cx))
+        };
+        assert!(done(cx).is_empty());
+
+        workspace.update_in(cx, |_, window, cx| {
+            window.dispatch_action(
+                Box::new(RunCommand {
+                    extension: "tour".into(),
+                    command: "start".into(),
+                    args: None,
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(done(cx).into_iter().collect::<Vec<_>>(), [0]);
     }
 }

@@ -5,5 +5,6 @@
   "The active tab doesn't show a file.": "当前标签页没有显示文件。",
   "The extension {extension} isn't loaded.": "扩展 {extension} 未加载。",
   "This panel's page couldn't open.": "无法打开此面板的页面。",
-  "{extension}: Show {panel}": "{extension}：显示 {panel}"
+  "{extension}: Show {panel}": "{extension}：显示 {panel}",
+  "{extension}: Walkthrough: {title}": "{extension}：入门演练：{title}"
 }

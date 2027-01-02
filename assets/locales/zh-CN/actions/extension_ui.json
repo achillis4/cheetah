@@ -22,5 +22,9 @@
   "extension_ui::ToggleRightPanel": {
     "name": "切换右侧面板",
     "description": "显示或隐藏右侧停靠栏中的扩展面板。"
+  },
+  "extension_ui::OpenWalkthrough": {
+    "name": "打开入门演练",
+    "description": "显示扩展声明的入门演练。"
   }
 }

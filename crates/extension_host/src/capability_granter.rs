@@ -114,6 +114,7 @@ mod tests {
             commands: BTreeMap::default(),
             webview_panels: BTreeMap::default(),
             custom_editors: BTreeMap::default(),
+            walkthroughs: Default::default(),
         }
     }
 

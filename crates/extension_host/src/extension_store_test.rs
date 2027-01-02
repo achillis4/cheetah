@@ -400,6 +400,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         commands: BTreeMap::default(),
                         webview_panels: BTreeMap::default(),
                         custom_editors: BTreeMap::default(),
+                        walkthroughs: Default::default(),
                     }),
                     dev: false,
                 },
@@ -432,6 +433,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                         commands: BTreeMap::default(),
                         webview_panels: BTreeMap::default(),
                         custom_editors: BTreeMap::default(),
+                        walkthroughs: Default::default(),
                     }),
                     dev: false,
                 },
@@ -618,6 +620,7 @@ async fn test_extension_store(cx: &mut TestAppContext) {
                 commands: BTreeMap::default(),
                 webview_panels: BTreeMap::default(),
                 custom_editors: BTreeMap::default(),
+                walkthroughs: Default::default(),
             }),
             dev: false,
         },
@@ -4581,6 +4584,7 @@ impl Extension for FakeExtension {
             commands: BTreeMap::default(),
             webview_panels: BTreeMap::default(),
             custom_editors: BTreeMap::default(),
+            walkthroughs: Default::default(),
         })
     }
 

@@ -141,5 +141,6 @@
   "The task “{label}” depends on itself": "任务“{label}”依赖于自身",
   "Couldn't find the task “{label}”": "找不到任务“{label}”",
   "The task “{label}” failed": "任务“{label}”失败",
-  "Couldn't resolve the variables of the task “{label}”": "无法解析任务“{label}”的变量"
+  "Couldn't resolve the variables of the task “{label}”": "无法解析任务“{label}”的变量",
+  "Walkthroughs": "入门演练"
 }
