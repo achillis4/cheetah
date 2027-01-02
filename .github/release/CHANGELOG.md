@@ -4,11 +4,42 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 
 ## Unreleased
 
+**Changed defaults**
+
+- The built-in browser is on. Links still open in your system browser unless `browser.open_links` says otherwise.
+- As in VS Code: saving no longer trims trailing whitespace or adds a final newline, inline Git blame is off, inlay hints and signature help are on, and tabs show Git status colors.
+- `Cmd+=` and `Cmd+-` (`Ctrl` on Linux and Windows) now zoom the window you are in, not only the code font.
+- Opening a folder replaces the project in the window in front. Use "Open Folder in New Window" or the `default_open_behavior` setting for the old behavior.
+- Screen readers can read the app without setting anything.
+
+**New and fixed**
+
+- Open Jupyter notebooks as notebooks: run cells, see text, tables and pictures, and save. The project's Python needs `ipykernel`.
+- Run and debug Rust and Python tests from a Tests panel, and see coverage from an `lcov` report.
+- Get grey suggestions at the cursor from GitHub Copilot, once you turn on `inline_completion.enabled` and sign in.
+- Edit binary files in a hex editor.
+- Color the columns of CSV and TSV files, see the column at the cursor, find rows with a wrong number of fields, align columns, and copy as a Markdown table.
+- Bring back Vim and Helix modes, off by default.
+- Run `tasks.json` and `launch.json` setups with `dependsOn`, background tasks, `preLaunchTask`, `postDebugTask`, compounds and `serverReadyAction`.
+- Debug web pages in a tab of Cheetah's browser, on Windows and Linux.
+- Create, edit and merge GitHub pull requests, and review them in remote projects. Needs the GitHub CLI.
+- Screen readers read the editor and terminal, with the text, caret and selection. Open a terminal's output as a document, and turn on `accessibility_sounds` to hear lines with errors, warnings, breakpoints or folds.
+- Extensions made for Cheetah can add commands, panels, custom editors, walkthroughs, status bar items, pickers, output channels and keychain secrets, and are listed from Cheetah's registry. `script/cheetah-extension` creates, packages and publishes one.
+- Click an extension's name to read its README and changelog.
+- Use the built-in browser on Windows, with pop-ups, dialogs, downloads, sign-ins and developer tools.
+- Open WebKit's Web Inspector for a page on macOS.
+- Duplicate, list and close browser tabs, open them in a side pane, comment on a page's elements for the agent chat, and add a screenshot of an area.
+- Open `localhost` pages of projects in containers.
+- Open a folder in a new window from the File menu.
+- Reopen the last closed window after quitting on macOS.
+- Fix the x64 Windows build crashing at start on Windows on ARM.
+- Fix a crash when attaching to a running container, and dev builds not opening containers.
+- Fix pages in the browser staying blank on Windows after the graphics driver restarts.
 - Let pages in the browser on Linux use your camera, microphone and clipboard once you allow it.
 - Add the page in the browser to the favorites with `Ctrl+D` (`Cmd+D` on macOS).
 - Clear cookies, caches and site data with "Clear Browsing Data" in the browser on Linux too. Open pages are loaded again.
 - Show WebGL pages on Linux computers without a graphics card, with the new `browser.software_webgl` setting. It is off by default, as Chromium advises against it for pages you don't trust.
-- Open PDF files in a tab. They load again when they change, at the page you were on, and work in remote projects too. Linux only for now. It needs the browser to be on (`browser.enabled`).
+- Open PDF files in a tab. They load again when they change, at the page you were on, and work in remote projects too. It needs the browser to be on (`browser.enabled`).
 - Move or copy a tab into a window of its own, from its menu or with Ctrl+K O. Edits, language servers and Git are shared with the main window
 - Drag a tab out of its window to open it in a new one, or into another window of the project. The windows open again with the project
 - Drag files from the Explorer to other programs on X11, which only worked on Wayland and macOS
@@ -17,7 +48,7 @@ All notable user-facing changes to Cheetah are listed here, newest first. Versio
 - Errors and warnings that a task prints now show in the editor and in the Problems list. Add `"problem_matcher": "$gcc"` (or `$rustc`, `$tsc`, `$eslint-stylish`, `$go`, or your own pattern) to the task. Tasks from `.vscode/tasks.json` keep the matcher they have.
 - The terminal marks commands that succeeded in green and those that failed in red, next to the prompt. `Ctrl+Up` and `Ctrl+Down` (`Cmd` on macOS) scroll from command to command. It works in local terminals with bash, zsh and fish; `terminal.shell_integration` turns it off.
 - In projects opened over SSH or in a container, `projects: show forwarded ports` lists the ports that are open on this computer and the ones that programs listen on over there. Ports can be forwarded and stopped from the list, and a `localhost` link in the terminal forwards its port by itself.
-- Play audio and video files in a tab. Formats that the built-in browser lacks, such as H.264 video, offer to open in the default app. Linux only for now, and it needs the browser to be on (`browser.enabled`).
+- Play audio and video files in a tab. The arrow keys skip 5 seconds and Space plays or pauses, full screen included. On macOS, large Matroska and WebM files stream instead of loading into memory, and with FFmpeg installed OGV, AVI, WMV, FLV, MPEG and 3GP files play too.
 - Fetch from the remote every few minutes with `git.auto_fetch`, which is off by default.
 - Show the supertypes and subtypes of a class or interface with `call hierarchy: show supertypes` and `call hierarchy: show subtypes`, when the language server supports it.
 - Finish a rebase that stops on conflicts in the Git panel, which shows "Rebasing 2 of 5" with buttons to continue, skip the commit or abort. It works for a rebase started in a terminal too.
