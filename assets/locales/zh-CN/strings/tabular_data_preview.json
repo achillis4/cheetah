@@ -30,5 +30,6 @@
   "Top": "顶部",
   "When enabled, row height grows to show all content. When disabled, only the first line is visible — hover a cell to see the rest.": "启用后，行高会增加以显示全部内容。停用后，只显示第一行，将鼠标悬停在单元格上可查看其余内容。",
   "{selected_rows} / {total_rows} rows selected": "已选择 {selected_rows} / {total_rows} 行",
-  "Column {column}: {name}": "第 {column} 列：{name}"
+  "Column {column}: {name}": "第 {column} 列：{name}",
+  "Number of fields in this row is {count}, unlike the header's": "此行有 {count} 个字段，与表头不一致"
 }

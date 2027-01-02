@@ -6,7 +6,9 @@ use std::{ops::Range, sync::Arc};
 use editor::{Addon, Editor, EditorEvent, HighlightKey};
 use gpui::{App, AppContext as _, Context, Entity, HighlightStyle, Subscription, Task, Window};
 use i18n::t;
-use text::Point;
+use language::{Diagnostic, DiagnosticEntry, DiagnosticMessage, DiagnosticSet, LanguageServerId};
+use lsp::DiagnosticSeverity;
+use text::{Point, PointUtf16};
 use ui::{Label, LabelSize, prelude::*};
 use workspace::{HideStatusItem, ItemHandle, StatusItemView};
 
@@ -163,6 +165,47 @@ fn uneven_rows<'a>(lines: impl Iterator<Item = &'a str>, separator: char) -> Vec
     uneven
 }
 
+/// No language server, so its diagnostics stay apart from theirs.
+const LINT_ID: LanguageServerId = LanguageServerId(usize::MAX);
+/// A file with another separator than the one found would otherwise warn on every row.
+const MAX_WARNINGS: usize = 1000;
+
+fn report_uneven_rows(
+    editor: &mut Editor,
+    snapshot: &text::BufferSnapshot,
+    uneven: Vec<(u32, usize)>,
+    cx: &mut Context<Editor>,
+) {
+    let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+        return;
+    };
+    let entries = uneven
+        .into_iter()
+        .take(MAX_WARNINGS)
+        .enumerate()
+        .map(|(index, (row, count))| {
+            let end = snapshot.point_to_point_utf16(Point::new(row, snapshot.line_len(row)));
+            DiagnosticEntry::new(
+                PointUtf16::new(row, 0)..end,
+                Diagnostic {
+                    source: Some("CSV".into()),
+                    severity: DiagnosticSeverity::WARNING,
+                    message: DiagnosticMessage::plain(t!(
+                        "Number of fields in this row is {count}, unlike the header's",
+                        count = count
+                    )),
+                    group_id: index,
+                    is_primary: true,
+                    ..Default::default()
+                },
+            )
+        });
+    let diagnostics = DiagnosticSet::new(entries, snapshot);
+    buffer.update(cx, |buffer, cx| {
+        buffer.update_diagnostics(LINT_ID, diagnostics, cx)
+    });
+}
+
 fn column_style(color: usize, cx: &App) -> HighlightStyle {
     let theme = cx.theme();
     let name = match color {
@@ -313,14 +356,17 @@ fn refresh(editor: &mut Editor, cx: &mut Context<Editor>) {
     if is_new {
         // Colored with the rows found before until the new ones are in.
         state.scan = Some(cx.spawn(async move |editor, cx| {
-            let rows = cx
+            let (rows, snapshot, uneven) = cx
                 .background_spawn(async move {
                     let text = snapshot.text();
-                    quoted_rows(text.split('\n'), separator)
+                    let rows = quoted_rows(text.split('\n'), separator);
+                    let uneven = uneven_rows(text.split('\n'), separator);
+                    (rows, snapshot, uneven)
                 })
                 .await;
             editor
                 .update(cx, |editor, cx| {
+                    report_uneven_rows(editor, &snapshot, uneven, cx);
                     let Some(state) = editor.addon_mut::<RainbowColumns>() else {
                         return;
                     };
@@ -476,6 +522,14 @@ mod editor_tests {
         assert_eq!(colored(0, cx), ["id", "1"]);
         assert_eq!(colored(1, cx), ["name", "\"x", "y\""]);
         assert_eq!(colored(2, cx), ["z"]);
+        let warnings = buffer.read_with(cx, |buffer, _| {
+            buffer
+                .snapshot()
+                .diagnostics_in_range::<_, Point>(0..buffer.len(), false)
+                .map(|entry| entry.range.start.row)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(warnings, [1]);
 
         // Inside the quoted field that started on the line above.
         let column = editor.update_in(cx, |editor, window, cx| {

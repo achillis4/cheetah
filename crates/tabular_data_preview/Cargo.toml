@@ -8,6 +8,8 @@ edition.workspace = true
 path = "src/tabular_data_preview.rs"
 
 [dependencies]
+language.workspace = true
+lsp.workspace = true
 anyhow.workspace = true
 fuzzy.workspace = true
 gpui.workspace = true
