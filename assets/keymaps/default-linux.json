@@ -1381,4 +1381,18 @@
       "escape": "inline_completion::Dismiss",
     },
   },
+  {
+    "context": "NotebookEditor > Editor",
+    "bindings": {
+      "ctrl-enter": "notebook::RunCell",
+      "shift-enter": "notebook::RunAndAdvance",
+    },
+  },
+  {
+    "context": "NotebookEditor",
+    "bindings": {
+      "ctrl-enter": "notebook::RunCell",
+      "shift-enter": "notebook::RunAndAdvance",
+    },
+  },
 ]

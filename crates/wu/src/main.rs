@@ -631,6 +631,7 @@ fn main() {
         hex_editor::init(cx);
         test_explorer::init(cx);
         inline_completion::init(cx);
+        notebook::init(cx);
         browser::init(cx);
         #[cfg(target_os = "macos")]
         browser_webkit::init(cx);

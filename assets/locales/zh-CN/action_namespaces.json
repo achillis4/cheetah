@@ -79,5 +79,6 @@
   "cheetah": "Cheetah",
   "html": "HTML",
   "test_explorer": "测试资源管理器",
-  "inline_completion": "行内补全"
+  "inline_completion": "行内补全",
+  "notebook": "笔记本"
 }

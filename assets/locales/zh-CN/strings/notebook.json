@@ -1,0 +1,17 @@
+{
+  "Trust this project to run its notebooks.": "信任此项目后才能运行其中的笔记本。",
+  "This Python has no kernel. Install it with `python -m pip install ipykernel`.": "该 Python 没有内核。请用 `python -m pip install ipykernel` 安装。",
+  "The notebook changed on disk. Reload it before saving.": "笔记本在磁盘上已更改。请重新加载后再保存。",
+  "Run Cell": "运行单元格",
+  "Delete Cell": "删除单元格",
+  "Kernel not started": "内核未启动",
+  "Starting kernel…": "正在启动内核…",
+  "Kernel idle": "内核空闲",
+  "Kernel busy": "内核忙碌",
+  "Run All": "全部运行",
+  "Add Code": "添加代码",
+  "Add Markdown": "添加 Markdown",
+  "Clear Outputs": "清除输出",
+  "Interrupt": "中断",
+  "Restart": "重启"
+}

@@ -104,6 +104,7 @@ members = [
     "crates/multi_buffer",
     "crates/net",
     "crates/node_runtime",
+    "crates/notebook",
     "crates/notifications",
     "crates/onboarding",
     "crates/open_path_prompt",
@@ -313,6 +314,7 @@ mermaid_render = { path = "crates/mermaid_render" }
 multi_buffer = { path = "crates/multi_buffer" }
 net = { path = "crates/net" }
 node_runtime = { path = "crates/node_runtime" }
+notebook = { path = "crates/notebook" }
 notifications = { path = "crates/notifications" }
 onboarding = { path = "crates/onboarding" }
 open_path_prompt = { path = "crates/open_path_prompt" }

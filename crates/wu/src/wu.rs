@@ -5561,6 +5561,7 @@ mod tests {
                 "keymap_editor",
                 "keystroke_input",
                 "language_selector",
+                "notebook",
                 "welcome",
                 "line_ending_selector",
                 "lsp_command_selector",
