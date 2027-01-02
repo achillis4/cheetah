@@ -1,7 +1,7 @@
 //! Web views on WebKit: the configuration that serves an owner's files, runs the bridge script
 //! and carries messages, with the rules from `browser::WebviewOptions`.
 
-use std::{cell::RefCell, collections::HashSet};
+use std::{cell::RefCell, collections::HashSet, sync::Arc};
 
 use anyhow::{Context as _, Result};
 use browser::{
@@ -36,12 +36,20 @@ pub fn configuration(
     background_executor: BackgroundExecutor,
     main_thread: MainThreadMarker,
 ) -> Result<Retained<WKWebViewConfiguration>> {
-    let scheme_handler = SchemeHandler::new(
-        options.clone(),
-        foreground_executor,
-        background_executor,
-        main_thread,
-    );
+    let scheme_handler = {
+        let policy = options.content_security_policy();
+        let options = options.clone();
+        SchemeHandler::new(
+            Arc::new(move |address: &str| options.read_file(address)),
+            vec![
+                ("Content-Security-Policy", policy),
+                ("Cache-Control", "no-cache".to_string()),
+            ],
+            foreground_executor,
+            background_executor,
+            main_thread,
+        )
+    };
     let message_handler = MessageHandler::new(channels.events.clone(), main_thread);
     let identifier = data_store_identifier(&options.owner)?;
     // SAFETY: a fresh configuration, set up on the main thread. The configuration retains the
@@ -103,8 +111,13 @@ pub(crate) fn store_identifier(name: &str) -> Result<Retained<NSUUID>> {
         .context("could not make the web view's data store identifier")
 }
 
+/// Answers a request for an address with its body and MIME type.
+pub type Responder = Arc<dyn Fn(&str) -> Result<(Vec<u8>, &'static str)> + Send + Sync>;
+
 pub struct SchemeHandlerIvars {
-    options: WebviewOptions,
+    respond: Responder,
+    /// Sent with every response, besides its type.
+    headers: Vec<(&'static str, String)>,
     foreground_executor: ForegroundExecutor,
     background_executor: BackgroundExecutor,
     /// Tasks WebKit hasn't stopped. Answering a stopped task raises an exception.
@@ -134,12 +147,11 @@ define_class!(
                 return;
             };
             let address = url.absoluteString().map(|address| address.to_string());
-            let options = self.ivars().options.clone();
+            let respond = self.ivars().respond.clone();
             let read = self.ivars().background_executor.spawn(async move {
                 let address = address.context("the request has no address")?;
-                options.read_file(&address)
+                respond(&address)
             });
-            let policy = self.ivars().options.content_security_policy();
             let this: Retained<Self> = Retained::from(self);
             self.ivars()
                 .foreground_executor
@@ -159,18 +171,20 @@ define_class!(
                             )
                         }
                     };
-                    let headers = NSDictionary::from_retained_objects(
-                        &[
-                            &*NSString::from_str("Content-Type"),
-                            &*NSString::from_str("Content-Security-Policy"),
-                            &*NSString::from_str("Cache-Control"),
-                        ],
-                        &[
-                            NSString::from_str(mime),
-                            NSString::from_str(&policy),
-                            NSString::from_str("no-cache"),
-                        ],
-                    );
+                    let names = std::iter::once("Content-Type")
+                        .chain(this.ivars().headers.iter().map(|(name, _)| *name))
+                        .map(NSString::from_str)
+                        .collect::<Vec<_>>();
+                    let values = std::iter::once(NSString::from_str(mime))
+                        .chain(
+                            this.ivars()
+                                .headers
+                                .iter()
+                                .map(|(_, value)| NSString::from_str(value)),
+                        )
+                        .collect::<Vec<_>>();
+                    let names = names.iter().map(|name| &**name).collect::<Vec<_>>();
+                    let headers = NSDictionary::from_retained_objects(&names, &values);
                     let response =
                         NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
                             NSHTTPURLResponse::alloc(),
@@ -202,14 +216,16 @@ define_class!(
 );
 
 impl SchemeHandler {
-    fn new(
-        options: WebviewOptions,
+    pub fn new(
+        respond: Responder,
+        headers: Vec<(&'static str, String)>,
         foreground_executor: ForegroundExecutor,
         background_executor: BackgroundExecutor,
         main_thread: MainThreadMarker,
     ) -> Retained<Self> {
         let this = Self::alloc(main_thread).set_ivars(SchemeHandlerIvars {
-            options,
+            respond,
+            headers,
             foreground_executor,
             background_executor,
             running: RefCell::default(),

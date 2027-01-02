@@ -1,6 +1,7 @@
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -17,7 +18,7 @@ use util::{ResultExt as _, paths::PathExt as _};
 use workspace::{ItemSettings, Pane, ProjectItem, invalid_item_view::InvalidItemView};
 use worktree::PathChange;
 
-use crate::{BrowserView, GlobalEngineProvider, PageStorage, is_enabled};
+use crate::{BrowserView, GlobalEngineProvider, PageStorage, is_enabled, matroska::Matroska};
 
 /// Programs write a PDF in several steps, each of which the file system reports.
 const RELOAD_DELAY: Duration = Duration::from_millis(300);
@@ -37,6 +38,9 @@ pub struct PreviewedFile {
     /// Whether a file on this machine is copied beside the player, for an engine whose pages
     /// can't read other folders.
     copies_local_file: bool,
+    /// Whether the player streams the file, when it can, instead of letting the engine read it.
+    streams: bool,
+    stream: Option<Stream>,
     reload: Task<()>,
     _subscription: Subscription,
 }
@@ -69,6 +73,206 @@ impl FileKind {
 
 /// What the player adds to its address when the engine can't play the file.
 const UNPLAYABLE: &str = "unplayable";
+/// What the player adds to its address when it plays the picture but can't play the sound.
+const SILENT: &str = "silent";
+
+/// The scheme a player fetches the parts of a streamed file from.
+pub const MEDIA_SCHEME: &str = "cheetah-media";
+
+/// The files players stream, by the token in their addresses.
+static STREAMS: LazyLock<parking_lot::Mutex<HashMap<String, Arc<Matroska>>>> =
+    LazyLock::new(Default::default);
+
+/// A Matroska or WebM file a player streams, until this is dropped. Only such files can be read
+/// through [`MEDIA_SCHEME`].
+struct Stream {
+    token: String,
+}
+
+impl Stream {
+    fn open(path: &Path) -> Option<Self> {
+        let matroska = Matroska::open(path)
+            .map_err(|error| {
+                log::info!("{} is played without streaming: {error:#}", path.display());
+            })
+            .ok()?;
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        STREAMS.lock().insert(token.clone(), Arc::new(matroska));
+        Some(Self { token })
+    }
+
+    fn url(&self) -> String {
+        format!("{MEDIA_SCHEME}://{}/", self.token)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        STREAMS.lock().remove(&self.token);
+    }
+}
+
+fn is_matroska(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["mkv", "webm", "weba"]
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
+}
+
+/// Answers a player's request for part of a file it streams.
+pub fn respond_to_media_request(url: &str) -> Result<(Vec<u8>, &'static str)> {
+    let rest = url
+        .strip_prefix(MEDIA_SCHEME)
+        .and_then(|rest| rest.strip_prefix("://"))
+        .with_context(|| format!("not a {MEDIA_SCHEME} address: {url}"))?;
+    let (token, path) = rest.split_once('/').context("an address with no path")?;
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let matroska = STREAMS
+        .lock()
+        .get(token)
+        .cloned()
+        .context("the file is no longer open")?;
+    matroska.respond(path)
+}
+
+/// Plays a file through Media Source Extensions, fetching from the keyframe before the playhead
+/// to half a minute ahead, and dropping what is further behind, so that memory stays small however
+/// long the file is. Falls back to the engine reading the file itself.
+const STREAM_SCRIPT: &str = r#"
+(async () => {
+  const media = document.querySelector("[data-stream]");
+  if (!media) return;
+  const base = media.dataset.stream;
+  const playFile = () => {
+    media.srcObject = null;
+    media.src = media.dataset.file;
+  };
+  const AHEAD = 30;
+  const BEHIND = 30;
+  let index, source, buffers;
+  const get = async path => {
+    const response = await fetch(base + path);
+    if (!response.ok) throw new Error(`${path}: ${await response.text()}`);
+    return response;
+  };
+  const bytes = async path => new Uint8Array(await (await get(path)).arrayBuffer());
+  const settle = buffer => buffer.updating
+    ? new Promise(resolve => buffer.addEventListener("updateend", resolve, { once: true }))
+    : Promise.resolve();
+  const append = async (buffer, data) => {
+    await settle(buffer);
+    try {
+      buffer.appendBuffer(data);
+    } catch (error) {
+      if (error.name !== "QuotaExceededError") throw error;
+      buffer.remove(0, Math.max(0, media.currentTime - 5));
+      await settle(buffer);
+      buffer.appendBuffer(data);
+    }
+    await settle(buffer);
+  };
+  const remove = async (buffer, start, end) => {
+    await settle(buffer);
+    if (end > start) buffer.remove(start, end);
+    await settle(buffer);
+  };
+  try {
+    index = await (await get("index")).json();
+    const tracks = index.tracks.filter(track => MediaSource.isTypeSupported(track.type));
+    if (tracks.length === 0 || index.tracks.some(track => track.video && !tracks.includes(track))) {
+      return playFile();
+    }
+    source = new MediaSource();
+    media.srcObject = source;
+    await new Promise(resolve => source.addEventListener("sourceopen", resolve, { once: true }));
+    source.duration = index.duration;
+    buffers = tracks.map(track => ({ track, buffer: source.addSourceBuffer(track.type) }));
+    for (const { track, buffer } of buffers) {
+      const data = await bytes(`init/${track.id}`);
+      if (data.byteLength) await append(buffer, data);
+    }
+    if (index.silent || index.tracks.some(track => !track.video && !tracks.includes(track))) {
+      const showSilent = () => setTimeout(() => location.replace('#silent'));
+      if (media.readyState >= 1) showSilent();
+      else media.addEventListener("loadedmetadata", showSilent, { once: true });
+    }
+  } catch (error) {
+    console.error(error);
+    return playFile();
+  }
+  const starts = index.segments;
+  const segmentAt = time => {
+    let low = 0, high = starts.length - 1;
+    while (low < high) {
+      const middle = (low + high + 1) >> 1;
+      if (starts[middle] <= time) low = middle; else high = middle - 1;
+    }
+    return low;
+  };
+  const isBuffered = time => buffers.every(({ buffer }) => {
+    const ranges = buffer.buffered;
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges.start(i) <= time && time < ranges.end(i)) return true;
+    }
+    return false;
+  });
+  let next = 0, generation = 0, clear = false, pumping = false;
+  const pump = async () => {
+    if (pumping) return;
+    pumping = true;
+    try {
+      for (;;) {
+        if (clear) {
+          clear = false;
+          for (const { buffer } of buffers) await remove(buffer, 0, Infinity);
+        }
+        if (next >= starts.length || starts[next] - media.currentTime >= AHEAD) break;
+        const current = generation, segment = next;
+        const parts = await Promise.all(
+          buffers.map(({ track }) => bytes(`segment/${track.id}/${segment}`)));
+        if (current !== generation) continue;
+        for (let i = 0; i < buffers.length; i++) {
+          const { track, buffer } = buffers[i];
+          let part = parts[i];
+          if (track.raw) {
+            // A bare stream starts with where it goes on the timeline.
+            await settle(buffer);
+            buffer.timestampOffset = new DataView(part.buffer).getFloat64(0);
+            part = part.subarray(8);
+          }
+          await append(buffer, part);
+        }
+        if (current !== generation) continue;
+        next = segment + 1;
+        const behind = media.currentTime - BEHIND;
+        for (const { buffer } of buffers) {
+          if (buffer.buffered.length && buffer.buffered.start(0) < behind) {
+            await remove(buffer, 0, behind);
+          }
+        }
+      }
+      if (next >= starts.length && source.readyState === "open") source.endOfStream();
+    } catch (error) {
+      console.error(error);
+    } finally {
+      pumping = false;
+    }
+  };
+  media.addEventListener("seeking", () => {
+    if (!isBuffered(media.currentTime)) {
+      generation++;
+      clear = true;
+      next = segmentAt(media.currentTime);
+    }
+    pump();
+  });
+  media.addEventListener("timeupdate", pump);
+  pump();
+})();
+"#;
 
 #[derive(Clone)]
 struct Player {
@@ -99,7 +303,8 @@ impl Player {
         })
     }
 
-    fn write(self, file: &Path) -> Result<()> {
+    /// Writes the page, which streams the file from `stream` when there is one.
+    fn write(self, file: &Path, stream: Option<&str>) -> Result<()> {
         let Self {
             path,
             element,
@@ -107,6 +312,13 @@ impl Player {
             background,
         } = self;
         let source = file_url(file).replace('&', "&amp;");
+        let (source_attribute, stream_script) = match stream {
+            Some(stream) => (
+                format!(r#"data-file="{source}" data-stream="{stream}""#),
+                STREAM_SCRIPT,
+            ),
+            None => (format!(r#"src="{source}""#), ""),
+        };
         let page = format!(
             r#"<!DOCTYPE html>
 <meta charset="utf-8">
@@ -116,7 +328,7 @@ body {{ margin: 0; height: 100vh; display: grid; place-items: center }}
 video {{ max-width: 100vw; max-height: 100vh }}
 audio {{ width: min(600px, 90vw) }}
 </style>
-<{element} controls src="{source}" onerror="location.replace('#{UNPLAYABLE}')" onloadedmetadata="if (location.hash) location.replace('#')"></{element}>
+<{element} controls {source_attribute} onerror="location.replace('#{UNPLAYABLE}')" onloadedmetadata="if (location.hash) location.replace('#')"></{element}>
 <script>
 // Space plays and pauses and the arrow keys skip 5 seconds, wherever the focus is in the page.
 // Captured, so that a focused control of the engine doesn't also act on the key.
@@ -135,6 +347,7 @@ addEventListener("keydown", event => {{
   event.preventDefault();
   event.stopPropagation();
 }}, true);
+{stream_script}
 </script>
 "#
         );
@@ -204,6 +417,7 @@ impl PreviewedFile {
         player: Option<Player>,
         directory: Option<tempfile::TempDir>,
         copies_local_file: bool,
+        stream: Option<Stream>,
         cx: &mut Context<Self>,
     ) -> Self {
         let entry_id = project
@@ -219,6 +433,8 @@ impl PreviewedFile {
             player,
             directory,
             copies_local_file,
+            streams: stream.is_some(),
+            stream,
             reload: Task::ready(()),
             _subscription: cx.subscribe(project, |this, project, event, cx| {
                 if let project::Event::WorktreeUpdatedEntries(worktree_id, changes) = event {
@@ -263,7 +479,7 @@ impl PreviewedFile {
     fn reload(&mut self, project: Entity<Project>, cx: &mut Context<Self>) {
         self.reload = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RELOAD_DELAY).await;
-            let Ok((local_path, player)) = this.update(cx, |this, cx| {
+            let Ok((local_path, player, streams)) = this.update(cx, |this, cx| {
                 let on_this_machine = path_on_this_machine(&project, &this.project_path, cx);
                 let local_path = match (on_this_machine, &this.directory) {
                     (Some(path), Some(directory)) if this.copies_local_file => {
@@ -279,23 +495,32 @@ impl PreviewedFile {
                         Task::ready(Err(anyhow!("the folder is no longer in the project")))
                     }
                 };
-                (local_path, this.player.clone())
+                (local_path, this.player.clone(), this.streams)
             }) else {
                 return;
             };
             let Some(local_path) = local_path.await.log_err() else {
                 return;
             };
+            let stream = if streams {
+                let local_path = local_path.clone();
+                cx.background_spawn(async move { Stream::open(&local_path) })
+                    .await
+            } else {
+                None
+            };
             if let Some(player) = player {
                 cx.background_spawn({
                     let local_path = local_path.clone();
-                    async move { player.write(&local_path) }
+                    let stream = stream.as_ref().map(Stream::url);
+                    async move { player.write(&local_path, stream.as_deref()) }
                 })
                 .await
                 .log_err();
             }
             this.update(cx, |this, cx| {
                 this.local_path = local_path;
+                this.stream = stream;
                 cx.emit(PreviewedFileEvent::Changed);
             })
             .log_err();
@@ -352,13 +577,15 @@ impl project::ProjectItem for PreviewedFile {
             return None;
         }
         let copies_local_file = kind != FileKind::Pdf && provider.0.reads_only_the_page_folder();
+        let streams = provider.0.streams_matroska() && is_matroska(&absolute_path);
         let project = project.clone();
         let path = path.clone();
         let on_this_machine = path_on_this_machine(&project, &path, cx);
         if kind == FileKind::Pdf
             && let Some(local_path) = on_this_machine
         {
-            let file = cx.new(|cx| Self::new(&project, path, local_path, None, None, false, cx));
+            let file =
+                cx.new(|cx| Self::new(&project, path, local_path, None, None, false, None, cx));
             return Some(Task::ready(Ok(file)));
         }
         Some(cx.spawn(async move |cx| {
@@ -376,11 +603,19 @@ impl project::ProjectItem for PreviewedFile {
                         .await?
                 }
             };
+            let stream = if streams {
+                let local_path = local_path.clone();
+                cx.background_spawn(async move { Stream::open(&local_path) })
+                    .await
+            } else {
+                None
+            };
             let player = cx.update(|cx| Player::new(kind, directory.path(), cx));
             if let Some(player) = player.clone() {
                 cx.background_spawn({
                     let local_path = local_path.clone();
-                    async move { player.write(&local_path) }
+                    let stream = stream.as_ref().map(Stream::url);
+                    async move { player.write(&local_path, stream.as_deref()) }
                 })
                 .await?;
             }
@@ -392,6 +627,7 @@ impl project::ProjectItem for PreviewedFile {
                     player,
                     Some(directory),
                     copies_local_file,
+                    stream,
                     cx,
                 )
             }))
@@ -473,7 +709,12 @@ impl BrowserView {
     ) -> Option<impl IntoElement> {
         let (file, _) = self.file.as_ref()?;
         let (_, fragment) = self.url.split_once('#')?;
-        if fragment != UNPLAYABLE || !self.shows_file(cx) {
+        let message = match fragment {
+            UNPLAYABLE => t!("Cheetah can't play the format of this file."),
+            SILENT => t!("Cheetah can't play the sound of this file."),
+            _ => return None,
+        };
+        if !self.shows_file(cx) {
             return None;
         }
         let path = file.read(cx).local_path.clone();
@@ -484,9 +725,7 @@ impl BrowserView {
                 .border_b_1()
                 .border_color(cx.theme().colors().border_variant)
                 .child(Icon::new(IconName::Warning).color(Color::Warning))
-                .child(div().flex_1().child(Label::new(t!(
-                    "Cheetah can't play the format of this file."
-                ))))
+                .child(div().flex_1().child(Label::new(message)))
                 .child(
                     Button::new("open-in-default-app", t!("Open in Default App"))
                         .on_click(move |_, _, cx| cx.open_with_system(&path)),
@@ -499,5 +738,64 @@ impl BrowserView {
         self.file
             .as_ref()
             .is_some_and(|(file, _)| is_same_page(&self.url, &file.read(cx).url()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_streamed_files_are_served_while_open() {
+        let file = crate::matroska::tests::write_file("V_VP9", &[], "A_OPUS");
+        let stream = Stream::open(file.path()).unwrap();
+        let url = stream.url();
+        assert!(url.starts_with("cheetah-media://"), "{url}");
+        let (index, mime) = respond_to_media_request(&format!("{url}index")).unwrap();
+        assert_eq!(mime, "application/json");
+        assert!(String::from_utf8(index).unwrap().contains("vp9"));
+        assert!(respond_to_media_request(&format!("{url}nothing")).is_err());
+        assert!(respond_to_media_request("cheetah-media://unknown/index").is_err());
+        drop(stream);
+        assert!(
+            respond_to_media_request(&format!("{url}index")).is_err(),
+            "a closed file can't be read"
+        );
+
+        let not_matroska = tempfile::NamedTempFile::new().unwrap();
+        assert!(Stream::open(not_matroska.path()).is_none());
+    }
+
+    #[test]
+    fn test_streaming_player_keeps_the_file_to_fall_back_to() {
+        let directory = tempfile::tempdir().unwrap();
+        let player = Player {
+            path: directory.path().join("player.html"),
+            element: "video",
+            color_scheme: "dark",
+            background: "black".into(),
+        };
+        player
+            .clone()
+            .write(Path::new("/files/a.mkv"), Some("cheetah-media://token/"))
+            .unwrap();
+        let page = std::fs::read_to_string(&player.path).unwrap();
+        assert!(
+            page.contains(
+                r#"data-file="file:///files/a.mkv" data-stream="cheetah-media://token/""#
+            ),
+            "{page}"
+        );
+        assert!(!page.contains(" src="), "the page streams the file: {page}");
+        assert!(page.contains("new MediaSource()"), "{page}");
+
+        player
+            .clone()
+            .write(Path::new("/files/a.mp4"), None)
+            .unwrap();
+        let page = std::fs::read_to_string(&player.path).unwrap();
+        assert!(page.contains(r#"src="file:///files/a.mp4""#), "{page}");
+        assert!(!page.contains("MediaSource"), "{page}");
+        assert!(is_matroska(Path::new("a.MKV")) && !is_matroska(Path::new("a.mp4")));
     }
 }

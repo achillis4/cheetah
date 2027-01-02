@@ -14,6 +14,7 @@ mod emulation;
 mod favorites;
 mod find_bar;
 mod history;
+mod matroska;
 #[cfg(target_os = "macos")]
 pub mod native_view;
 mod page_dialog;
@@ -24,6 +25,7 @@ mod site_permissions;
 mod tabs_picker;
 mod webview;
 
+pub use previewed_file::{MEDIA_SCHEME, respond_to_media_request};
 pub use webview::*;
 
 use std::{
@@ -698,6 +700,11 @@ pub trait BrowserEngineProvider {
     }
     /// Whether the engine shows PDF files and plays media from `file://` URLs.
     fn shows_files(&self) -> bool {
+        false
+    }
+    /// Whether the engine serves [`MEDIA_SCHEME`] with [`respond_to_media_request`], so that
+    /// Matroska and WebM files are played through Media Source Extensions.
+    fn streams_matroska(&self) -> bool {
         false
     }
     /// Whether a `file://` page may read only the files in its own folder, so that a file it

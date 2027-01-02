@@ -39,6 +39,10 @@ impl BrowserEngineProvider for WebKitProvider {
         true
     }
 
+    fn streams_matroska(&self) -> bool {
+        true
+    }
+
     fn reads_only_the_page_folder(&self) -> bool {
         // `navigate` lets a file page read the folder it is in, and no more.
         true
@@ -390,6 +394,22 @@ mod macos {
                 if let Some(store) = store {
                     configuration.setWebsiteDataStore(store);
                 }
+                // Retained by the configuration.
+                let media = crate::webview::SchemeHandler::new(
+                    std::sync::Arc::new(browser::respond_to_media_request),
+                    vec![
+                        // The player page is a file, whose origin is opaque.
+                        ("Access-Control-Allow-Origin", "*".to_string()),
+                        ("Cache-Control", "no-store".to_string()),
+                    ],
+                    cx.foreground_executor().clone(),
+                    cx.background_executor().clone(),
+                    main_thread,
+                );
+                configuration.setURLSchemeHandler_forURLScheme(
+                    Some(ProtocolObject::from_ref(&*media)),
+                    &NSString::from_str(browser::MEDIA_SCHEME),
+                );
                 configuration
             };
             Ok(Self::build(
