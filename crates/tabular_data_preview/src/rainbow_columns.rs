@@ -1,0 +1,362 @@
+//! Colors the columns of CSV and TSV files in the editor, as VS Code does with the Rainbow CSV
+//! extension: ten colors from the theme, cycling by column, the header included.
+
+use std::{ops::Range, sync::Arc};
+
+use editor::{Addon, Editor, EditorEvent, HighlightKey};
+use gpui::{App, AppContext as _, Context, HighlightStyle, Task};
+use text::Point;
+use ui::ActiveTheme as _;
+
+const COLORS: usize = 10;
+const SEPARATORS: [char; 4] = [',', ';', '\t', '|'];
+/// Rows colored at least, before the editor knows how many it shows.
+const MIN_ROWS: u32 = 100;
+const SPARE_ROWS: u32 = 20;
+
+/// The rows that begin inside a quoted field, in order, with the field's column.
+type QuotedRows = Arc<Vec<(u32, usize)>>;
+
+#[derive(Default)]
+struct RainbowColumns {
+    /// The buffer's edit count the separator and `quoted_rows` are of.
+    version: Option<usize>,
+    separator: char,
+    quoted_rows: QuotedRows,
+    colored_rows: Range<u32>,
+    scan: Option<Task<()>>,
+}
+
+impl Addon for RainbowColumns {
+    fn to_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn to_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+}
+
+pub(crate) fn init(cx: &mut App) {
+    cx.observe_new(|editor: &mut Editor, _, cx| {
+        if !editor.mode().is_full() {
+            return;
+        }
+        editor.register_addon(RainbowColumns::default());
+        cx.subscribe_self(|editor, event, cx| {
+            if matches!(
+                event,
+                EditorEvent::BufferEdited | EditorEvent::ScrollPositionChanged { .. }
+            ) {
+                refresh(editor, cx);
+            }
+        })
+        .detach();
+        // The file and the number of visible rows can arrive after the editor does.
+        cx.observe_self(refresh).detach();
+        let weak = cx.weak_entity();
+        cx.defer(move |cx| {
+            weak.update(cx, refresh).ok();
+        });
+    })
+    .detach();
+}
+
+/// The separator of a file with this name, found in its first line when the name allows more
+/// than one.
+fn separator_for(file_name: &str, first_line: &str) -> Option<char> {
+    let extension = file_name.rsplit_once('.')?.1.to_ascii_lowercase();
+    match extension.as_str() {
+        "tsv" | "tab" => Some('\t'),
+        "psv" => Some('|'),
+        "ssv" => Some(';'),
+        "csv" => Some(
+            SEPARATORS
+                .into_iter()
+                .map(|separator| {
+                    let fields = split_line(first_line, separator, None).0.len();
+                    (separator, fields)
+                })
+                // The first of equals wins, so a comma where nothing is separated.
+                .rev()
+                .max_by_key(|(_, fields)| *fields)
+                .map_or(',', |(separator, _)| separator),
+        ),
+        _ => None,
+    }
+}
+
+/// The fields of a line as their columns and byte ranges. `quoted` is the column of a quoted
+/// field left open by the lines above; the second value is the one this line leaves open.
+fn split_line(
+    line: &str,
+    separator: char,
+    quoted: Option<usize>,
+) -> (Vec<(usize, Range<usize>)>, Option<usize>) {
+    let mut fields = Vec::new();
+    let mut column = quoted.unwrap_or(0);
+    let mut in_quotes = quoted.is_some();
+    let mut start = 0;
+    let mut characters = line.char_indices().peekable();
+    while let Some((index, character)) = characters.next() {
+        if in_quotes {
+            if character == '"' && characters.next_if(|(_, next)| *next == '"').is_none() {
+                in_quotes = false;
+            }
+        } else if character == '"' && index == start {
+            in_quotes = true;
+        } else if character == separator {
+            fields.push((column, start..index));
+            column += 1;
+            start = index + character.len_utf8();
+        }
+    }
+    fields.push((column, start..line.len()));
+    (fields, in_quotes.then_some(column))
+}
+
+fn quoted_rows<'a>(lines: impl Iterator<Item = &'a str>, separator: char) -> Vec<(u32, usize)> {
+    let mut rows = Vec::new();
+    let mut quoted = None;
+    for (row, line) in lines.enumerate() {
+        if let Some(column) = quoted {
+            rows.push((row as u32, column));
+        }
+        if quoted.is_some() || line.contains('"') {
+            quoted = split_line(line, separator, quoted).1;
+        } else {
+            quoted = None;
+        }
+    }
+    rows
+}
+
+fn column_style(color: usize, cx: &App) -> HighlightStyle {
+    let theme = cx.theme();
+    let name = match color {
+        1 => "keyword",
+        2 => "function",
+        3 => "comment",
+        4 => "string",
+        5 => "variable",
+        6 => "number",
+        7 => "type",
+        8 => "emphasis.strong",
+        9 => {
+            return HighlightStyle {
+                color: Some(theme.status().error),
+                ..Default::default()
+            };
+        }
+        _ => "",
+    };
+    theme
+        .syntax()
+        .style_for_name(name)
+        .unwrap_or(HighlightStyle {
+            color: Some(theme.colors().editor_foreground),
+            ..Default::default()
+        })
+}
+
+fn refresh(editor: &mut Editor, cx: &mut Context<Editor>) {
+    let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+        return;
+    };
+    let buffer = buffer.read(cx);
+    let Some(file_name) = buffer.file().map(|file| file.file_name(cx).to_string()) else {
+        return;
+    };
+    let snapshot = buffer.snapshot();
+    let first_line = snapshot
+        .text_for_range(Point::new(0, 0)..Point::new(0, snapshot.line_len(0)))
+        .collect::<String>();
+    let Some(separator) = separator_for(&file_name, &first_line) else {
+        return;
+    };
+    let version = editor.buffer().read(cx).snapshot(cx).edit_count();
+
+    let display_snapshot = editor.display_snapshot(cx);
+    let visible = editor.multi_buffer_visible_range(&display_snapshot, cx);
+    let first_row = visible.start.row;
+    let end_row =
+        (visible.end.row.max(first_row + MIN_ROWS) + SPARE_ROWS).min(snapshot.max_point().row + 1);
+
+    let Some(state) = editor.addon_mut::<RainbowColumns>() else {
+        return;
+    };
+    let is_new = state.version != Some(version) || state.separator != separator;
+    if !is_new && state.colored_rows == (first_row..end_row) {
+        return;
+    }
+    state.version = Some(version);
+    state.separator = separator;
+    state.colored_rows = first_row..end_row;
+    if is_new {
+        // Colored with the rows found before until the new ones are in.
+        let snapshot = snapshot.clone();
+        state.scan = Some(cx.spawn(async move |editor, cx| {
+            let rows = cx
+                .background_spawn(async move {
+                    let text = snapshot.text();
+                    quoted_rows(text.split('\n'), separator)
+                })
+                .await;
+            editor
+                .update(cx, |editor, cx| {
+                    let Some(state) = editor.addon_mut::<RainbowColumns>() else {
+                        return;
+                    };
+                    if state.quoted_rows.as_slice() == rows.as_slice() {
+                        return;
+                    }
+                    state.quoted_rows = Arc::new(rows);
+                    state.colored_rows = 0..0;
+                    refresh(editor, cx);
+                })
+                .ok();
+        }));
+    }
+    color_rows(editor, separator, first_row..end_row, cx);
+}
+
+fn color_rows(editor: &mut Editor, separator: char, rows: Range<u32>, cx: &mut Context<Editor>) {
+    let Some(quoted_rows) = editor
+        .addon::<RainbowColumns>()
+        .map(|state| state.quoted_rows.clone())
+    else {
+        return;
+    };
+    let multi_buffer = editor.buffer().read(cx).snapshot(cx);
+    let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+        return;
+    };
+    let text = buffer.read(cx).snapshot();
+    let mut quoted = quoted_rows
+        .binary_search_by_key(&rows.start, |(row, _)| *row)
+        .ok()
+        .and_then(|index| quoted_rows.get(index))
+        .map(|(_, column)| *column);
+    let mut ranges = vec![Vec::new(); COLORS];
+    let end_row = rows.end.min(text.max_point().row + 1);
+    for row in rows.start..end_row {
+        let line_len = text.line_len(row);
+        let line = text
+            .text_for_range(Point::new(row, 0)..Point::new(row, line_len))
+            .collect::<String>();
+        let (fields, left_open) = split_line(&line, separator, quoted);
+        quoted = left_open;
+        for (column, range) in fields {
+            if range.is_empty() {
+                continue;
+            }
+            ranges[column % COLORS].push(
+                multi_buffer.anchor_after(Point::new(row, range.start as u32))
+                    ..multi_buffer.anchor_before(Point::new(row, range.end as u32)),
+            );
+        }
+    }
+    for (color, ranges) in ranges.into_iter().enumerate() {
+        let style = column_style(color, cx);
+        editor.highlight_text(HighlightKey::CsvColumn(color), ranges, style, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fields(line: &str, separator: char) -> Vec<(usize, &str)> {
+        split_line(line, separator, None)
+            .0
+            .into_iter()
+            .map(|(column, range)| (column, &line[range]))
+            .collect()
+    }
+
+    #[test]
+    fn test_split_line() {
+        assert_eq!(
+            fields(r#"a,"b,""c""",,d"#, ','),
+            [(0, "a"), (1, r#""b,""c""""#), (2, ""), (3, "d")]
+        );
+        assert_eq!(fields("a\tb\r", '\t'), [(0, "a"), (1, "b\r")]);
+        // A quote in the middle of a field opens nothing.
+        assert_eq!(fields(r#"5" nail,x"#, ','), [(0, r#"5" nail"#), (1, "x")]);
+        assert_eq!(split_line(r#"a,"b"#, ',', None).1, Some(1));
+        let (rest, open) = split_line(r#"c",d"#, ',', Some(1));
+        assert_eq!(rest, [(1, 0..2), (2, 3..4)]);
+        assert_eq!(open, None);
+    }
+
+    #[test]
+    fn test_quoted_rows_and_separators() {
+        let text = "a,b\n1,\"x\ny\nz\",2\n3,4";
+        assert_eq!(quoted_rows(text.split('\n'), ','), [(2, 1), (3, 1)]);
+        assert_eq!(separator_for("a.csv", "a;b;c"), Some(';'));
+        assert_eq!(separator_for("a.CSV", "a"), Some(','));
+        assert_eq!(separator_for("a.tsv", "a,b"), Some('\t'));
+        assert_eq!(separator_for("a.rs", "a,b"), None);
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use project::Project;
+
+    #[gpui::test]
+    async fn test_columns_of_a_csv_editor_are_colored(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+            editor::init(cx);
+            init(cx);
+        });
+        let fs = project::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/root",
+            serde_json::json!({ "a.csv": "id,name\n1,\"x\ny\",z\n" }),
+        )
+        .await;
+        let project = Project::test(fs, ["/root".as_ref()], cx).await;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer("/root/a.csv", cx)
+            })
+            .await
+            .unwrap();
+        let window = cx.add_window(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+        cx.run_until_parked();
+        let cx = &mut VisualTestContext::from_window(*window, cx);
+        let editor = window.root(cx).unwrap();
+
+        let colored = |color: usize, cx: &mut VisualTestContext| {
+            editor.update(cx, |editor, cx| {
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                editor
+                    .text_highlights(HighlightKey::CsvColumn(color), cx)
+                    .map(|(_, ranges)| {
+                        ranges
+                            .iter()
+                            .map(|range| snapshot.text_for_range(range.clone()).collect::<String>())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+        };
+        assert_eq!(colored(0, cx), ["id", "1"]);
+        assert_eq!(colored(1, cx), ["name", "\"x", "y\""]);
+        assert_eq!(colored(2, cx), ["z"]);
+
+        buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "new,")], None, cx));
+        cx.run_until_parked();
+        assert_eq!(colored(0, cx), ["new", "1"]);
+        assert_eq!(colored(1, cx), ["id", "\"x", "y\""]);
+    }
+}

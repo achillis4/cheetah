@@ -17,6 +17,7 @@ use workspace::{Item, Pane, Workspace};
 
 use crate::{parser::EditorState, settings::TabularDataPreviewSettings, types::TableLikeContent};
 
+mod rainbow_columns;
 mod parser;
 mod renderer;
 mod settings;
@@ -51,6 +52,7 @@ pub struct TabularDataPreviewPane {
 }
 
 pub fn init(cx: &mut App) {
+    rainbow_columns::init(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         TabularDataPreviewPane::register(workspace);
     })
