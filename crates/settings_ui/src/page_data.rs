@@ -2903,6 +2903,53 @@ fn editor_page() -> SettingsPage {
         ]
     }
 
+    fn csv_section() -> [SettingsPageItem; 4] {
+        [
+            SettingsPageItem::SectionHeader(n!("CSV And TSV Files")),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Color CSV Columns"),
+                description: n!("Color each column of CSV and TSV files."),
+                field: Box::new(SettingField {
+                    json_path: Some("csv.rainbow_columns"),
+                    pick: |settings_content| {
+                        settings_content.csv.as_ref()?.rainbow_columns.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.csv.get_or_insert_default().rainbow_columns = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Check CSV Rows"),
+                description: n!("Warn about rows with another number of fields than the header."),
+                field: Box::new(SettingField {
+                    json_path: Some("csv.lint"),
+                    pick: |settings_content| settings_content.csv.as_ref()?.lint.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.csv.get_or_insert_default().lint = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("CSV Column In Status Bar"),
+                description: n!("Name the column the cursor is in, in the status bar."),
+                field: Box::new(SettingField {
+                    json_path: Some("csv.cursor_info"),
+                    pick: |settings_content| settings_content.csv.as_ref()?.cursor_info.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.csv.get_or_insert_default().cursor_info = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
     let items = concat_sections!(
         auto_save_section(),
         local_history_section(),
@@ -2915,6 +2962,7 @@ fn editor_page() -> SettingsPage {
         scrollbar_section(),
         minimap_section(),
         toolbar_section(),
+        csv_section(),
         language_settings_data(),
     );
 
