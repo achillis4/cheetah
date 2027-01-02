@@ -1842,6 +1842,14 @@ fn init_test(cx: &mut TestAppContext) {
 #[gpui::test]
 async fn test_extension_auto_update_setting(cx: &mut TestAppContext) {
     init_test(cx);
+    // Only the requests to Zed's registry are looked at here.
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |content| {
+                content.extension.extension_registry_url = Some(String::new());
+            });
+        });
+    });
 
     let requests = Arc::new(Mutex::new(Vec::new()));
     let http_client = FakeHttpClient::create({

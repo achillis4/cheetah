@@ -31,7 +31,7 @@ pub struct ExtensionSettingsContent {
     /// The address of a JSON index of extensions that use Cheetah's API, shown on the
     /// Extensions page beside Zed's registry.
     ///
-    /// Default: none
+    /// Default: Cheetah's registry, at github.com/achillis4/cheetah-extensions
     pub extension_registry_url: Option<String>,
     /// Whether to suggest installing extensions based on the files you open.
     ///

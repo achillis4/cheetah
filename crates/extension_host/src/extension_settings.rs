@@ -48,7 +48,11 @@ impl Settings for ExtensionSettings {
             extension_auto_update: content.extension.extension_auto_update.unwrap_or(true),
             auto_update_extensions: content.extension.auto_update_extensions.clone(),
             suggest_extensions: content.extension.suggest_extensions.unwrap_or(true),
-            registry_url: content.extension.extension_registry_url.clone(),
+            registry_url: content
+                .extension
+                .extension_registry_url
+                .clone()
+                .filter(|url| !url.is_empty()),
             custom_editor_associations: content.extension.custom_editor_associations.clone(),
             granted_capabilities: content
                 .extension

@@ -2105,6 +2105,9 @@
   // Whether to update extensions when you open the Extensions page. To choose
   // for one extension, add its id to `auto_update_extensions`.
   "extension_auto_update": true,
+  // A JSON index of extensions that use Cheetah's API, listed beside Zed's registry on the
+  // Extensions page. Set it to "" to show Zed's only.
+  "extension_registry_url": "https://raw.githubusercontent.com/achillis4/cheetah-extensions/main/index.json",
   // The capabilities granted to extensions.
   //
   // This list can be customized to restrict what extensions are able to do.

@@ -3,7 +3,12 @@
 Extensions that use Cheetah's API (web views, panels, custom editors, walkthroughs) can't be
 published to Zed's registry. A Cheetah registry is a JSON file that lists their releases.
 
-## Using one
+## Cheetah's registry
+
+Cheetah reads https://github.com/achillis4/cheetah-extensions by default. To add an extension,
+open a pull request against its `index.json`.
+
+## Using another one
 
 ```json
 { "extension_registry_url": "https://raw.githubusercontent.com/OWNER/REPOSITORY/main/index.json" }
