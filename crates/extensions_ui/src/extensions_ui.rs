@@ -115,6 +115,16 @@ pub fn init(cx: &mut App) {
     })
     .detach();
     extension_suggest::init(cx);
+    workspace::activity_bar::register_activity_bar_action(
+        workspace::activity_bar::ActivityBarAction {
+            key: "Extensions",
+            icon: ui::IconName::Blocks,
+            tooltip: "Extensions",
+            action: || wu_actions::Extensions::default().boxed_clone(),
+            opens: |item| item.downcast::<ExtensionsPage>().is_some(),
+        },
+        cx,
+    );
 
     cx.observe_new(move |workspace: &mut Workspace, window, _cx| {
         if window.is_none() {

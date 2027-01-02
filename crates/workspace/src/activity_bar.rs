@@ -1,8 +1,9 @@
 use crate::dock::{Dock, PanelHandle, activate_panel_button, panel_button_context_menu};
-use crate::{ActivityBarSettings, Workspace};
+use crate::{ActivityBarSettings, ItemHandle, Workspace};
 use gpui::{
-    Action, Anchor, App, Context, Entity, FocusHandle, Focusable as _, IntoElement, ParentElement,
-    Pixels, Render, SharedString, Styled, Subscription, Task, WeakEntity, Window, px,
+    Action, Anchor, App, Context, Entity, FocusHandle, Focusable as _, Global, IntoElement,
+    ParentElement, Pixels, Render, SharedString, Styled, Subscription, Task, WeakEntity, Window,
+    px,
 };
 use i18n::t;
 use settings::{ActivityBarPosition, Settings as _, SettingsStore};
@@ -49,16 +50,53 @@ pub(crate) fn bar_width(window: &Window, cx: &App) -> Pixels {
 
 /// Entries are shown in this order by `Panel::panel_key()` until the user drags
 /// them around. Panels not listed come after, in dock order (left dock first).
-const DEFAULT_ORDER: [&str; 6] = [
+const DEFAULT_ORDER: [&str; 7] = [
     "ProjectPanel",
     "SearchPanel",
     "GitPanel",
     "OutlinePanel",
     "DebugPanel",
+    "Extensions",
     "AgentPanel",
 ];
 
 const ORDER_KEY: &str = "activity_bar_order";
+
+/// A button in the bar that opens an item instead of a dock panel, such as Extensions.
+#[derive(Clone, Copy)]
+pub struct ActivityBarAction {
+    pub key: &'static str,
+    pub icon: IconName,
+    pub tooltip: &'static str,
+    pub action: fn() -> Box<dyn Action>,
+    /// Whether an item is the one the button opens, which shows the button as active.
+    pub opens: fn(&dyn ItemHandle) -> bool,
+}
+
+#[derive(Default)]
+struct ActivityBarActions(Vec<ActivityBarAction>);
+
+impl Global for ActivityBarActions {}
+
+/// Adds a button to every activity bar.
+pub fn register_activity_bar_action(action: ActivityBarAction, cx: &mut App) {
+    cx.default_global::<ActivityBarActions>().0.push(action);
+}
+
+/// Puts entries the stored order doesn't know, such as ones added since it was saved, after
+/// the entry they follow by default.
+fn add_missing_entries(order: &mut Vec<String>) {
+    let mut previous = None;
+    for key in DEFAULT_ORDER {
+        if !order.iter().any(|ordered| ordered == key) {
+            let index = previous
+                .and_then(|previous| order.iter().position(|ordered| ordered == previous))
+                .map_or(order.len(), |index| index + 1);
+            order.insert(index, key.to_string());
+        }
+        previous = Some(key);
+    }
+}
 
 /// A vertical bar on the left edge of the window with one button per left or right
 /// dock panel, like the activity bar in VS Code.
@@ -95,22 +133,25 @@ pub enum ActivityBarEntry {
         icon: IconName,
         icon_tooltip: &'static str,
     },
+    Action(ActivityBarAction),
 }
 
 impl ActivityBarEntry {
     pub fn key(&self) -> &'static str {
         match self {
             ActivityBarEntry::Panel { panel, .. } => panel.panel_key(),
+            ActivityBarEntry::Action(entry) => entry.key,
         }
     }
 
     /// The action the entry's button dispatches, its tooltip, whether the button is
-    /// shown as active, and the focus handle to focus before dispatching.
+    /// shown as active, and the focus handle to focus before dispatching. An action entry is
+    /// shown as active by the caller, which can read the workspace.
     fn button_state(
         &self,
         window: &Window,
         cx: &App,
-    ) -> (Box<dyn Action>, SharedString, bool, FocusHandle) {
+    ) -> (Box<dyn Action>, SharedString, bool, Option<FocusHandle>) {
         match self {
             ActivityBarEntry::Panel {
                 dock,
@@ -121,8 +162,14 @@ impl ActivityBarEntry {
                 let dock = dock.read(cx);
                 let (action, tooltip, is_active) =
                     dock.panel_button_action(*panel_index, icon_tooltip, window, cx);
-                (action, tooltip, is_active, dock.focus_handle(cx))
+                (action, tooltip, is_active, Some(dock.focus_handle(cx)))
             }
+            ActivityBarEntry::Action(entry) => (
+                (entry.action)(),
+                i18n::translate(entry.tooltip).into(),
+                false,
+                None,
+            ),
         }
     }
 }
@@ -150,6 +197,7 @@ impl ActivityBar {
             if let Some(order) = stored_order {
                 this.update(cx, |this, cx| {
                     this.order = order;
+                    add_missing_entries(&mut this.order);
                     cx.notify();
                 })
                 .ok();
@@ -227,6 +275,9 @@ impl ActivityBar {
                 });
             }
         }
+        if let Some(actions) = cx.try_global::<ActivityBarActions>() {
+            entries.extend(actions.0.iter().copied().map(ActivityBarEntry::Action));
+        }
         entries.sort_by_key(|entry| {
             self.order
                 .iter()
@@ -250,8 +301,17 @@ impl ActivityBar {
         let Some(entry) = entries.iter().find(|entry| entry.key() == key) else {
             return false;
         };
-        let (action, _, _, focus_handle) = entry.button_state(window, cx);
-        activate_panel_button(&focus_handle, &*action, window, cx);
+        match entry {
+            ActivityBarEntry::Panel { .. } => {
+                let (action, _, _, focus_handle) = entry.button_state(window, cx);
+                if let Some(focus_handle) = focus_handle {
+                    activate_panel_button(&focus_handle, &*action, window, cx);
+                }
+            }
+            ActivityBarEntry::Action(entry) => {
+                activate_action_entry(&self.workspace, *entry, window, cx)
+            }
+        }
         true
     }
 
@@ -262,23 +322,44 @@ impl ActivityBar {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let key = entry.key();
-        let (action, tooltip, is_active, focus_handle) = entry.button_state(window, cx);
+        let (action, tooltip, mut is_active, focus_handle) = entry.button_state(window, cx);
+        if let ActivityBarEntry::Action(entry) = &entry {
+            is_active = is_open(&self.workspace, *entry, cx);
+        }
         let (icon, icon_tooltip) = match &entry {
             ActivityBarEntry::Panel {
                 icon, icon_tooltip, ..
             } => (*icon, *icon_tooltip),
+            ActivityBarEntry::Action(entry) => (entry.icon, entry.tooltip),
         };
         let badge_count = match &entry {
             ActivityBarEntry::Panel { panel, .. } => panel
                 .icon_label(window, cx)
                 .and_then(|label| label.parse::<usize>().ok()),
+            ActivityBarEntry::Action(_) => None,
         };
+        let click: Box<dyn Fn(&mut Window, &mut App)> = match &entry {
+            ActivityBarEntry::Panel { .. } => {
+                let action = action.boxed_clone();
+                Box::new(move |window, cx| {
+                    if let Some(focus_handle) = &focus_handle {
+                        activate_panel_button(focus_handle, &*action, window, cx);
+                    }
+                })
+            }
+            ActivityBarEntry::Action(entry) => {
+                let entry = *entry;
+                let workspace = self.workspace.clone();
+                Box::new(move |window, cx| activate_action_entry(&workspace, entry, window, cx))
+            }
+        };
+        let click = std::rc::Rc::new(click);
 
         let icon_rems = icon_rems(window, cx);
         let button_height = button_height(window, cx);
         let button = move |is_menu_open: bool| {
             let action = action.boxed_clone();
-            let focus_handle = focus_handle.clone();
+            let click = click.clone();
             let tooltip = tooltip.clone();
             // Include active state in element ID to invalidate the cached
             // tooltip when panel state changes (e.g., via keyboard shortcut)
@@ -289,10 +370,7 @@ impl ActivityBar {
                 .toggle_state(is_active)
                 .tab_index(0isize)
                 .aria_label(i18n::translate(icon_tooltip))
-                .on_click({
-                    let action = action.boxed_clone();
-                    move |_, window, cx| activate_panel_button(&focus_handle, &*action, window, cx)
-                })
+                .on_click(move |_, window, cx| click(window, cx))
                 .when(!is_menu_open, |this| {
                     this.tooltip(move |_window, cx| {
                         Tooltip::for_action(tooltip.clone(), &*action, cx)
@@ -300,62 +378,107 @@ impl ActivityBar {
                 })
         };
 
+        let position = self
+            .order
+            .iter()
+            .position(|ordered| ordered == key)
+            .unwrap_or(self.order.len());
+        let drop_indicator_above = move |dragged: &DraggedActivityBarEntry, order: &[String]| {
+            order
+                .iter()
+                .position(|ordered| ordered == dragged.key)
+                .is_none_or(|dragged_position| position < dragged_position)
+        };
+        let order = self.order.clone();
+        let on_drop = cx.listener(move |this, dragged: &DraggedActivityBarEntry, window, cx| {
+            this.move_entry(dragged.key, key, window, cx);
+        });
+        let draggable = move |is_menu_open: bool| {
+            div()
+                .id(SharedString::from(format!("activity-bar-entry-{key}")))
+                .relative()
+                .rounded_md()
+                .on_drag(DraggedActivityBarEntry { key, icon }, |entry, _, _, cx| {
+                    cx.new(|_| entry.clone())
+                })
+                .drag_over::<DraggedActivityBarEntry>(move |style, dragged, _, cx| {
+                    let colors = cx.theme().colors();
+                    let style = style
+                        .bg(colors.drop_target_background)
+                        .border_color(colors.drop_target_border);
+                    if drop_indicator_above(dragged, &order) {
+                        style.border_t_2()
+                    } else {
+                        style.border_b_2()
+                    }
+                })
+                .on_drop(on_drop)
+                .child(button(is_menu_open))
+                .when_some(badge_count, |this, count| {
+                    this.child(CountBadge::new(count))
+                })
+        };
+
         match entry {
             ActivityBarEntry::Panel { dock, panel, .. } => {
                 let workspace = self.workspace.clone();
-                let position = self
-                    .order
-                    .iter()
-                    .position(|ordered| ordered == key)
-                    .unwrap_or(self.order.len());
-                let drop_indicator_above =
-                    move |dragged: &DraggedActivityBarEntry, order: &[String]| {
-                        order
-                            .iter()
-                            .position(|ordered| ordered == dragged.key)
-                            .is_none_or(|dragged_position| position < dragged_position)
-                    };
-                let order = self.order.clone();
                 let (menu_anchor, menu_attach) = menu_anchors(true, cx);
-                let on_drop =
-                    cx.listener(move |this, dragged: &DraggedActivityBarEntry, window, cx| {
-                        this.move_entry(dragged.key, key, window, cx);
-                    });
                 right_click_menu(format!("activity-bar-{key}"))
                     .menu(move |window, cx| {
                         panel_button_context_menu(&panel, &dock, &workspace, window, cx)
                     })
                     .anchor(menu_anchor)
                     .attach(menu_attach)
-                    .trigger(move |is_menu_open, _window, _cx| {
-                        div()
-                            .id(SharedString::from(format!("activity-bar-entry-{key}")))
-                            .relative()
-                            .rounded_md()
-                            .on_drag(DraggedActivityBarEntry { key, icon }, |entry, _, _, cx| {
-                                cx.new(|_| entry.clone())
-                            })
-                            .drag_over::<DraggedActivityBarEntry>(move |style, dragged, _, cx| {
-                                let colors = cx.theme().colors();
-                                let style = style
-                                    .bg(colors.drop_target_background)
-                                    .border_color(colors.drop_target_border);
-                                if drop_indicator_above(dragged, &order) {
-                                    style.border_t_2()
-                                } else {
-                                    style.border_b_2()
-                                }
-                            })
-                            .on_drop(on_drop)
-                            .child(button(is_menu_open))
-                            .when_some(badge_count, |this, count| {
-                                this.child(CountBadge::new(count))
-                            })
-                    })
+                    .trigger(move |is_menu_open, _window, _cx| draggable(is_menu_open))
                     .into_any_element()
             }
+            ActivityBarEntry::Action(_) => draggable(false).into_any_element(),
         }
     }
+}
+
+/// Whether the workspace's active item is the one the entry opens.
+fn is_open(workspace: &WeakEntity<Workspace>, entry: ActivityBarAction, cx: &App) -> bool {
+    workspace.upgrade().is_some_and(|workspace| {
+        workspace
+            .read(cx)
+            .active_item(cx)
+            .is_some_and(|item| (entry.opens)(item.as_ref()))
+    })
+}
+
+/// Opens or focuses the entry's item; when it is already in front, goes back to the item
+/// that was in front before it, as VS Code's button hides its view.
+fn activate_action_entry(
+    workspace: &WeakEntity<Workspace>,
+    entry: ActivityBarAction,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !is_open(workspace, entry, cx) {
+        window.dispatch_action((entry.action)(), cx);
+        return;
+    }
+    workspace
+        .update(cx, |workspace, cx| {
+            let pane = workspace.active_pane().clone();
+            pane.update(cx, |pane, cx| {
+                let active = pane.active_item().map(|item| item.item_id());
+                let previous = pane
+                    .activation_history()
+                    .iter()
+                    .rev()
+                    .filter(|history| Some(history.entity_id) != active)
+                    .find_map(|history| {
+                        pane.items()
+                            .position(|item| item.item_id() == history.entity_id)
+                    });
+                if let Some(index) = previous {
+                    pane.activate_item(index, true, true, window, cx);
+                }
+            })
+        })
+        .log_err();
 }
 
 impl Render for ActivityBar {
@@ -650,5 +773,101 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(stored, r#"["OutlinePanel","ProjectPanel"]"#);
+    }
+
+    actions!(activity_bar_test, [OpenPage]);
+
+    struct Page<const INDEX: usize> {
+        focus_handle: FocusHandle,
+    }
+
+    impl<const INDEX: usize> EventEmitter<()> for Page<INDEX> {}
+
+    impl<const INDEX: usize> Focusable for Page<INDEX> {
+        fn focus_handle(&self, _cx: &App) -> FocusHandle {
+            self.focus_handle.clone()
+        }
+    }
+
+    impl<const INDEX: usize> Render for Page<INDEX> {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().track_focus(&self.focus_handle(cx))
+        }
+    }
+
+    impl<const INDEX: usize> crate::Item for Page<INDEX> {
+        type Event = ();
+
+        fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+            "page".into()
+        }
+    }
+
+    #[test]
+    fn test_new_entries_follow_their_neighbor_in_a_stored_order() {
+        let mut order = vec!["AgentPanel".to_string(), "DebugPanel".to_string()];
+        add_missing_entries(&mut order);
+        let debug = order.iter().position(|key| key == "DebugPanel").unwrap();
+        assert_eq!(order[debug + 1], "Extensions");
+        assert_eq!(order.len(), DEFAULT_ORDER.len());
+    }
+
+    #[gpui::test]
+    async fn test_action_entry_opens_its_item_and_goes_back(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            register_activity_bar_action(
+                ActivityBarAction {
+                    key: "Extensions",
+                    icon: IconName::Blocks,
+                    tooltip: "Extensions",
+                    action: || OpenPage.boxed_clone(),
+                    opens: |item| item.downcast::<Page<1>>().is_some(),
+                },
+                cx,
+            )
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            crate::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.register_action(|workspace, _: &OpenPage, window, cx| {
+                let page = cx.new(|cx| Page::<1> {
+                    focus_handle: cx.focus_handle(),
+                });
+                workspace.add_item_to_active_pane(Box::new(page), None, true, window, cx);
+            });
+            let first = cx.new(|cx| Page::<0> {
+                focus_handle: cx.focus_handle(),
+            });
+            workspace.add_item_to_active_pane(Box::new(first), None, true, window, cx);
+        });
+        cx.run_until_parked();
+        let activity_bar = workspace.read_with(cx, |workspace, _| workspace.activity_bar().clone());
+        let front_is_page = |cx: &mut gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_item(cx)
+                    .is_some_and(|item| item.downcast::<Page<1>>().is_some())
+            })
+        };
+
+        activity_bar.update_in(cx, |activity_bar, window, cx| {
+            assert_eq!(activity_bar.entry_keys(window, cx), ["Extensions"]);
+            assert!(activity_bar.activate_entry("Extensions", window, cx));
+        });
+        cx.run_until_parked();
+        assert!(front_is_page(cx));
+
+        activity_bar.update_in(cx, |activity_bar, window, cx| {
+            activity_bar.activate_entry("Extensions", window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!front_is_page(cx));
     }
 }
