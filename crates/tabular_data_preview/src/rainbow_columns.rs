@@ -4,7 +4,10 @@
 use std::{ops::Range, sync::Arc};
 
 use editor::{Addon, Editor, EditorEvent, HighlightKey};
-use gpui::{App, AppContext as _, Context, Entity, HighlightStyle, Subscription, Task, Window};
+use gpui::{
+    App, AppContext as _, ClipboardItem, Context, Entity, HighlightStyle, Subscription, Task,
+    Window, actions,
+};
 use i18n::t;
 use language::{Diagnostic, DiagnosticEntry, DiagnosticMessage, DiagnosticSet, LanguageServerId};
 use lsp::DiagnosticSeverity;
@@ -20,6 +23,14 @@ const SPARE_ROWS: u32 = 20;
 
 /// The rows that begin inside a quoted field, in order, with the field's column.
 type QuotedRows = Arc<Vec<(u32, usize)>>;
+
+actions!(
+    csv,
+    [
+        /// Copies the CSV or TSV file as a Markdown table.
+        CopyAsMarkdownTable
+    ]
+);
 
 #[derive(Default)]
 struct RainbowColumns {
@@ -47,6 +58,12 @@ pub(crate) fn init(cx: &mut App) {
             return;
         }
         editor.register_addon(RainbowColumns::default());
+        let weak = cx.weak_entity();
+        editor
+            .register_action(move |_: &CopyAsMarkdownTable, _, cx| {
+                weak.update(cx, copy_as_markdown_table).ok();
+            })
+            .detach();
         cx.subscribe_self(|editor, event, cx| {
             if matches!(
                 event,
@@ -204,6 +221,70 @@ fn report_uneven_rows(
     buffer.update(cx, |buffer, cx| {
         buffer.update_diagnostics(LINT_ID, diagnostics, cx)
     });
+}
+
+/// The records as a Markdown table whose first is the header. A quoted field loses its quotes,
+/// and what would end a cell or a row is escaped.
+fn markdown_table(text: &str, separator: char) -> String {
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut quoted = None;
+    for line in text.lines() {
+        if quoted.is_none() && line.is_empty() {
+            continue;
+        }
+        let continues = quoted.is_some();
+        let (fields, left_open) = split_line(line, separator, quoted);
+        quoted = left_open;
+        if !continues {
+            records.push(Vec::new());
+        }
+        let Some(record) = records.last_mut() else {
+            continue;
+        };
+        for (column, range) in fields {
+            match record.get_mut(column) {
+                Some(field) => {
+                    field.push('\n');
+                    field.push_str(&line[range]);
+                }
+                None => record.push(line[range].to_string()),
+            }
+        }
+    }
+    let width = records.iter().map(Vec::len).max().unwrap_or(0);
+    let mut table = String::new();
+    for (index, record) in records.iter().enumerate() {
+        table.push('|');
+        for column in 0..width {
+            let field = record.get(column).map_or("", String::as_str);
+            let field = field
+                .strip_prefix('"')
+                .and_then(|field| field.strip_suffix('"'))
+                .map_or_else(|| field.to_string(), |field| field.replace("\"\"", "\""));
+            table.push(' ');
+            table.push_str(&field.replace('|', "\\|").replace('\n', "<br>"));
+            table.push_str(" |");
+        }
+        table.push('\n');
+        if index == 0 {
+            table.push('|');
+            table.push_str(&" --- |".repeat(width));
+            table.push('\n');
+        }
+    }
+    table
+}
+
+fn copy_as_markdown_table(editor: &mut Editor, cx: &mut Context<Editor>) {
+    let Some(separator) = editor
+        .addon::<RainbowColumns>()
+        .filter(|state| state.version.is_some())
+        .map(|state| state.separator)
+    else {
+        return;
+    };
+    let text = editor.buffer().read(cx).snapshot(cx).text();
+    cx.write_to_clipboard(ClipboardItem::new_string(markdown_table(&text, separator)));
 }
 
 fn column_style(color: usize, cx: &App) -> HighlightStyle {
@@ -456,6 +537,14 @@ mod tests {
     fn test_rows_with_another_number_of_fields() {
         let text = "a,b\n1,2\n\n3\n4,\"x\ny\",z\n5,6\n";
         assert_eq!(uneven_rows(text.split('\n'), ','), [(3, 1), (4, 3)]);
+    }
+
+    #[test]
+    fn test_markdown_table() {
+        assert_eq!(
+            markdown_table("a,b\r\n\"x,y\",\"p|q\nr\"\n1\n", ','),
+            "| a | b |\n| --- | --- |\n| x,y | p\\|q<br>r |\n| 1 |  |\n"
+        );
     }
 
     #[test]
