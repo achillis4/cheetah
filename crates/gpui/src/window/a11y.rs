@@ -101,6 +101,9 @@
 use crate::*;
 
 pub(crate) mod debug;
+mod text;
+
+pub use text::{AccessibleLine, AccessiblePosition, AccessibleText};
 
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
 use accesskit::{Action, NodeId, TreeUpdate};
@@ -211,6 +214,11 @@ impl A11y {
     /// for more commentary.
     pub(crate) fn sync_active_flag(&mut self) {
         self.active_this_frame = self.is_enabled() && self.active_flag.load(Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn force_active(&mut self) {
+        self.active_flag.store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn is_enabled(&self) -> bool {

@@ -1027,5 +1027,6 @@
   "The address of a JSON index of extensions that use Cheetah's API, shown on the\nExtensions page beside Zed's registry.\n\nDefault: Cheetah's registry, at github.com/achillis4/cheetah-extensions": "使用 Cheetah API 的扩展的 JSON 索引地址，其中的扩展与 Zed 扩展库一起显示在扩展页面。\n\n默认值：Cheetah 的扩展库（github.com/achillis4/cheetah-extensions）",
   "A language server that supports inline completion, and its arguments. GitHub\nCopilot's is used if this is empty.\n\nDefault: []": "支持行内补全的语言服务器及其参数。留空时使用 GitHub Copilot 的服务器。\n\n默认值：[]",
   "Suggestions shown at the cursor while typing.": "输入时在光标处显示的建议。",
-  "Whether to suggest text while typing. The text of the file being edited is sent to the\nsuggestion service.\n\nDefault: false": "是否在输入时给出建议。正在编辑的文件内容会发送给建议服务。\n\n默认值：false"
+  "Whether to suggest text while typing. The text of the file being edited is sent to the\nsuggestion service.\n\nDefault: false": "是否在输入时给出建议。正在编辑的文件内容会发送给建议服务。\n\n默认值：false",
+  "Whether to play a sound when the cursor moves to a line with an error, a warning, a\nbreakpoint or a folded region.\n\nDefault: false": "光标移到有错误、警告、断点或折叠区域的行时是否播放声音。\n\n默认值：false"
 }

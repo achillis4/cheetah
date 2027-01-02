@@ -354,6 +354,8 @@ pub struct EditorElement {
     editor: Entity<Editor>,
     style: EditorStyle,
     split_side: Option<SplitSide>,
+    /// Off for a minimap, which shows the same text as its editor.
+    pub(crate) accessible: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,6 +404,7 @@ impl EditorElement {
             editor: editor.clone(),
             style,
             split_side: None,
+            accessible: true,
         }
     }
 
@@ -8306,7 +8309,32 @@ impl Element for EditorElement {
     type PrepaintState = EditorLayout;
 
     fn id(&self) -> Option<ElementId> {
-        None
+        Some(ElementId::NamedInteger(
+            "editor-text".into(),
+            self.editor.entity_id().as_u64(),
+        ))
+    }
+
+    fn a11y_role(&self) -> Option<gpui::accesskit::Role> {
+        self.accessible
+            .then_some(gpui::accesskit::Role::MultilineTextInput)
+    }
+
+    fn a11y_synthetic_children(
+        &mut self,
+        prepaint: &mut Self::PrepaintState,
+        builder: &mut gpui::A11ySubtreeBuilder,
+    ) {
+        if let Some(text) = &prepaint.accessible_text {
+            text.push_into(builder);
+        }
+        if matches!(prepaint.mode, EditorMode::SingleLine) {
+            let node = builder.parent_node();
+            node.set_role(gpui::accesskit::Role::TextInput);
+            if let Some(placeholder) = prepaint.position_map.snapshot.placeholder_text() {
+                node.set_label(placeholder);
+            }
+        }
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
@@ -9784,7 +9812,16 @@ impl Element for EditorElement {
                         editor.last_horizontal_scrollbar_visible = visible_horizontal_scrollbar;
                     });
 
+                    let accessible_text = window.is_a11y_active().then(|| {
+                        accessible_text(
+                            self.editor.read(cx),
+                            &position_map.snapshot,
+                            start_row..end_row,
+                        )
+                    });
+
                     EditorLayout {
+                        accessible_text,
                         mode,
                         position_map,
                         visible_display_row_range: start_row..end_row,
@@ -9838,7 +9875,7 @@ impl Element for EditorElement {
 
     fn paint(
         &mut self,
-        _: Option<&GlobalElementId>,
+        global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&gpui::InspectorElementId>,
         bounds: Bounds<gpui::Pixels>,
         _: &mut Self::RequestLayoutState,
@@ -9846,6 +9883,12 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(global_id) = global_id
+            && !layout.mode.is_minimap()
+        {
+            let focus_handle = self.editor.focus_handle(cx);
+            window.set_a11y_focus(global_id, &focus_handle);
+        }
         if !layout.mode.is_minimap() {
             let focus_handle = self.editor.focus_handle(cx);
             let key_context = self
@@ -10003,7 +10046,78 @@ impl IntoElement for EditorElement {
     }
 }
 
+/// The most lines given to screen readers at once.
+const ACCESSIBLE_LINES: u32 = 1000;
+
+/// The lines in view, and through to the selection, with folded lines left out.
+fn accessible_text(
+    editor: &Editor,
+    snapshot: &EditorSnapshot,
+    visible: Range<DisplayRow>,
+) -> gpui::AccessibleText {
+    let buffer = snapshot.buffer_snapshot();
+    let selection = editor.selections.newest_anchor();
+    let head = selection.head().to_point(&buffer);
+    let anchor = selection.tail().to_point(&buffer);
+    let buffer_row = |row: DisplayRow| {
+        snapshot
+            .display_point_to_point(DisplayPoint::new(row, 0), Bias::Left)
+            .row
+    };
+    let mut first = buffer_row(visible.start).min(head.row).min(anchor.row);
+    let mut last = buffer_row(DisplayRow(visible.end.0.saturating_sub(1)))
+        .max(head.row)
+        .max(anchor.row);
+    if last - first >= ACCESSIBLE_LINES {
+        first = head.row.saturating_sub(ACCESSIBLE_LINES / 2);
+        last = (first + ACCESSIBLE_LINES - 1).min(buffer.max_point().row);
+    }
+
+    let mut lines = Vec::new();
+    let mut rows = Vec::new();
+    for row in first..=last {
+        let start = Point::new(row, 0);
+        let display_row = snapshot.point_to_display_point(start, Bias::Left).row();
+        if buffer_row(display_row) != row {
+            continue;
+        }
+        let end = Point::new(row, buffer.line_len(MultiBufferRow(row)));
+        let mut text = buffer.text_for_range(start..end).collect::<String>();
+        if snapshot.display_snapshot.masked {
+            text = "•".repeat(text.chars().count());
+        }
+        lines.push(gpui::AccessibleLine {
+            key: row as u64,
+            text,
+        });
+        rows.push(row);
+    }
+
+    // A position outside these lines, or inside a fold, goes to the nearest one shown.
+    let position = |point: Point| {
+        let line = rows
+            .partition_point(|&row| row <= point.row)
+            .saturating_sub(1);
+        let character = if rows.get(line) == Some(&point.row) {
+            let start = Point::new(point.row, 0);
+            buffer
+                .text_for_range(start..point)
+                .flat_map(str::chars)
+                .count()
+        } else {
+            0
+        };
+        gpui::AccessiblePosition { line, character }
+    };
+    gpui::AccessibleText {
+        anchor: position(anchor),
+        head: position(head),
+        lines,
+    }
+}
+
 pub struct EditorLayout {
+    accessible_text: Option<gpui::AccessibleText>,
     position_map: Rc<PositionMap>,
     hitbox: Hitbox,
     gutter_hitbox: Hitbox,
@@ -11188,6 +11302,48 @@ mod tests {
     use std::num::NonZeroU32;
     use text::PointUtf16;
     use util::test::sample_text;
+
+    #[gpui::test]
+    async fn test_text_for_screen_readers(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let mut cx = crate::test::editor_test_context::EditorTestContext::new(cx).await;
+        cx.set_state("one two\n«thrˇ»ee");
+        cx.update(|window, _| window.activate_a11y());
+        cx.run_until_parked();
+
+        let tree = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        // The dump puts the node's properties beside or under where it came from.
+        let property = |node: &serde_json::Value, name: &str| {
+            node.get(name)
+                .or_else(|| node.get("aria").and_then(|aria| aria.get(name)))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let (editor_id, editor) = nodes
+            .iter()
+            .find(|(_, node)| property(node, "role") == "MultilineTextInput")
+            .unwrap();
+        assert_eq!(tree["gpui_focus"], editor_id.as_str());
+        let selection = property(editor, "text_selection");
+        let text_at = |position: &serde_json::Value| {
+            let run = &nodes[position["node"].as_str().unwrap()];
+            (
+                property(run, "value"),
+                position["character"].as_u64().unwrap(),
+            )
+        };
+        assert_eq!(text_at(&selection["anchor"]), ("three".into(), 0));
+        assert_eq!(text_at(&selection["focus"]), ("three".into(), 3));
+        assert!(
+            nodes
+                .values()
+                .any(|node| property(node, "value") == "one two\n")
+        );
+    }
 
     #[gpui::test]
     fn test_highlight_underlines_are_only_hidden_in_minimap(cx: &mut TestAppContext) {

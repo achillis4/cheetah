@@ -11,6 +11,7 @@
 //! All other submodules and structs are mostly concerned with holding editor data about the way it displays current buffer region(s).
 //!
 //! If you're looking to improve Vim mode, you should check out Vim crate that wraps Editor and overrides its behavior.
+mod accessibility_sounds;
 pub mod actions;
 pub mod blink_manager;
 mod bracket_colorization;
@@ -934,6 +935,9 @@ struct SettledScrollRange {
 ///
 /// See the [module level documentation](self) for more information.
 pub struct Editor {
+    /// The row last checked for a sound, and what was found there.
+    signaled_row: Option<u32>,
+    last_signal: Option<accessibility_sounds::LineSignal>,
     focus_handle: FocusHandle,
     last_focused_descendant: Option<WeakFocusHandle>,
     /// The text buffer being edited
@@ -2295,6 +2299,8 @@ impl Editor {
         }
 
         let mut editor = Self {
+            signaled_row: None,
+            last_signal: None,
             focus_handle,
             show_cursor_when_unfocused: false,
             last_focused_descendant: None,
@@ -12374,7 +12380,9 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        EditorElement::new(&cx.entity(), self.create_style(cx))
+        let mut element = EditorElement::new(&cx.entity(), self.create_style(cx));
+        element.accessible = !self.mode.is_minimap();
+        element
     }
 }
 

@@ -232,6 +232,22 @@ fn node_to_json(
         aria.insert("on_action".into(), json!(on_action));
     }
 
+    if let Some(selection) = node.text_selection() {
+        let position = |position: accesskit::TextPosition| {
+            json!({
+                "node": ephemeral.get(&position.node),
+                "character": position.character_index,
+            })
+        };
+        aria.insert(
+            "text_selection".into(),
+            json!({
+                "anchor": position(selection.anchor),
+                "focus": position(selection.focus),
+            }),
+        );
+    }
+
     // String properties.
     if let Some(v) = node.label() {
         aria.insert("label".into(), json!(v));

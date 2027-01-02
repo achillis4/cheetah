@@ -66,7 +66,7 @@ use uuid::Uuid;
 pub(crate) mod a11y;
 mod prompts;
 
-pub use a11y::A11ySubtreeBuilder;
+pub use a11y::{A11ySubtreeBuilder, AccessibleLine, AccessiblePosition, AccessibleText};
 
 use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
@@ -6939,6 +6939,26 @@ impl Window {
     /// See the [accessibility guide](crate::_accessibility) for an overview.
     pub fn is_a11y_active(&self) -> bool {
         self.a11y.is_active()
+    }
+
+    /// Reports the element with this id as focused, if `focus_handle` is. For elements that
+    /// don't track focus through [`Interactivity`]; call it while painting.
+    pub fn set_a11y_focus(&mut self, global_id: &GlobalElementId, focus_handle: &FocusHandle) {
+        if !self.a11y.is_active() {
+            return;
+        }
+        let node_id = global_id.accesskit_node_id();
+        self.a11y.set_focusable(node_id, focus_handle.id);
+        if focus_handle.is_focused(self) {
+            self.a11y.set_focus(node_id);
+        }
+    }
+
+    /// Builds the accessibility tree from now on, as if a screen reader had connected.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn activate_a11y(&mut self) {
+        self.a11y.force_active();
+        self.refresh();
     }
 
     /// Debug representation of the last frame's accessibility information.

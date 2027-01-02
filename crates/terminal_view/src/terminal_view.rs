@@ -101,6 +101,8 @@ actions!(
     [
         /// Reruns the last executed task in the terminal.
         RerunTask,
+        /// Opens the terminal's output, scrollback included, as text to read.
+        OpenAccessibleView,
     ]
 );
 
@@ -941,6 +943,41 @@ impl TerminalView {
         cx.notify();
     }
 
+    fn open_accessible_view(
+        &mut self,
+        _: &OpenAccessibleView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.terminal.read(cx).get_content();
+        let text = text.trim_end();
+        let workspace = self.workspace.clone();
+        let buffer = cx.new(|cx| {
+            let mut buffer = language::Buffer::local(text, cx);
+            buffer.set_capability(language::Capability::ReadOnly, cx);
+            buffer
+        });
+        // The terminal is being updated, and may be what the workspace activates away from.
+        cx.defer_in(window, move |_, window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    let project = workspace.project().clone();
+                    let buffer = cx.new(|cx| {
+                        editor::MultiBuffer::singleton(buffer, cx)
+                            .with_title(t!("Terminal Output").to_string())
+                    });
+                    let editor = cx.new(|cx| {
+                        let mut editor = Editor::for_multibuffer(buffer, Some(project), window, cx);
+                        editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+                        editor
+                    });
+                    workspace.add_item_to_center(Box::new(editor), window, cx);
+                    cx.notify();
+                })
+                .log_err();
+        });
+    }
+
     /// Specific handler for the [`editor::actions::Copy`] action in order for
     /// the `Edit > Copy` menu item to not be disabled, as the app expects a
     /// handler for this action in order to enable/disable the menu item.
@@ -1405,6 +1442,7 @@ impl Render for TerminalView {
             .relative()
             .track_focus(&self.focus_handle(cx))
             .key_context(self.dispatch_context(cx))
+            .on_action(cx.listener(TerminalView::open_accessible_view))
             .on_action(cx.listener(TerminalView::send_text))
             .on_action(cx.listener(TerminalView::send_keystroke))
             .on_action(cx.listener(TerminalView::copy))

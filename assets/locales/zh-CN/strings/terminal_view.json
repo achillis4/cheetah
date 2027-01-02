@@ -27,5 +27,6 @@
   "Terminal Panel": "终端面板",
   "Terminate": "终止",
   "pane|Zoom In": "最大化窗格",
-  "pane|Zoom Out": "还原窗格"
+  "pane|Zoom Out": "还原窗格",
+  "Terminal Output": "终端输出"
 }

@@ -31,6 +31,7 @@ use crate::{BlockContext, BlockProperties, ContentMode, TerminalMode, TerminalVi
 
 /// The information generated during layout that is necessary for painting.
 pub struct LayoutState {
+    accessible_text: Option<gpui::AccessibleText>,
     hitbox: Hitbox,
     batched_text_runs: Vec<BatchedTextRun>,
     block_element_rects: Vec<BlockElementLayoutRect>,
@@ -389,6 +390,73 @@ fn merge_background_regions(regions: Vec<BackgroundRegion>) -> Vec<BackgroundReg
     merged
 }
 
+/// The grid in view, with the cursor as the caret, for screen readers.
+fn accessible_text(content: &terminal::Content) -> gpui::AccessibleText {
+    let screen_top = -(content.display_offset as i32);
+    // Counted from the top of the history, so that a line keeps its key as it scrolls.
+    let history = content.total_lines.saturating_sub(content.screen_lines) as i64;
+    let mut lines = (0..content.screen_lines as i32)
+        .map(|row| gpui::AccessibleLine {
+            key: (history + (screen_top + row) as i64) as u64,
+            text: String::new(),
+        })
+        .collect::<Vec<_>>();
+    // Characters before each column, to place the cursor and selection.
+    let mut columns = vec![Vec::new(); lines.len()];
+    for cell in &content.cells {
+        let Ok(row) = usize::try_from(cell.point.line - screen_top) else {
+            continue;
+        };
+        let (Some(line), Some(columns)) = (lines.get_mut(row), columns.get_mut(row)) else {
+            continue;
+        };
+        let count = line.text.chars().count();
+        columns.resize(cell.point.column + 1, count);
+        if !cell.is_wide_char_spacer() {
+            line.text.push(cell.character());
+            line.text.extend(cell.zerowidth().into_iter().flatten());
+        }
+    }
+
+    let position = |point: terminal::Point| {
+        let row = (point.line - screen_top).clamp(0, lines.len().saturating_sub(1) as i32) as usize;
+        let character = columns
+            .get(row)
+            .and_then(|columns| columns.get(point.column).or(columns.last()))
+            .copied()
+            .unwrap_or(0);
+        gpui::AccessiblePosition {
+            line: row,
+            character,
+        }
+    };
+    let cursor = position(content.cursor.point);
+    let (anchor, head) = match &content.selection {
+        Some(selection) => {
+            let mut end = position(selection.end);
+            // The selection includes its last cell.
+            end.character += 1;
+            (position(selection.start), end)
+        }
+        None => (cursor, cursor),
+    };
+    for (index, line) in lines.iter_mut().enumerate() {
+        let mut length = line.text.trim_end().chars().count();
+        // The blank cells after the text aren't read, but the cursor may be among them.
+        for position in [anchor, head] {
+            if position.line == index {
+                length = length.max(position.character);
+            }
+        }
+        line.text = line.text.chars().take(length).collect();
+    }
+    gpui::AccessibleText {
+        lines,
+        anchor,
+        head,
+    }
+}
+
 /// The GPUI element that paints the terminal.
 /// We need to keep a reference to the model for mouse events, do we need it for any other terminal stuff, or can we move that to connection?
 pub struct TerminalElement {
@@ -420,7 +488,7 @@ impl TerminalElement {
         block_below_cursor: Option<Rc<BlockProperties>>,
         mode: TerminalMode,
     ) -> TerminalElement {
-        TerminalElement {
+        let mut element = TerminalElement {
             terminal,
             terminal_view,
             focused,
@@ -430,7 +498,10 @@ impl TerminalElement {
             mode,
             interactivity: Default::default(),
         }
-        .track_focus(&focus)
+        .track_focus(&focus);
+        // An id and a role put the terminal into the accessibility tree.
+        element.interactivity.element_id = Some("terminal-grid".into());
+        element
     }
 
     pub fn layout_grid<T: TerminalLayoutCell>(
@@ -1136,6 +1207,20 @@ impl Element for TerminalElement {
         None
     }
 
+    fn a11y_role(&self) -> Option<gpui::accesskit::Role> {
+        Some(gpui::accesskit::Role::Terminal)
+    }
+
+    fn a11y_synthetic_children(
+        &mut self,
+        prepaint: &mut Self::PrepaintState,
+        builder: &mut gpui::A11ySubtreeBuilder,
+    ) {
+        if let Some(text) = &prepaint.accessible_text {
+            text.push_into(builder);
+        }
+    }
+
     fn request_layout(
         &mut self,
         global_id: Option<&GlobalElementId>,
@@ -1603,7 +1688,12 @@ impl Element for TerminalElement {
                     None
                 };
 
+                let accessible_text = window
+                    .is_a11y_active()
+                    .then(|| accessible_text(&self.terminal.read(cx).last_content));
+
                 LayoutState {
+                    accessible_text,
                     hitbox,
                     batched_text_runs,
                     block_element_rects,

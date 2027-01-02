@@ -86,5 +86,9 @@
   "terminal::ToggleViMode": {
     "name": "切换 Vi 模式",
     "description": "切换终端的 Vi 模式。"
+  },
+  "terminal::OpenAccessibleView": {
+    "name": "打开无障碍视图",
+    "description": "将终端输出（包括回滚内容）作为可阅读的文本打开。"
   }
 }

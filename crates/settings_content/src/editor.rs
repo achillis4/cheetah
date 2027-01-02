@@ -21,6 +21,11 @@ pub struct EditorSettingsContent {
     ///
     /// Default: bar
     pub cursor_shape: Option<CursorShape>,
+    /// Whether to play a sound when the cursor moves to a line with an error, a warning, a
+    /// breakpoint or a folded region.
+    ///
+    /// Default: false
+    pub accessibility_sounds: Option<bool>,
     /// Cursor movement animation settings.
     pub cursor_animation: Option<CursorAnimationSettingsContent>,
     /// Determines how snippets are sorted relative to other completion items.
