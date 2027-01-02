@@ -883,11 +883,10 @@ fn prompt_and_open_paths(
     create_new_window: bool,
     cx: &mut App,
 ) {
-    if let Some(workspace_window) =
-        workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx)
-            .into_iter()
-            .next()
-    {
+    // A dragged-out tab's window shows its project's tabs, so a folder opened from it gets a
+    // window of its own.
+    let create_new_window = create_new_window || is_tab_window_in_front(cx);
+    if let Some(workspace_window) = local_window_in_front(cx) {
         workspace_window
             .update(cx, |multi_workspace, window, cx| {
                 let workspace = multi_workspace.workspace().clone();
@@ -958,7 +957,7 @@ pub fn prompt_for_open_path_and_open(
             if let Some(handle) = multi_workspace_handle {
                 if let Some(task) = handle
                     .update(cx, |multi_workspace, window, cx| {
-                        multi_workspace.open_project(paths, OpenMode::Activate, window, cx)
+                        multi_workspace.open_project_as_configured(paths, window, cx)
                     })
                     .log_err()
                 {
@@ -1032,22 +1031,26 @@ pub fn init(app_state: Arc<AppState>, cx: &mut App) {
         .on_action(|_: &Reload, cx| reload(cx))
         .on_action(|action: &Open, cx: &mut App| {
             let app_state = AppState::global(cx);
-            prompt_and_open_paths(
-                app_state,
-                PathPromptOptions {
-                    files: true,
-                    directories: true,
-                    multiple: true,
-                    prompt: None,
-                },
-                action.create_new_window.unwrap_or_else(|| {
-                    matches!(
-                        WorkspaceSettings::get_global(cx).default_open_behavior,
-                        DefaultOpenBehavior::NewWindow
-                    )
-                }),
-                cx,
-            );
+            let create_new_window = action.create_new_window.unwrap_or_else(|| {
+                matches!(
+                    WorkspaceSettings::get_global(cx).default_open_behavior,
+                    DefaultOpenBehavior::NewWindow
+                )
+            });
+            // Deferred so that the window the action came from can be updated.
+            cx.defer(move |cx| {
+                prompt_and_open_paths(
+                    app_state,
+                    PathPromptOptions {
+                        files: true,
+                        directories: true,
+                        multiple: true,
+                        prompt: None,
+                    },
+                    create_new_window,
+                    cx,
+                );
+            });
         })
         .on_action(|_: &OpenFiles, cx: &mut App| {
             let directories = cx.can_select_mixed_files_and_dirs();
@@ -9422,6 +9425,24 @@ fn workspace_is_at_location(
         },
         _ => false,
     }
+}
+
+/// The local project window the user is in, or was in last.
+fn local_window_in_front(cx: &App) -> Option<WindowHandle<MultiWorkspace>> {
+    let windows = workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx);
+    cx.active_window()
+        .into_iter()
+        .chain(cx.window_stack().into_iter().flatten())
+        .filter_map(|window| window.downcast::<MultiWorkspace>())
+        .find(|window| windows.contains(window))
+        .or_else(|| windows.first().copied())
+}
+
+fn is_tab_window_in_front(cx: &App) -> bool {
+    cx.active_window()
+        .and_then(|window| window.downcast::<MultiWorkspace>())
+        .and_then(|window| window.read(cx).ok())
+        .is_some_and(|window| window.workspace().read(cx).is_tab_window())
 }
 
 pub fn workspace_windows_for_location(

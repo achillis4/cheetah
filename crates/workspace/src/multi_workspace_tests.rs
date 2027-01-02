@@ -1532,3 +1532,56 @@ async fn test_empty_workspace_is_kept_once_it_gets_a_folder(cx: &mut TestAppCont
         mw.assert_project_group_key_integrity(cx).unwrap();
     });
 }
+
+#[gpui::test]
+async fn test_opened_folder_replaces_or_joins_the_windows_project(cx: &mut TestAppContext) {
+    init_test(cx);
+    let app_state = cx.update(AppState::test);
+    let fs = app_state.fs.as_fake();
+    for folder in [path!("/project_a"), path!("/project_b"), path!("/project_c")] {
+        fs.insert_tree(folder, json!({ "file.txt": "" })).await;
+    }
+    let project = Project::test(app_state.fs.clone(), [path!("/project_a").as_ref()], cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    cx.run_until_parked();
+
+    let open = |folder: &str, cx: &mut VisualTestContext| {
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.open_project_as_configured(vec![PathBuf::from(folder)], window, cx)
+        })
+    };
+    let folders = |cx: &mut VisualTestContext| {
+        multi_workspace.read_with(cx, |multi_workspace, cx| {
+            let mut folders = multi_workspace
+                .workspaces()
+                .flat_map(|workspace| workspace.read(cx).root_paths(cx))
+                .collect::<Vec<_>>();
+            folders.sort();
+            folders
+        })
+    };
+
+    open(path!("/project_b"), cx).await.unwrap();
+    cx.run_until_parked();
+    assert_eq!(folders(cx), [Path::new(path!("/project_b")).into()]);
+
+    cx.update(|_, cx| {
+        use gpui::UpdateGlobal as _;
+        SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.workspace.default_open_behavior =
+                    Some(settings::DefaultOpenBehavior::AddToWindow);
+            });
+        });
+    });
+    open(path!("/project_c"), cx).await.unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        folders(cx),
+        [
+            Path::new(path!("/project_b")).into(),
+            Path::new(path!("/project_c")).into()
+        ]
+    );
+}

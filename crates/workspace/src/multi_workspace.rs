@@ -1,5 +1,7 @@
+use crate::WorkspaceSettings;
 use anyhow::{Context as _, Result};
 use fs::Fs;
+use settings::{DefaultOpenBehavior, Settings as _};
 
 use gpui::{
     App, Context, Entity, EntityId, EventEmitter, ManagedView, Render, Subscription, Task, TaskExt,
@@ -1552,6 +1554,37 @@ impl MultiWorkspace {
             } else {
                 Ok(workspace)
             }
+        })
+    }
+}
+
+impl MultiWorkspace {
+    /// Opens `paths` as `default_open_behavior` says for the window that is asked: in place
+    /// of its project, or beside it.
+    pub fn open_project_as_configured(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Workspace>>> {
+        let previous = self.workspace().clone();
+        let replaces = WorkspaceSettings::get_global(cx).default_open_behavior
+            != DefaultOpenBehavior::AddToWindow
+            && !previous
+                .read(cx)
+                .project_group_key(cx)
+                .path_list()
+                .is_empty();
+        let opened = self.open_project(paths, OpenMode::Activate, window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let opened = opened.await?;
+            if replaces && opened != previous {
+                this.update_in(cx, |this, window, cx| {
+                    this.remove([previous], RemovalIntent::CloseProject, window, cx)
+                })?
+                .await?;
+            }
+            Ok(opened)
         })
     }
 }

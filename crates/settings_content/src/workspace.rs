@@ -506,10 +506,13 @@ pub enum CliDefaultOpenBehavior {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum DefaultOpenBehavior {
-    /// Open projects in the current Cheetah window.
+    /// Open projects in the current Cheetah window, in place of its project, as VS Code does.
     #[default]
-    #[strum(serialize = "Add to Existing Window")]
+    #[strum(serialize = "Replace in Existing Window")]
     ExistingWindow,
+    /// Add projects to the current Cheetah window, beside the ones it has.
+    #[strum(serialize = "Add to Existing Window")]
+    AddToWindow,
     /// Open projects in a new window.
     #[strum(serialize = "Open a New Window")]
     NewWindow,

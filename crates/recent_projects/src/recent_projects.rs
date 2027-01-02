@@ -495,7 +495,7 @@ pub fn init(cx: &mut App) {
             add_wsl_distro(fs, &open_wsl.distro, cx);
             let requesting_window =
                 match workspace::WorkspaceSettings::get_global(cx).default_open_behavior {
-                    DefaultOpenBehavior::ExistingWindow => {
+                    DefaultOpenBehavior::ExistingWindow | DefaultOpenBehavior::AddToWindow => {
                         window.window_handle().downcast::<MultiWorkspace>()
                     }
                     DefaultOpenBehavior::NewWindow => None,
