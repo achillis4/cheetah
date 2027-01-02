@@ -90,6 +90,11 @@ pub struct WorkspaceSettingsContent {
     /// Default: 0
     #[serde(serialize_with = "serialize_optional_f32_with_two_decimal_places")]
     pub window_zoom_level: Option<f32>,
+    /// Whether Zoom In and Zoom Out change only the active window, as VS Code's
+    /// `window.zoomPerWindow` does, instead of `window_zoom_level` for every window.
+    ///
+    /// Default: true
+    pub window_zoom_per_window: Option<bool>,
     /// Whether to close the window when using 'close active item' on a workspace with no tabs
     ///
     /// Default: auto ("on" on macOS, "off" otherwise)

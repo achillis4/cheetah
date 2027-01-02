@@ -979,18 +979,44 @@ pub fn prompt_for_open_path_and_open(
     .detach();
 }
 
-/// Zooms every window as `window_zoom_level` says, now and whenever it changes.
+/// Zooms every window as `window_zoom_level` says, now and whenever it changes. A window
+/// zoomed on its own loses that zoom when the level changes or `window_zoom_per_window` is
+/// turned off, as in VS Code.
 fn observe_window_zoom(cx: &mut App) {
-    let mut zoom = window_zoom_factor(WorkspaceSettings::get_global(cx).window_zoom_level);
+    let settings = WorkspaceSettings::get_global(cx);
+    let mut zoom = window_zoom_factor(settings.window_zoom_level);
+    let mut per_window = settings.window_zoom_per_window;
     cx.set_window_zoom(zoom);
     cx.observe_global::<SettingsStore>(move |cx| {
-        let new_zoom = window_zoom_factor(WorkspaceSettings::get_global(cx).window_zoom_level);
-        if new_zoom != zoom {
+        let settings = WorkspaceSettings::get_global(cx);
+        let new_zoom = window_zoom_factor(settings.window_zoom_level);
+        let turned_off = per_window && !settings.window_zoom_per_window;
+        per_window = settings.window_zoom_per_window;
+        if new_zoom != zoom || turned_off {
             zoom = new_zoom;
             cx.set_window_zoom(zoom);
         }
     })
     .detach();
+}
+
+/// Zooming tells the window's observers at once, among them its workspace, so it has to wait
+/// until the workspace is no longer being updated.
+fn defer_window_zoom(zoom: f32, window: &mut Window, cx: &mut App) {
+    window.defer(cx, move |window, cx| window.set_zoom(zoom, cx));
+}
+
+fn window_zoom_key(workspace_id: WorkspaceId) -> String {
+    format!("window_zoom:{}", i64::from(workspace_id))
+}
+
+/// A window's own zoom level, and the `window_zoom_level` it was chosen over: once that
+/// changes, the window's level is forgotten.
+fn stored_window_zoom(value: &str, default_level: f32) -> Option<f32> {
+    let (level, chosen_over) = value.split_once(' ')?;
+    (chosen_over.parse::<f32>().ok()? == default_level)
+        .then(|| level.parse().ok())
+        .flatten()
 }
 
 pub fn init(app_state: Arc<AppState>, cx: &mut App) {
@@ -1943,7 +1969,7 @@ impl Workspace {
         center.set_is_center(true);
         center.mark_positions(cx);
 
-        Workspace {
+        let workspace = Workspace {
             weak_self: weak_handle.clone(),
             zoomed: None,
             zoomed_position: None,
@@ -2008,7 +2034,9 @@ impl Workspace {
             last_active_project_path: None,
             restoring_workspace: false,
             main_window: None,
-        }
+        };
+        workspace.restore_zoom_of_window(window, cx);
+        workspace
     }
 
     pub fn new_local(
@@ -6411,6 +6439,62 @@ impl Workspace {
 
     pub fn session_id(&self) -> Option<String> {
         self.session_id.clone()
+    }
+
+    /// Zooms only this window by `steps` steps.
+    pub fn step_zoom_of_window(&self, steps: f32, window: &mut Window, cx: &mut App) {
+        let level = step_window_zoom_level(
+            workspace_settings::window_zoom_level_of(window.zoom()),
+            steps,
+        );
+        self.set_zoom_of_window(level, window, cx);
+    }
+
+    /// Returns this window to `window_zoom_level`.
+    pub fn reset_zoom_of_window(&self, window: &mut Window, cx: &mut App) {
+        let level = WorkspaceSettings::get_global(cx).window_zoom_level;
+        self.set_zoom_of_window(level, window, cx);
+    }
+
+    fn set_zoom_of_window(&self, level: f32, window: &mut Window, cx: &mut App) {
+        defer_window_zoom(window_zoom_factor(level), window, cx);
+        let Some(workspace_id) = self.database_id else {
+            return;
+        };
+        let default_level = WorkspaceSettings::get_global(cx).window_zoom_level;
+        let key = window_zoom_key(workspace_id);
+        let kvp = db::kvp::KeyValueStore::global(cx);
+        cx.background_spawn(async move {
+            if level == default_level {
+                kvp.delete_kvp(key).await.log_err();
+            } else {
+                kvp.write_kvp(key, format!("{level} {default_level}"))
+                    .await
+                    .log_err();
+            }
+        })
+        .detach();
+    }
+
+    /// Gives the window the zoom it had when this workspace was last open in one.
+    fn restore_zoom_of_window(&self, window: &mut Window, cx: &mut App) {
+        let settings = WorkspaceSettings::get_global(cx);
+        let default_level = settings.window_zoom_level;
+        // A window already zoomed on its own keeps that when another workspace joins it.
+        if !settings.window_zoom_per_window || window.zoom() != window_zoom_factor(default_level) {
+            return;
+        }
+        let Some(workspace_id) = self.database_id else {
+            return;
+        };
+        let level = db::kvp::KeyValueStore::global(cx)
+            .read_kvp(&window_zoom_key(workspace_id))
+            .log_err()
+            .flatten()
+            .and_then(|value| stored_window_zoom(&value, default_level));
+        if let Some(level) = level {
+            defer_window_zoom(window_zoom_factor(level), window, cx);
+        }
     }
 
     fn save_window_bounds(&self, window: &mut Window, cx: &mut App) -> Task<()> {
@@ -19334,5 +19418,85 @@ mod tests {
         fn set_zoomed(&mut self, zoomed: bool, _: &mut Window, _: &mut Context<Self>) {
             self.zoomed = zoomed;
         }
+    }
+}
+
+#[cfg(test)]
+mod window_zoom_tests {
+    use super::*;
+    use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext};
+
+    fn set_zoom_settings(cx: &mut VisualTestContext, level: f32, per_window: bool) {
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.window_zoom_level = Some(level);
+                    settings.workspace.window_zoom_per_window = Some(per_window);
+                });
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    fn zoom(cx: &mut VisualTestContext) -> f32 {
+        cx.update(|window, _| window.zoom())
+    }
+
+    #[gpui::test]
+    async fn test_windows_zoom_on_their_own(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            observe_window_zoom(cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (first, first_cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let mut first_cx = first_cx.clone();
+        let (_, second_cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let mut second_cx = second_cx.clone();
+
+        first.update_in(&mut first_cx, |workspace, window, cx| {
+            workspace.database_id = Some(WorkspaceId::from_i64(7));
+            workspace.step_zoom_of_window(1., window, cx);
+        });
+        first_cx.run_until_parked();
+        assert_eq!(zoom(&mut first_cx), window_zoom_factor(1.));
+        assert_eq!(zoom(&mut second_cx), 1.);
+
+        // The window gets its zoom back when the workspace opens again.
+        first_cx.update(|window, cx| window.set_zoom(1., cx));
+        first.update_in(&mut first_cx, |workspace, window, cx| {
+            workspace.restore_zoom_of_window(window, cx);
+        });
+        first_cx.run_until_parked();
+        assert_eq!(zoom(&mut first_cx), window_zoom_factor(1.));
+
+        first.update_in(&mut first_cx, |workspace, window, cx| {
+            workspace.reset_zoom_of_window(window, cx);
+        });
+        first_cx.run_until_parked();
+        assert_eq!(zoom(&mut first_cx), 1.);
+
+        first.update_in(&mut first_cx, |workspace, window, cx| {
+            workspace.step_zoom_of_window(2., window, cx);
+        });
+        set_zoom_settings(&mut first_cx, -1., true);
+        assert_eq!(zoom(&mut first_cx), window_zoom_factor(-1.));
+        assert_eq!(zoom(&mut second_cx), window_zoom_factor(-1.));
+        // A level chosen over another default isn't brought back.
+        first.update_in(&mut first_cx, |workspace, window, cx| {
+            workspace.restore_zoom_of_window(window, cx);
+        });
+        assert_eq!(zoom(&mut first_cx), window_zoom_factor(-1.));
+
+        first.update_in(&mut first_cx, |workspace, window, cx| {
+            workspace.step_zoom_of_window(1., window, cx);
+        });
+        set_zoom_settings(&mut first_cx, -1., false);
+        assert_eq!(zoom(&mut first_cx), window_zoom_factor(-1.));
     }
 }

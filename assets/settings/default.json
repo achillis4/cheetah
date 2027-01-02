@@ -306,6 +306,10 @@
   // each step up or down zooms by 20%, up to 500% and down to 30%. Text, icons, spacing and
   // the pages in browser tabs all scale.
   "window_zoom_level": 0,
+  // Whether Zoom In and Zoom Out change only the active window, as VS Code's
+  // `window.zoomPerWindow` does. Reset Zoom returns it to `window_zoom_level`. Turn this off
+  // to zoom every window together.
+  "window_zoom_per_window": true,
   // Whether the window should be closed when using 'close active item' on a window with no tabs.
   // May take 3 values:
   //  1. Use the current platform's convention

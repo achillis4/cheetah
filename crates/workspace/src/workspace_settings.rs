@@ -29,6 +29,15 @@ pub fn window_zoom_factor(level: f32) -> f32 {
         .clamp(MIN_WINDOW_ZOOM, MAX_WINDOW_ZOOM)
 }
 
+/// The level a window zoomed by `factor` is at.
+pub(crate) fn window_zoom_level_of(factor: f32) -> f32 {
+    if !factor.is_finite() || factor <= 0. {
+        return 0.;
+    }
+    // Rounded so that stepping in and out again returns to exactly the same level.
+    (factor.ln() / WINDOW_ZOOM_STEP.ln() * 1000.).round() / 1000.
+}
+
 /// The level `steps` whole steps in (positive) or out (negative) from `level`.
 pub fn step_window_zoom_level(level: f32, steps: f32) -> f32 {
     let level = if level.is_finite() { level } else { 0. };
@@ -52,6 +61,7 @@ pub struct WorkspaceSettings {
     pub reveal_if_open: bool,
     pub drop_target_size: f32,
     pub window_zoom_level: f32,
+    pub window_zoom_per_window: bool,
     pub use_system_path_prompts: bool,
     pub use_system_prompts: bool,
     pub accessible_mode: bool,
@@ -152,6 +162,7 @@ impl Settings for WorkspaceSettings {
             reveal_if_open: workspace.reveal_if_open.unwrap(),
             drop_target_size: workspace.drop_target_size.unwrap(),
             window_zoom_level: workspace.window_zoom_level.unwrap(),
+            window_zoom_per_window: workspace.window_zoom_per_window.unwrap(),
             use_system_path_prompts: workspace.use_system_path_prompts.unwrap(),
             use_system_prompts: workspace.use_system_prompts.unwrap(),
             accessible_mode: workspace.accessible_mode.unwrap(),

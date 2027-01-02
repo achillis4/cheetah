@@ -961,6 +961,8 @@
   "Window & Layout": "窗口和布局",
   "Window Decorations": "窗口装饰",
   "Window Zoom Level": "窗口缩放级别",
+  "Zoom Per Window": "按窗口缩放",
+  "Whether Zoom In and Zoom Out change only the active window.": "放大和缩小是否只作用于当前窗口。",
   "Window title template. Available variables are `${projectName}`, `${fileName}`, `${filePath}`, `${relativePath}`, `${fileStem}`, `${remoteName}`, `${remoteHost}`, `${appName}`, `${branch}`, and `${separator}`. `${separator}` is omitted when adjacent variables are empty, but literal text is preserved. If the template renders to nothing, the default template is used instead.": "窗口标题模板。可用变量有 `${projectName}`、`${fileName}`、`${filePath}`、`${relativePath}`、`${fileStem}`、`${remoteName}`、`${remoteHost}`、`${appName}`、`${branch}` 和 `${separator}`。相邻变量为空时会省略 `${separator}`，但会保留普通文字。如果模板渲染结果为空，则使用默认模板。",
   "Word Diff Enabled": "启用单词差异",
   "Words": "单词",

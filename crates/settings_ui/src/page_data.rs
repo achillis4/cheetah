@@ -1056,7 +1056,7 @@ fn appearance_page() -> SettingsPage {
         ]
     }
 
-    fn ui_font_section() -> [SettingsPageItem; 7] {
+    fn ui_font_section() -> [SettingsPageItem; 8] {
         [
             SettingsPageItem::SectionHeader(n!("UI Font")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -1069,6 +1069,21 @@ fn appearance_page() -> SettingsPage {
                     pick: |settings_content| settings_content.workspace.window_zoom_level.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.workspace.window_zoom_level = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Zoom Per Window"),
+                description: n!("Whether Zoom In and Zoom Out change only the active window."),
+                field: Box::new(SettingField {
+                    json_path: Some("window_zoom_per_window"),
+                    pick: |settings_content| {
+                        settings_content.workspace.window_zoom_per_window.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.workspace.window_zoom_per_window = value;
                     },
                 }),
                 metadata: None,
@@ -7249,7 +7264,11 @@ fn terminal_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     json_path: Some("terminal.shell_integration"),
                     pick: |settings_content| {
-                        settings_content.terminal.as_ref()?.shell_integration.as_ref()
+                        settings_content
+                            .terminal
+                            .as_ref()?
+                            .shell_integration
+                            .as_ref()
                     },
                     write: |settings_content, value, _| {
                         settings_content
@@ -8580,11 +8599,7 @@ fn agent_chat_page() -> SettingsPage {
                 field: Box::new(SettingField {
                     json_path: Some("agent_chat.browser_tools"),
                     pick: |settings_content| {
-                        settings_content
-                            .agent_chat
-                            .as_ref()?
-                            .browser_tools
-                            .as_ref()
+                        settings_content.agent_chat.as_ref()?.browser_tools.as_ref()
                     },
                     write: |settings_content, value, _| {
                         settings_content

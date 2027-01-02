@@ -956,26 +956,26 @@ fn register_actions(
         })
         .register_action({
             let fs = app_state.fs.clone();
-            move |_, _: &wu_actions::ZoomInWindow, _window, cx| {
-                step_window_zoom(fs.clone(), 1., cx);
+            move |workspace, _: &wu_actions::ZoomInWindow, window, cx| {
+                step_window_zoom(workspace, fs.clone(), 1., window, cx);
             }
         })
         .register_action({
             let fs = app_state.fs.clone();
-            move |_, _: &wu_actions::ZoomOutWindow, _window, cx| {
-                step_window_zoom(fs.clone(), -1., cx);
+            move |workspace, _: &wu_actions::ZoomOutWindow, window, cx| {
+                step_window_zoom(workspace, fs.clone(), -1., window, cx);
             }
         })
         .register_action({
             let fs = app_state.fs.clone();
-            move |_, _: &wu_actions::ResetWindowZoom, _window, cx| {
-                reset_window_zoom(fs.clone(), cx);
+            move |workspace, _: &wu_actions::ResetWindowZoom, window, cx| {
+                reset_window_zoom(workspace, fs.clone(), window, cx);
             }
         })
         .register_action({
             let fs = app_state.fs.clone();
-            move |_, action: &wu_actions::ResetAllZoom, _window, cx| {
-                reset_window_zoom(fs.clone(), cx);
+            move |workspace, action: &wu_actions::ResetAllZoom, window, cx| {
+                reset_window_zoom(workspace, fs.clone(), window, cx);
                 if action.persist {
                     update_settings_file(fs.clone(), cx, move |settings, _| {
                         settings.theme.ui_font_size = None;
@@ -1190,8 +1190,19 @@ fn register_actions(
     });
 }
 
-/// Zooms every window `steps` steps, writing the level to the user's settings as VS Code does.
-fn step_window_zoom(fs: Arc<dyn Fs>, steps: f32, cx: &mut App) {
+/// Zooms the window `steps` steps, or with `window_zoom_per_window` off every window, writing
+/// the level to the user's settings as VS Code does.
+fn step_window_zoom(
+    workspace: &Workspace,
+    fs: Arc<dyn Fs>,
+    steps: f32,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if WorkspaceSettings::get_global(cx).window_zoom_per_window {
+        workspace.step_zoom_of_window(steps, window, cx);
+        return;
+    }
     let level = workspace::step_window_zoom_level(
         WorkspaceSettings::get_global(cx).window_zoom_level,
         steps,
@@ -1201,7 +1212,13 @@ fn step_window_zoom(fs: Arc<dyn Fs>, steps: f32, cx: &mut App) {
     });
 }
 
-fn reset_window_zoom(fs: Arc<dyn Fs>, cx: &mut App) {
+/// Returns the window to `window_zoom_level`, or with `window_zoom_per_window` off every
+/// window to 100%.
+fn reset_window_zoom(workspace: &Workspace, fs: Arc<dyn Fs>, window: &mut Window, cx: &mut App) {
+    if WorkspaceSettings::get_global(cx).window_zoom_per_window {
+        workspace.reset_zoom_of_window(window, cx);
+        return;
+    }
     if WorkspaceSettings::get_global(cx).window_zoom_level != 0. {
         update_settings_file(fs, cx, |settings, _| {
             settings.workspace.window_zoom_level = None;
