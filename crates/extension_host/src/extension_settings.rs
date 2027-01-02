@@ -18,6 +18,7 @@ pub struct ExtensionSettings {
     pub extension_auto_update: bool,
     pub auto_update_extensions: HashMap<Arc<str>, bool>,
     pub suggest_extensions: bool,
+    pub registry_url: Option<String>,
     pub granted_capabilities: Vec<ExtensionCapability>,
     /// Editors chosen for files, by glob: a custom editor's view type, or `default`.
     pub custom_editor_associations: HashMap<String, String>,
@@ -47,6 +48,7 @@ impl Settings for ExtensionSettings {
             extension_auto_update: content.extension.extension_auto_update.unwrap_or(true),
             auto_update_extensions: content.extension.auto_update_extensions.clone(),
             suggest_extensions: content.extension.suggest_extensions.unwrap_or(true),
+            registry_url: content.extension.extension_registry_url.clone(),
             custom_editor_associations: content.extension.custom_editor_associations.clone(),
             granted_capabilities: content
                 .extension

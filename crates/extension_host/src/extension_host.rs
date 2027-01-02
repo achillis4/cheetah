@@ -5,7 +5,9 @@ pub mod wasm_host;
 
 #[cfg(test)]
 mod extension_store_test;
+mod registry;
 
+pub use crate::registry::RegistryEntry;
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_compression::futures::bufread::GzipDecoder;
 use async_tar::Archive;
@@ -744,6 +746,7 @@ impl ExtensionStore {
     }
 
     pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
+        self.update_from_registry(cx);
         let task = self.fetch_extensions_with_update_available(cx);
         cx.spawn(async move |this, cx| Self::upgrade_extensions(this, task.await?, cx).await)
             .detach();

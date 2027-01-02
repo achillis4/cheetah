@@ -73,5 +73,7 @@
   "Cheetah supports linking to a source line on GitHub and others.": "Cheetah 支持链接到 GitHub 等平台上的源代码行。",
   "Yes, install extension": "是，安装扩展",
   "v{version} (dev)": "v{version}（开发版）",
-  "v{version} is not compatible with this version of Cheetah.": "v{version} 与此版本的 Cheetah 不兼容。"
+  "v{version} is not compatible with this version of Cheetah.": "v{version} 与此版本的 Cheetah 不兼容。",
+  "Cheetah Extensions": "Cheetah 扩展",
+  "Update": "更新"
 }

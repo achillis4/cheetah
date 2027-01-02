@@ -28,6 +28,11 @@ pub struct ExtensionSettingsContent {
     /// its current version. This overrides `extension_auto_update`.
     #[serde(default)]
     pub auto_update_extensions: HashMap<Arc<str>, bool>,
+    /// The address of a JSON index of extensions that use Cheetah's API, shown on the
+    /// Extensions page beside Zed's registry.
+    ///
+    /// Default: none
+    pub extension_registry_url: Option<String>,
     /// Whether to suggest installing extensions based on the files you open.
     ///
     /// Default: true

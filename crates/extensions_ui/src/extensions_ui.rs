@@ -12,7 +12,7 @@ use cloud_api_types::{ExtensionMetadata, ExtensionProvides};
 use collections::{BTreeMap, BTreeSet};
 use command_palette_hooks::CommandPaletteFilter;
 use editor::{Editor, EditorElement, EditorStyle};
-use extension_host::{ExtensionManifest, ExtensionStore};
+use extension_host::{ExtensionManifest, ExtensionStore, RegistryEntry};
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use git::{GitHostingProviderRegistry, parse_git_remote_url};
 use gpui::{
@@ -388,6 +388,28 @@ fn keywords_by_feature() -> &'static BTreeMap<Feature, Vec<&'static str>> {
     })
 }
 
+fn install_from_registry(url: String, workspace: WeakEntity<Workspace>, cx: &mut App) {
+    let Some(url) = url::Url::parse(&url).log_err() else {
+        return;
+    };
+    let install = ExtensionStore::global(cx)
+        .update(cx, |store, cx| store.install_extension_from_url(url, cx));
+    cx.spawn(async move |cx| {
+        if let Err(error) = install.await {
+            workspace
+                .update(cx, |workspace, cx| {
+                    let message = t!(
+                        "Failed to install the extension: {error}",
+                        error = format!("{error:#}")
+                    );
+                    workspace.show_error(anyhow::anyhow!("{message}"), cx)
+                })
+                .log_err();
+        }
+    })
+    .detach();
+}
+
 pub struct ExtensionsPage {
     workspace: WeakEntity<Workspace>,
     provider_registry: Arc<GitHostingProviderRegistry>,
@@ -405,6 +427,10 @@ pub struct ExtensionsPage {
     _subscriptions: [gpui::Subscription; 2],
     extension_fetch_task: Option<Task<()>>,
     upsells: BTreeSet<Feature>,
+    /// The extensions of Cheetah's own registry, if one is set.
+    registry_entries: Vec<RegistryEntry>,
+    registry_error: Option<SharedString>,
+    _registry_fetch: Task<()>,
 }
 
 impl ExtensionsPage {
@@ -469,7 +495,11 @@ impl ExtensionsPage {
                 _subscriptions: subscriptions,
                 query_editor,
                 upsells: BTreeSet::default(),
+                registry_entries: Vec::new(),
+                registry_error: None,
+                _registry_fetch: Task::ready(()),
             };
+            this.fetch_registry(cx);
             this.fetch_extensions(
                 this.search_query(cx),
                 Some(BTreeSet::from_iter(this.provides_filter)),
@@ -478,6 +508,112 @@ impl ExtensionsPage {
             );
             this
         })
+    }
+
+    fn fetch_registry(&mut self, cx: &mut Context<Self>) {
+        let listed = ExtensionStore::global(cx).update(cx, |store, cx| store.fetch_registry(cx));
+        self._registry_fetch = cx.spawn(async move |this, cx| {
+            let listed = listed.await;
+            this.update(cx, |this, cx| {
+                match listed {
+                    Ok(entries) => this.registry_entries = entries,
+                    Err(error) => this.registry_error = Some(format!("{error:#}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    /// The registry's extensions that match what is searched for, above Zed's.
+    fn render_registry(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.registry_entries.is_empty() && self.registry_error.is_none() {
+            return None;
+        }
+        let query = self.search_query(cx).unwrap_or_default().to_lowercase();
+        let store = ExtensionStore::global(cx).read(cx);
+        let rows = self
+            .registry_entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.name.to_lowercase().contains(&query) || entry.id.contains(&query)
+            })
+            .filter_map(|(index, entry)| {
+                let installed = store
+                    .installed_extensions()
+                    .get(&entry.id)
+                    .map(|installed| installed.manifest.version.clone());
+                let shown = match self.filter {
+                    ExtensionFilter::All => true,
+                    ExtensionFilter::Installed => installed.is_some(),
+                    ExtensionFilter::NotInstalled => installed.is_none(),
+                };
+                let (label, enabled) = match &installed {
+                    None => (t!("Install"), true),
+                    Some(version) if entry.is_newer_than(version) => (t!("Update"), true),
+                    Some(_) => (t!("Installed"), false),
+                };
+                let url = entry.url.clone();
+                let workspace = self.workspace.clone();
+                let button = Button::new(("registry-extension", index), label)
+                    .style(ButtonStyle::Outlined)
+                    .disabled(!enabled)
+                    .on_click(move |_, _, cx| {
+                        install_from_registry(url.clone(), workspace.clone(), cx)
+                    });
+                shown.then(|| {
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_between()
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(Label::new(entry.name.clone()))
+                                        .child(
+                                            Label::new(format!("v{}", entry.version))
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        ),
+                                )
+                                .child(
+                                    Label::new(entry.description.clone())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(button)
+                })
+            })
+            .collect::<Vec<_>>();
+        Some(
+            v_flex()
+                .id("extension-registry")
+                .flex_none()
+                .max_h(rems(16.))
+                .overflow_y_scroll()
+                .px_4()
+                .py_2()
+                .gap_2()
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    Label::new(t!("Cheetah Extensions"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                )
+                .children(
+                    self.registry_error
+                        .clone()
+                        .map(|error| Label::new(error).color(Color::Error)),
+                )
+                .children(rows),
+        )
     }
 
     fn get_repository_icon(&self, repository_url: &str) -> IconName {
@@ -1518,6 +1654,7 @@ impl Render for ExtensionsPage {
                     ),
             )
             .child(self.render_feature_upsells(cx))
+            .children(self.render_registry(cx))
             .child(v_flex().px_4().size_full().overflow_y_hidden().map(|this| {
                 let mut count = self.filtered_remote_extension_indices.len();
                 if self.filter.include_dev_extensions() {

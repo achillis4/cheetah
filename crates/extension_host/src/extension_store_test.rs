@@ -20,7 +20,10 @@ use extension::{
 };
 use fs::{FakeFs, Fs, RealFs, RemoveOptions};
 use futures::{AsyncReadExt, FutureExt, StreamExt, io::BufReader};
-use gpui::{AppContext as _, BackgroundExecutor, Entity, EntityId, TaskExt, TestAppContext};
+use gpui::{
+    AppContext as _, BackgroundExecutor, BorrowAppContext as _, Entity, EntityId, TaskExt,
+    TestAppContext,
+};
 use http_client::{FakeHttpClient, Response};
 use language::{
     BinaryStatus, LanguageConfig, LanguageMatcher, LanguageName, LanguageRegistry, QueryFiles,
@@ -1448,6 +1451,120 @@ async fn test_install_extension_from_url(cx: &mut TestAppContext) {
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("404"), "{error:#}");
+}
+
+#[gpui::test]
+async fn test_extension_registry_lists_installs_and_updates(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let mut archives = Vec::new();
+    for version in ["0.1.0", "0.2.0"] {
+        let manifest = format!(
+            "id = \"listed\"\nname = \"Listed\"\nversion = \"{version}\"\nschema_version = 1\n"
+        );
+        let mut bytes = Vec::<u8>::new();
+        let mut archive = async_tar::Builder::new(&mut bytes);
+        let mut header = async_tar::Header::new_gnu();
+        header.set_size(manifest.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, "extension.toml", manifest.as_bytes())
+            .await
+            .unwrap();
+        archive.into_inner().await.unwrap();
+        let mut gzipped = Vec::new();
+        GzipEncoder::new(BufReader::new(bytes.as_slice()))
+            .read_to_end(&mut gzipped)
+            .await
+            .unwrap();
+        archives.push(gzipped);
+    }
+
+    // The registry lists one release at a time.
+    let latest = Arc::new(Mutex::new(0));
+    let http_client = FakeHttpClient::create({
+        let latest = latest.clone();
+        move |request| {
+            let latest = *latest.lock();
+            let archive = archives.get(latest).cloned().unwrap_or_default();
+            async move {
+                match request.uri().path() {
+                    "/index.json" => Ok(Response::new(
+                        json!({ "extensions": [{
+                            "id": "listed",
+                            "name": "Listed",
+                            "version": format!("0.{}.0", latest + 1),
+                            "url": "listed.tar.gz",
+                        }] })
+                        .to_string()
+                        .into(),
+                    )),
+                    "/listed.tar.gz" => Ok(Response::new(archive.into())),
+                    _ => Ok(Response::builder().status(404).body("not found".into())?),
+                }
+            }
+        }
+    });
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |content| {
+                content.extension.extension_registry_url =
+                    Some("https://example.com/index.json".into());
+            });
+        });
+    });
+    let extensions_tree = TempTree::new(json!({ "installed": {}, "work": {} }));
+    let extensions_dir = extensions_tree.path().canonicalize().unwrap();
+    let store = cx.new(|cx| {
+        ExtensionStore::new(
+            extensions_dir.clone(),
+            None,
+            Arc::new(ExtensionHostProxy::new()),
+            Arc::new(RealFs::new(None, cx.background_executor().clone())),
+            http_client.clone(),
+            http_client,
+            NodeRuntime::unavailable(),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let installed_version = |cx: &mut TestAppContext| {
+        store.read_with(cx, |store, _| {
+            store
+                .extension_manifest_for_id("listed")
+                .map(|manifest| manifest.version.clone())
+        })
+    };
+
+    let entry = store
+        .update(cx, |store, cx| store.fetch_registry(cx))
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(entry.url, "https://example.com/listed.tar.gz");
+    store
+        .update(cx, |store, cx| {
+            store.install_extension_from_url(entry.url.parse().unwrap(), cx)
+        })
+        .await
+        .unwrap();
+    assert_eq!(installed_version(cx).as_deref(), Some("0.1.0"));
+
+    *latest.lock() = 1;
+    store.update(cx, |store, cx| store.check_for_updates(cx));
+    // The update reads and writes real files, on their own threads.
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if installed_version(cx).as_deref() == Some("0.2.0") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+    }
+    assert_eq!(installed_version(cx).as_deref(), Some("0.2.0"));
 }
 
 #[derive(Default)]
