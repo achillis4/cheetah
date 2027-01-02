@@ -19521,3 +19521,31 @@ mod window_zoom_tests {
         assert_eq!(zoom(&mut first_cx), window_zoom_factor(-1.));
     }
 }
+
+#[cfg(test)]
+mod window_choice_tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+
+    #[gpui::test]
+    async fn test_folders_open_in_the_window_in_front(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        let first_project = Project::test(fs.clone(), [], cx).await;
+        let second_project = Project::test(fs, [], cx).await;
+        let first = cx.add_window(|window, cx| MultiWorkspace::test_new(first_project, window, cx));
+        let second =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(second_project, window, cx));
+
+        for window in [second, first, second] {
+            let mut window_cx = VisualTestContext::from_window(window.into(), cx);
+            window_cx.update(|window, _| window.activate_window());
+            window_cx.run_until_parked();
+            assert_eq!(cx.update(|cx| local_window_in_front(cx)), Some(window));
+        }
+    }
+}

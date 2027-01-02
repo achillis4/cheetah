@@ -188,5 +188,6 @@
   "inotify_init returned {error}\n\nThis may be due to system-wide limits on inotify instances. For troubleshooting see: https://zed.dev/docs/linux": "inotify_init 返回了 {error}\n\n这可能是由于系统对 inotify 实例数量的限制。排查方法请参阅：https://zed.dev/docs/linux",
   "navigation|Back": "后退",
   "cheetah:// links will now open in {app_name}.": "cheetah:// 链接现在会在 {app_name} 中打开。",
-  "{keystroke} to open in a split": "{keystroke} 可在拆分窗格中打开"
+  "{keystroke} to open in a split": "{keystroke} 可在拆分窗格中打开",
+  "Open Folder in New Window…": "在新窗口中打开文件夹…"
 }

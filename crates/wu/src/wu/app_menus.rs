@@ -123,6 +123,12 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     },
                     workspace::Open::default(),
                 ),
+                MenuItem::action(
+                    t!("Open Folder in New Window…"),
+                    workspace::Open {
+                        create_new_window: Some(true),
+                    },
+                ),
                 MenuItem::action(t!("Open Recent…"), wu_actions::OpenRecent::default()),
                 MenuItem::action(t!("Open Remote…"), wu_actions::OpenRemote::default()),
                 MenuItem::separator(),
