@@ -1607,8 +1607,28 @@ fn keymap_page() -> SettingsPage {
         ]
     }
 
-    let items: Box<[SettingsPageItem]> =
-        concat_sections!(keybindings_section(), base_keymap_section(),);
+    fn modal_editing_section() -> [SettingsPageItem; 2] {
+        [
+            SettingsPageItem::SectionHeader(n!("Modal Editing")),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Vim Mode"),
+                description: n!("Enable Vim mode and key bindings."),
+                field: Box::new(SettingField {
+                    json_path: Some("vim_mode"),
+                    pick: |settings_content| settings_content.vim_mode.as_ref(),
+                    write: |settings_content, value, _| settings_content.vim_mode = value,
+                }),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
+    let items: Box<[SettingsPageItem]> = concat_sections!(
+        keybindings_section(),
+        base_keymap_section(),
+        modal_editing_section(),
+    );
 
     SettingsPage {
         title: n!("Keymap"),
@@ -2903,6 +2923,258 @@ fn editor_page() -> SettingsPage {
         ]
     }
 
+    fn vim_settings_section() -> [SettingsPageItem; 13] {
+        [
+            SettingsPageItem::SectionHeader(n!("Vim")),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Default Mode"),
+                description: n!("The default mode when Vim starts."),
+                field: Box::new(SettingField {
+                    json_path: Some("vim.default_mode"),
+                    pick: |settings_content| settings_content.vim.as_ref()?.default_mode.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.vim.get_or_insert_default().default_mode = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Toggle Relative Line Numbers"),
+                description: n!("Toggle relative line numbers in Vim mode."),
+                field: Box::new(SettingField {
+                    json_path: Some("vim.toggle_relative_line_numbers"),
+                    pick: |settings_content| {
+                        settings_content
+                            .vim
+                            .as_ref()?
+                            .toggle_relative_line_numbers
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .vim
+                            .get_or_insert_default()
+                            .toggle_relative_line_numbers = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Use System Clipboard"),
+                description: n!("Controls when to use system clipboard in Vim mode."),
+                field: Box::new(SettingField {
+                    json_path: Some("vim.use_system_clipboard"),
+                    pick: |settings_content| {
+                        settings_content.vim.as_ref()?.use_system_clipboard.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .vim
+                            .get_or_insert_default()
+                            .use_system_clipboard = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Use Smartcase Find"),
+                description: n!("Enable smartcase searching in Vim mode."),
+                field: Box::new(SettingField {
+                    json_path: Some("vim.use_smartcase_find"),
+                    pick: |settings_content| {
+                        settings_content.vim.as_ref()?.use_smartcase_find.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .vim
+                            .get_or_insert_default()
+                            .use_smartcase_find = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Global Substitution Default"),
+                description: n!("When enabled, the :substitute command replaces all matches in a line by default. The 'g' flag then toggles this behavior."),
+                field: Box::new(SettingField {
+                    json_path: Some("vim.gdefault"),
+                    pick: |settings_content| settings_content.vim.as_ref()?.gdefault.as_ref(),
+                    write: |settings_content, value, _| {
+                        settings_content.vim.get_or_insert_default().gdefault = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Highlight on Yank Duration"),
+                description: n!("Duration in milliseconds to highlight yanked text in Vim mode."),
+                field: Box::new(SettingField {
+                    json_path: Some("vim.highlight_on_yank_duration"),
+                    pick: |settings_content| {
+                        settings_content
+                            .vim
+                            .as_ref()?
+                            .highlight_on_yank_duration
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .vim
+                            .get_or_insert_default()
+                            .highlight_on_yank_duration = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Regex Search"),
+                description: n!("Use regex search by default in Vim search."),
+                field: Box::new(SettingField {
+                    json_path: Some("vim.use_regex_search"),
+                    pick: |settings_content| {
+                        settings_content.vim.as_ref()?.use_regex_search.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .vim
+                            .get_or_insert_default()
+                            .use_regex_search = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Cursor Shape - Normal Mode"),
+                description: n!("Cursor shape for normal mode."),
+                field: Box::new(SettingField {
+                    json_path: Some("vim.cursor_shape.normal"),
+                    pick: |settings_content| {
+                        settings_content
+                            .vim
+                            .as_ref()?
+                            .cursor_shape
+                            .as_ref()?
+                            .normal
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .vim
+                            .get_or_insert_default()
+                            .cursor_shape
+                            .get_or_insert_default()
+                            .normal = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Cursor Shape - Insert Mode"),
+                description: n!("Cursor shape for insert mode. Inherit uses the editor's cursor shape."),
+                field: Box::new(SettingField {
+                    json_path: Some("vim.cursor_shape.insert"),
+                    pick: |settings_content| {
+                        settings_content
+                            .vim
+                            .as_ref()?
+                            .cursor_shape
+                            .as_ref()?
+                            .insert
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .vim
+                            .get_or_insert_default()
+                            .cursor_shape
+                            .get_or_insert_default()
+                            .insert = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Cursor Shape - Replace Mode"),
+                description: n!("Cursor shape for replace mode."),
+                field: Box::new(SettingField {
+                    json_path: Some("vim.cursor_shape.replace"),
+                    pick: |settings_content| {
+                        settings_content
+                            .vim
+                            .as_ref()?
+                            .cursor_shape
+                            .as_ref()?
+                            .replace
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .vim
+                            .get_or_insert_default()
+                            .cursor_shape
+                            .get_or_insert_default()
+                            .replace = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Cursor Shape - Visual Mode"),
+                description: n!("Cursor shape for visual mode."),
+                field: Box::new(SettingField {
+                    json_path: Some("vim.cursor_shape.visual"),
+                    pick: |settings_content| {
+                        settings_content
+                            .vim
+                            .as_ref()?
+                            .cursor_shape
+                            .as_ref()?
+                            .visual
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .vim
+                            .get_or_insert_default()
+                            .cursor_shape
+                            .get_or_insert_default()
+                            .visual = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Custom Digraphs"),
+                description: n!("Custom digraph mappings for Vim mode."),
+                field: Box::new(
+                    SettingField {
+                        json_path: Some("vim.custom_digraphs"),
+                        pick: |settings_content| {
+                            settings_content.vim.as_ref()?.custom_digraphs.as_ref()
+                        },
+                        write: |settings_content, value, _| {
+                            settings_content.vim.get_or_insert_default().custom_digraphs = value;
+                        },
+                    }
+                    .unimplemented(),
+                ),
+                metadata: None,
+                files: USER,
+            }),
+        ]
+    }
+
     fn csv_section() -> [SettingsPageItem; 5] {
         [
             SettingsPageItem::SectionHeader(n!("CSV And TSV Files")),
@@ -2981,6 +3253,7 @@ fn editor_page() -> SettingsPage {
         minimap_section(),
         toolbar_section(),
         csv_section(),
+        vim_settings_section(),
         language_settings_data(),
     );
 

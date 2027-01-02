@@ -234,12 +234,14 @@ impl FilterState {
 struct SourceFilters {
     user: bool,
     zed_defaults: bool,
+    vim_defaults: bool,
 }
 
 impl SourceFilters {
     fn allows(&self, source: Option<KeybindSource>) -> bool {
         match source {
             Some(KeybindSource::User) => self.user,
+            Some(KeybindSource::Vim) => self.vim_defaults,
             Some(KeybindSource::Base | KeybindSource::Default | KeybindSource::Unknown) | None => {
                 self.zed_defaults
             }
@@ -636,6 +638,7 @@ impl KeymapEditor {
             source_filters: SourceFilters {
                 user: true,
                 zed_defaults: true,
+                vim_defaults: true,
             },
             show_no_action_bindings: true,
             search_mode: SearchMode::default(),
@@ -854,7 +857,7 @@ impl KeymapEditor {
             let is_no_action = gpui::is_no_action(key_binding.action());
             let is_unbound_by_unbind =
                 binding_is_unbound_by_unbind(key_binding, binding_index, &key_bindings);
-            let binding = KeyBinding::new(key_binding);
+            let binding = KeyBinding::new(key_binding, source);
 
             let context = key_binding
                 .predicate()
@@ -1505,6 +1508,11 @@ impl KeymapEditor {
         self.on_query_changed(cx);
     }
 
+    fn toggle_vim_defaults_filter(&mut self, cx: &mut Context<Self>) {
+        self.source_filters.vim_defaults = !self.source_filters.vim_defaults;
+        self.on_query_changed(cx);
+    }
+
     fn set_filter_state(&mut self, filter_state: FilterState, cx: &mut Context<Self>) {
         if self.filter_state != filter_state {
             self.filter_state = filter_state;
@@ -1643,6 +1651,16 @@ impl KeymapEditor {
                                 Some(|editor, cx| {
                                     editor.toggle_zed_defaults_filter(cx);
                                 }),
+                            ))
+                            .map(add_filter(
+                                t!("Vim"),
+                                source_filters.vim_defaults,
+                                None,
+                                &focus_handle,
+                                &keymap_editor,
+                                Some(|editor, cx| {
+                                    editor.toggle_vim_defaults_filter(cx);
+                                }),
                             ));
                         menu
                     }
@@ -1719,12 +1737,14 @@ impl HumanizedActionNameCache {
 #[derive(Clone)]
 struct KeyBinding {
     keystrokes: Rc<[KeybindingKeystroke]>,
+    source: KeybindSource,
 }
 
 impl KeyBinding {
-    fn new(binding: &gpui::KeyBinding) -> Self {
+    fn new(binding: &gpui::KeyBinding, source: KeybindSource) -> Self {
         Self {
             keystrokes: Rc::from(binding.keystrokes()),
+            source,
         }
     }
 }
@@ -2199,7 +2219,7 @@ impl Render for KeymapEditor {
                                             .cloned()
                                             .unwrap_or_default()
                                             .into_any_element(),
-                                        |binding| ui::KeyBinding::from_keystrokes(binding.keystrokes.clone()).into_any_element()
+                                        |binding| ui::KeyBinding::from_keystrokes(binding.keystrokes.clone(), binding.source == KeybindSource::Vim).into_any_element()
                                     );
 
                                     let action_arguments = match binding.action().arguments.clone()
@@ -2328,6 +2348,7 @@ impl Render for KeymapEditor {
                                                     match conflict.override_source {
                                                         KeybindSource::User => Some(t!("This keybinding is overridden by the '{action}' binding from your keymap.", action = action)),
                                                         KeybindSource::Base => Some(t!("This keybinding is overridden by the '{action}' binding from your base keymap.", action = action)),
+                                                        KeybindSource::Vim => Some(t!("This keybinding is overridden by the '{action}' binding from the vim keymap.", action = action)),
                                                         _ => {
                                                             log::error!("Unexpected override from the {} keymap", conflict.override_source.name());
                                                             None
@@ -2381,6 +2402,7 @@ fn keybind_source_label(source: KeybindSource) -> SharedString {
         KeybindSource::User => t!("User"),
         KeybindSource::Default => t!("Default"),
         KeybindSource::Base => t!("Base"),
+        KeybindSource::Vim => t!("Vim"),
         KeybindSource::Unknown => t!("Unknown"),
     }
 }
@@ -3740,6 +3762,7 @@ async fn remove_keybinding(
 fn collect_contexts_from_assets() -> Vec<SharedString> {
     let mut keymap_assets = vec![
         util::asset_str::<SettingsAssets>(settings::DEFAULT_KEYMAP_PATH),
+        util::asset_str::<SettingsAssets>(settings::VIM_KEYMAP_PATH),
     ];
     keymap_assets.extend(
         BaseKeymap::OPTIONS
