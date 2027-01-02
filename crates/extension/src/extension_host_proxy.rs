@@ -507,6 +507,26 @@ pub enum UiRequest {
     ReadProjectFile {
         path: String,
     },
+    AppendOutput {
+        channel: String,
+        text: String,
+    },
+    ClearOutput {
+        channel: String,
+    },
+    ShowOutput {
+        channel: String,
+    },
+    GetSecret {
+        key: String,
+    },
+    SetSecret {
+        key: String,
+        value: String,
+    },
+    DeleteSecret {
+        key: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

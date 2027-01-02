@@ -219,6 +219,8 @@ struct ExtensionUi {
     next_webview: u32,
     /// By extension and the item's id.
     status_items: BTreeMap<(Arc<str>, String), window_api::ExtensionStatusItem>,
+    /// Output channels, by extension and the channel's name.
+    outputs: HashMap<(Arc<str>, String), Entity<language::Buffer>>,
     /// Counts the walkthrough steps ticked off or back, so that open pages notice.
     walkthrough_progress: usize,
 }
@@ -470,6 +472,8 @@ impl ExtensionUiProxy for UiProxy {
         let ui = cx.global_mut::<ExtensionUi>();
         ui.extensions.remove(&extension_id);
         ui.status_items
+            .retain(|(extension, _), _| *extension != extension_id);
+        ui.outputs
             .retain(|(extension, _), _| *extension != extension_id);
         update_welcome_links(cx);
         let ui = cx.global_mut::<ExtensionUi>();
@@ -1654,6 +1658,35 @@ mod tests {
         )
         .await
         .unwrap();
+
+        for text in ["one\n", "two\n"] {
+            request(
+                UiRequest::AppendOutput {
+                    channel: "Log".into(),
+                    text: text.into(),
+                },
+                cx,
+            )
+            .await
+            .unwrap();
+        }
+        for _ in 0..2 {
+            request(
+                UiRequest::ShowOutput {
+                    channel: "Log".into(),
+                },
+                cx,
+            )
+            .await
+            .unwrap();
+        }
+        workspace.read_with(cx, |workspace, cx| {
+            let shown = workspace
+                .items_of_type::<editor::Editor>(cx)
+                .filter(|editor| editor.read(cx).text(cx) == "one\ntwo\n")
+                .count();
+            assert_eq!(shown, 1);
+        });
 
         cx.update(|_, cx| UiProxy.unregister_extension_ui("test".into(), cx));
         assert_eq!(

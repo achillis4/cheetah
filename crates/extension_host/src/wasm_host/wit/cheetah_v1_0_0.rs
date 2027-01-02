@@ -14,7 +14,7 @@ use wasmtime::{
 };
 
 pub const MIN_VERSION: Version = Version::new(1, 0, 0);
-pub const MAX_VERSION: Version = Version::new(1, 1, 0);
+pub const MAX_VERSION: Version = Version::new(1, 2, 0);
 
 wasmtime::component::bindgen!({
     imports: {
@@ -27,7 +27,7 @@ wasmtime::component::bindgen!({
     world: "cheetah",
 });
 
-use self::cheetah::extension::{document, editor, webview, window, workspace};
+use self::cheetah::extension::{document, editor, output, secrets, webview, window, workspace};
 
 /// Zed's newest API and Cheetah's, for extensions built with both.
 fn linker(executor: &BackgroundExecutor) -> &'static Linker<WasmState> {
@@ -64,7 +64,10 @@ pub async fn instantiate(
 impl WasmState {
     /// Passes a window, editor or workspace call to the user interface. The answer is awaited
     /// off the main thread's queue, which a picker waiting for the user would otherwise block.
-    async fn ui_request(&mut self, request: UiRequest) -> wasmtime::Result<Result<UiResponse, String>> {
+    async fn ui_request(
+        &mut self,
+        request: UiRequest,
+    ) -> wasmtime::Result<Result<UiResponse, String>> {
         let task = self
             .on_ui(move |proxy, extension_id, cx| Ok(proxy.ui_request(extension_id, request, cx)))
             .await?;
@@ -78,7 +81,10 @@ impl WasmState {
         Ok(self.ui_request(request).await?.map(|_| ()))
     }
 
-    async fn ui_choice(&mut self, request: UiRequest) -> wasmtime::Result<Result<Option<u32>, String>> {
+    async fn ui_choice(
+        &mut self,
+        request: UiRequest,
+    ) -> wasmtime::Result<Result<Option<u32>, String>> {
         Ok(self
             .ui_request(request)
             .await?
@@ -101,7 +107,10 @@ impl WasmState {
             }))
     }
 
-    async fn ui_texts(&mut self, request: UiRequest) -> wasmtime::Result<Result<Vec<String>, String>> {
+    async fn ui_texts(
+        &mut self,
+        request: UiRequest,
+    ) -> wasmtime::Result<Result<Vec<String>, String>> {
         Ok(self
             .ui_request(request)
             .await?
@@ -208,6 +217,39 @@ impl workspace::Host for WasmState {
             .ui_text(UiRequest::ReadProjectFile { path })
             .await?
             .map(Option::unwrap_or_default))
+    }
+}
+
+impl output::Host for WasmState {
+    async fn append(
+        &mut self,
+        channel: String,
+        text: String,
+    ) -> wasmtime::Result<Result<(), String>> {
+        self.ui_done(UiRequest::AppendOutput { channel, text })
+            .await
+    }
+
+    async fn clear(&mut self, channel: String) -> wasmtime::Result<Result<(), String>> {
+        self.ui_done(UiRequest::ClearOutput { channel }).await
+    }
+
+    async fn show(&mut self, channel: String) -> wasmtime::Result<Result<(), String>> {
+        self.ui_done(UiRequest::ShowOutput { channel }).await
+    }
+}
+
+impl secrets::Host for WasmState {
+    async fn get(&mut self, key: String) -> wasmtime::Result<Result<Option<String>, String>> {
+        self.ui_text(UiRequest::GetSecret { key }).await
+    }
+
+    async fn set(&mut self, key: String, value: String) -> wasmtime::Result<Result<(), String>> {
+        self.ui_done(UiRequest::SetSecret { key, value }).await
+    }
+
+    async fn delete(&mut self, key: String) -> wasmtime::Result<Result<(), String>> {
+        self.ui_done(UiRequest::DeleteSecret { key }).await
     }
 }
 

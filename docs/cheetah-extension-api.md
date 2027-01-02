@@ -68,6 +68,8 @@ zed_extension_api = { git = "https://github.com/achillis4/cheetah", features = [
 |---|---|---|
 | `cheetah::Webview` | Open a page, post it messages, retitle or close it; read and edit a custom editor's document | none |
 | `cheetah::window` | Status bar items, quick picks, input boxes, messages | none |
+| `cheetah::output` | Named channels of text, such as a log, each read in a tab | none |
+| `cheetah::secrets` | Tokens and passwords, kept in the system's keychain for this extension only | none |
 | `cheetah::editor` | The focused editor's path, text and selections; insert; open a file | `editor:access` |
 | `cheetah::workspace` | The project's folders; read a file | `project:read` |
 
@@ -103,5 +105,5 @@ granted by default; `editor:access`, `project:read` and `webview:project-files` 
 ## Not there yet
 
 Compared with VS Code's API: tree views and view containers, language providers written with
-this API (use language servers), source control and testing providers, output channels, file
-watching, settings contributed by extensions, secret storage and authentication.
+this API (use language servers), source control and testing providers, file
+watching, settings contributed by extensions and authentication.

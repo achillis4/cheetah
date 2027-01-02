@@ -10,6 +10,10 @@ use serde_json::Value;
 
 /// The editor that has the focus. Needs the `editor:access` capability in the manifest.
 pub use wit::cheetah::extension::editor;
+/// Text the user can read in a tab, such as a log.
+pub use wit::cheetah::extension::output;
+/// Tokens and passwords, kept in the system's keychain.
+pub use wit::cheetah::extension::secrets;
 pub use wit::cheetah::extension::webview::{Location, WebviewOptions};
 /// Status bar items, pickers and messages.
 pub use wit::cheetah::extension::window;
@@ -20,7 +24,7 @@ pub use wit::cheetah::extension::workspace;
 #[cfg(target_arch = "wasm32")]
 #[unsafe(link_section = "cheetah:api-version")]
 #[doc(hidden)]
-pub static CHEETAH_API_VERSION: [u8; 6] = [0, 1, 0, 1, 0, 0];
+pub static CHEETAH_API_VERSION: [u8; 6] = [0, 1, 0, 2, 0, 0];
 
 mod wit {
     wit_bindgen::generate!({

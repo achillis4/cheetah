@@ -96,6 +96,28 @@ interface window {
     show-message: func(level: message-level, message: string, actions: list<string>) -> result<option<u32>, string>;
 }
 
+/// Text the user can read in a tab, such as a log. Since 1.2.0.
+interface output {
+    /// Adds text to the end of a channel of the extension's choosing. The oldest text of a long
+    /// channel is dropped.
+    append: func(channel: string, text: string) -> result<_, string>;
+
+    clear: func(channel: string) -> result<_, string>;
+
+    /// Opens the channel's tab, or shows the open one.
+    show: func(channel: string) -> result<_, string>;
+}
+
+/// Tokens and passwords, kept in the system's keychain apart from those of other extensions.
+/// Since 1.2.0.
+interface secrets {
+    get: func(key: string) -> result<option<string>, string>;
+
+    set: func(key: string, value: string) -> result<_, string>;
+
+    delete: func(key: string) -> result<_, string>;
+}
+
 /// The editor that has the focus. Needs the `editor:access` capability. Since 1.1.0.
 interface editor {
     /// The active file's path, relative to its project folder.
@@ -130,6 +152,8 @@ world cheetah {
     import window;
     import editor;
     import workspace;
+    import output;
+    import secrets;
 
     /// Runs one of the commands the manifest declares, with arguments as JSON (`null` when it
     /// was run from the command palette).

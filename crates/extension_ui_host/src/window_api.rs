@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use editor::Editor;
+use editor::{Editor, MultiBuffer};
 use extension::{ExtensionCapability, MessageLevel, UiRequest, UiResponse};
 use extension_host::ExtensionSettings;
 use futures::channel::oneshot;
@@ -15,6 +15,7 @@ use gpui::{
     WeakEntity, prelude::*,
 };
 use i18n::t;
+use language::{Bias, Buffer, Capability, Point};
 use picker::{Picker, PickerDelegate};
 use settings::Settings as _;
 use ui::{ListItem, ListItemSpacing, Tooltip, prelude::*};
@@ -84,6 +85,75 @@ impl StatusItemView for ExtensionStatusItems {
         // The items are there only while an extension that sets them is installed.
         None
     }
+}
+
+/// The most text an output channel keeps.
+const OUTPUT_LIMIT: usize = 1024 * 1024;
+
+fn output_channel(extension_id: &Arc<str>, channel: String, cx: &mut App) -> Entity<Buffer> {
+    let key = (extension_id.clone(), channel);
+    if let Some(buffer) = cx.global::<ExtensionUi>().outputs.get(&key) {
+        return buffer.clone();
+    }
+    let buffer = cx.new(|cx| {
+        let mut buffer = Buffer::local("", cx);
+        buffer.set_capability(Capability::ReadOnly, cx);
+        buffer
+    });
+    cx.global_mut::<ExtensionUi>()
+        .outputs
+        .insert(key, buffer.clone());
+    buffer
+}
+
+fn append_output(buffer: &Entity<Buffer>, text: &str, cx: &mut App) {
+    buffer.update(cx, |buffer, cx| {
+        let end = buffer.len();
+        buffer.edit([(end..end, text)], None, cx);
+        if buffer.len() > OUTPUT_LIMIT {
+            // Whole lines go, and enough of them that this doesn't run on every append.
+            let snapshot = buffer.text_snapshot();
+            let cut = snapshot.clip_offset(buffer.len() - OUTPUT_LIMIT / 2, Bias::Right);
+            let row = snapshot.offset_to_point(cut).row + 1;
+            let cut = snapshot.point_to_offset(snapshot.clip_point(Point::new(row, 0), Bias::Left));
+            buffer.edit([(0..cut, "")], None, cx);
+        }
+    });
+}
+
+fn show_output(
+    extension_id: &str,
+    channel: &str,
+    buffer: Entity<Buffer>,
+    cx: &mut App,
+) -> Result<()> {
+    let title = format!("{extension_id}: {channel}");
+    in_workspace(cx, |workspace, window, cx| {
+        let open = workspace.items_of_type::<Editor>(cx).find(|editor| {
+            editor.read(cx).buffer().read(cx).as_singleton().as_ref() == Some(&buffer)
+        });
+        match open {
+            Some(editor) => {
+                workspace.activate_item(&editor, true, true, window, cx);
+            }
+            None => {
+                let project = workspace.project().clone();
+                let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title));
+                let editor = cx.new(|cx| {
+                    let mut editor = Editor::for_multibuffer(buffer, Some(project), window, cx);
+                    editor.move_to_end(&editor::actions::MoveToEnd, window, cx);
+                    editor
+                });
+                workspace.add_item_to_center(Box::new(editor), window, cx);
+            }
+        }
+    })
+}
+
+/// Where an extension's secret is kept. The extension's id can't hold a `/`, so no key of one
+/// extension names a secret of another.
+fn secret_address(extension_id: &str, key: &str) -> String {
+    format!("cheetah-extension://{extension_id}/{key}")
 }
 
 /// Fails unless the extension's manifest asks for `capability` and the user granted it.
@@ -219,6 +289,39 @@ pub(crate) fn handle(
             .and_then(|result| result),
         ),
         UiRequest::OpenFile { path, line, column } => open_file(path, line, column, cx),
+        UiRequest::AppendOutput { channel, text } => {
+            let buffer = output_channel(&extension_id, channel, cx);
+            append_output(&buffer, &text, cx);
+            respond(Ok(UiResponse::Done))
+        }
+        UiRequest::ClearOutput { channel } => {
+            let buffer = output_channel(&extension_id, channel, cx);
+            buffer.update(cx, |buffer, cx| {
+                let end = buffer.len();
+                buffer.edit([(0..end, "")], None, cx);
+            });
+            respond(Ok(UiResponse::Done))
+        }
+        UiRequest::ShowOutput { channel } => {
+            let buffer = output_channel(&extension_id, channel.clone(), cx);
+            respond(show_output(&extension_id, &channel, buffer, cx).map(|_| UiResponse::Done))
+        }
+        UiRequest::GetSecret { key } => {
+            let read = cx.read_credentials(&secret_address(&extension_id, &key));
+            cx.spawn(async move |_| {
+                let secret = read.await?.map(|(_, value)| String::from_utf8(value));
+                Ok(UiResponse::Text(secret.transpose()?))
+            })
+        }
+        UiRequest::SetSecret { key, value } => {
+            let address = secret_address(&extension_id, &key);
+            let write = cx.write_credentials(&address, &key, value.as_bytes());
+            cx.spawn(async move |_| write.await.map(|_| UiResponse::Done))
+        }
+        UiRequest::DeleteSecret { key } => {
+            let delete = cx.delete_credentials(&secret_address(&extension_id, &key));
+            cx.spawn(async move |_| delete.await.map(|_| UiResponse::Done))
+        }
         UiRequest::ProjectFolders => respond(in_workspace(cx, |workspace, _, cx| {
             let folders = workspace
                 .project()
