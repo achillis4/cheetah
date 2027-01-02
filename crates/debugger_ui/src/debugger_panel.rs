@@ -25,7 +25,9 @@ use i18n::{n, t};
 
 use itertools::Itertools as _;
 use language::Buffer;
-use project::debugger::session::{Session, SessionQuirks, SessionState, SessionStateEvent};
+use project::debugger::session::{
+    OutputToken, Session, SessionEvent, SessionQuirks, SessionState, SessionStateEvent,
+};
 use project::{DebugScenarioContext, Fs, ProjectPath, TaskSourceKind, WorktreeId};
 use project::{Project, debugger::session::ThreadStatus};
 use rpc::proto::{self};
@@ -42,6 +44,7 @@ use util::rel_path::RelPath;
 use util::{ResultExt, debug_panic, maybe};
 use workspace::SplitDirection;
 use workspace::item::SaveOptions;
+use workspace::notifications::NotifyTaskExt as _;
 use workspace::{
     Item, Pane, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
@@ -173,6 +176,137 @@ impl DebugPanel {
         })
     }
 
+    /// Starts the configurations of a `launch.json` compound, after its `preLaunchTask`.
+    fn start_compound(
+        &mut self,
+        scenario: DebugScenario,
+        task_context: SharedTaskContext,
+        active_buffer: Option<Entity<Buffer>>,
+        worktree_id: Option<WorktreeId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let members = scenario
+            .config
+            .get("compound")
+            .cloned()
+            .map(serde_json::from_value::<Vec<DebugScenario>>);
+        let pre_launch_task = scenario
+            .config
+            .get("preLaunchTask")
+            .and_then(|label| label.as_str())
+            .map(str::to_owned);
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let members = members.transpose()?.unwrap_or_default();
+            if let Some(label) = pre_launch_task {
+                Workspace::run_task_by_label(
+                    this.read_with(cx, |this, _| this.workspace.clone())?,
+                    label,
+                    task::TaskContext::clone(&task_context),
+                    worktree_id,
+                    cx.clone(),
+                )
+                .await?;
+            }
+            this.update_in(cx, |this, window, cx| {
+                for member in members {
+                    this.start_session(
+                        member,
+                        task_context.clone(),
+                        active_buffer.clone(),
+                        worktree_id,
+                        window,
+                        cx,
+                    );
+                }
+            })
+        })
+        .detach_and_notify_err(workspace, window, cx);
+    }
+
+    fn watch_server_ready(
+        &mut self,
+        session: &Entity<Session>,
+        scenario: &DebugScenario,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = match task::ServerReadyAction::from_config(&scenario.config) {
+            Ok(Some(action)) => action,
+            Ok(None) => return,
+            Err(error) => {
+                log::warn!("{}: {error:#}", scenario.label);
+                return;
+            }
+        };
+        let mut seen = OutputToken(0);
+        let mut opened = false;
+        cx.subscribe_in(session, window, move |_, session, event, window, cx| {
+            if opened || !matches!(event, SessionEvent::ConsoleOutput) {
+                return;
+            }
+            let (output, token) = session.read(cx).output(seen);
+            let url = output
+                .flat_map(|event| event.output.lines())
+                .find_map(|line| action.url_in(line));
+            seen = token;
+            if let Some(url) = url {
+                opened = true;
+                // A browser tab of Cheetah's own, whatever `open_links` says about links.
+                match cx.build_action("browser::OpenUrl", Some(serde_json::json!({ "url": url }))) {
+                    Ok(open) => window.dispatch_action(open, cx),
+                    Err(_) => cx.open_url(&url),
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn run_post_debug_task(
+        &mut self,
+        session: &Entity<Session>,
+        scenario: &DebugScenario,
+        task_context: SharedTaskContext,
+        worktree_id: WorktreeId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(label) = scenario
+            .config
+            .get("postDebugTask")
+            .and_then(|label| label.as_str())
+        else {
+            return;
+        };
+        let mut label = Some(label.to_owned());
+        cx.subscribe_in(session, window, move |this, _, event, window, cx| {
+            if !matches!(event, SessionStateEvent::Shutdown) {
+                return;
+            }
+            let Some(label) = label.take() else {
+                return;
+            };
+            let workspace = this.workspace.clone();
+            let task_context = task::TaskContext::clone(&task_context);
+            cx.spawn_in(window, {
+                let workspace = workspace.clone();
+                async move |_, cx| {
+                    Workspace::run_task_by_label(
+                        workspace,
+                        label,
+                        task_context,
+                        Some(worktree_id),
+                        cx.clone(),
+                    )
+                    .await
+                }
+            })
+            .detach_and_notify_err(workspace, window, cx);
+        })
+        .detach();
+    }
+
     pub fn start_session(
         &mut self,
         scenario: DebugScenario,
@@ -182,6 +316,17 @@ impl DebugPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if scenario.config.get("compound").is_some() {
+            self.start_compound(
+                scenario,
+                task_context,
+                active_buffer,
+                worktree_id,
+                window,
+                cx,
+            );
+            return;
+        }
         let dap_store = self.project.read(cx).dap_store();
         let Some(adapter) = DapRegistry::global(cx).adapter(&scenario.adapter) else {
             return;
@@ -214,6 +359,16 @@ impl DebugPanel {
             log::debug!("Could not find a worktree to spawn the debug session in");
             return;
         };
+
+        self.watch_server_ready(&session, &scenario, window, cx);
+        self.run_post_debug_task(
+            &session,
+            &scenario,
+            task_context.clone(),
+            worktree.read(cx).id(),
+            window,
+            cx,
+        );
 
         self.debug_scenario_scheduled_last = true;
         if let Some(inventory) = self

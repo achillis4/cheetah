@@ -267,6 +267,29 @@ impl Workspace {
         .boxed_local()
     }
 
+    /// Runs the task of `label`, as `preLaunchTask` and `postDebugTask` name one.
+    pub fn run_task_by_label(
+        workspace: WeakEntity<Self>,
+        label: String,
+        task_context: TaskContext,
+        worktree_id: Option<WorktreeId>,
+        cx: AsyncWindowContext,
+    ) -> LocalBoxFuture<'static, anyhow::Result<()>> {
+        let template = TaskTemplate {
+            label: String::new(),
+            depends_on: vec![label],
+            ..TaskTemplate::default()
+        };
+        Self::run_task_and_dependencies(
+            workspace,
+            template,
+            task_context,
+            worktree_id,
+            Vec::new(),
+            cx,
+        )
+    }
+
     async fn run_task_dependencies(
         workspace: WeakEntity<Self>,
         template: TaskTemplate,

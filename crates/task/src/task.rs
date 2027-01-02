@@ -30,7 +30,7 @@ pub use task_template::{
 };
 pub use util::shell::{Shell, ShellKind};
 pub use util::shell_builder::ShellBuilder;
-pub use vscode_debug_format::VsCodeDebugTaskFile;
+pub use vscode_debug_format::{ServerReadyAction, VsCodeDebugTaskFile};
 pub use vscode_format::VsCodeTaskFile;
 pub use wu_actions::RevealTarget;
 

@@ -1,4 +1,6 @@
+use anyhow::Context as _;
 use collections::HashMap;
+use fancy_regex::Regex;
 use serde::Deserialize;
 use util::ResultExt as _;
 
@@ -50,12 +52,102 @@ impl VsCodeDebugTaskDefinition {
     }
 }
 
+impl VsCodeCompound {
+    fn try_to_zed(self, scenarios: &[DebugScenario]) -> anyhow::Result<DebugScenario> {
+        let members = self
+            .configurations
+            .iter()
+            .map(|name| {
+                scenarios
+                    .iter()
+                    .find(|scenario| scenario.label == name.as_str())
+                    .with_context(|| {
+                        format!(
+                            "compound `{}` names the unknown configuration `{name}`",
+                            self.name
+                        )
+                    })
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let adapter = members
+            .first()
+            .map(|member| member.adapter.clone())
+            .with_context(|| format!("compound `{}` has no configurations", self.name))?;
+        let mut config = serde_json::Map::new();
+        config.insert("compound".to_owned(), serde_json::to_value(&members)?);
+        if let Some(task) = self.pre_launch_task {
+            config.insert("preLaunchTask".to_owned(), task.into());
+        }
+        Ok(DebugScenario {
+            label: self.name.into(),
+            adapter,
+            build: None,
+            tcp_connection: None,
+            config: config.into(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct VsCodeDebugTaskFile {
     #[serde(default)]
     version: Option<String>,
     configurations: Vec<VsCodeDebugTaskDefinition>,
+    #[serde(default)]
+    compounds: Vec<VsCodeCompound>,
+}
+
+/// Several configurations that are started together.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct VsCodeCompound {
+    name: String,
+    configurations: Vec<String>,
+    #[serde(default)]
+    pre_launch_task: Option<String>,
+}
+
+/// A `serverReadyAction` of a launch configuration: opens the page of a server once the server
+/// says where it listens.
+#[derive(Debug)]
+pub struct ServerReadyAction {
+    pattern: Regex,
+    uri_format: Option<String>,
+}
+
+impl ServerReadyAction {
+    const DEFAULT_PATTERN: &'static str = r"listening on.*?(https?://\S+|[0-9]+)";
+
+    pub fn from_config(config: &serde_json::Value) -> anyhow::Result<Option<Self>> {
+        let Some(action) = config.get("serverReadyAction") else {
+            return Ok(None);
+        };
+        let field = |name: &str| action.get(name).and_then(|value| value.as_str());
+        if let Some(kind) = field("action")
+            && kind != "openExternally"
+        {
+            anyhow::bail!("the serverReadyAction `{kind}` is not supported");
+        }
+        let pattern = Regex::new(field("pattern").unwrap_or(Self::DEFAULT_PATTERN))?;
+        Ok(Some(Self {
+            pattern,
+            uri_format: field("uriFormat").map(str::to_owned),
+        }))
+    }
+
+    /// The page to open, if this line of output says that the server is ready.
+    pub fn url_in(&self, line: &str) -> Option<String> {
+        let captures = self.pattern.captures(line).ok()??;
+        let found = captures.get(1).or_else(|| captures.get(0))?.as_str();
+        let url = match &self.uri_format {
+            Some(format) => format.replace("%s", found),
+            None if found.parse::<u16>().is_ok() => format!("http://localhost:{found}"),
+            None => found.to_owned(),
+        };
+        // The line comes from the program being debugged, so only web pages are opened.
+        (url.starts_with("http://") || url.starts_with("https://")).then_some(url)
+    }
 }
 
 impl TryFrom<VsCodeDebugTaskFile> for DebugTaskFile {
@@ -82,6 +174,13 @@ impl TryFrom<VsCodeDebugTaskFile> for DebugTaskFile {
             .into_iter()
             .filter_map(|config| config.try_to_zed(&replacer).log_err())
             .collect::<Vec<_>>();
+        let mut templates = templates;
+        let compounds = file
+            .compounds
+            .into_iter()
+            .filter_map(|compound| compound.try_to_zed(&templates).log_err())
+            .collect::<Vec<_>>();
+        templates.extend(compounds);
         Ok(DebugTaskFile(templates))
     }
 }
@@ -209,5 +308,64 @@ mod tests {
             scenarios[0].build,
             Some(crate::BuildTaskDefinition::ByName("server".into()))
         );
+    }
+
+    #[test]
+    fn test_compounds_hold_their_configurations() {
+        let file: VsCodeDebugTaskFile = serde_json_lenient::from_str(
+            r#"{
+                "configurations": [
+                    { "name": "server", "type": "node", "request": "launch" },
+                    { "name": "client", "type": "chrome", "request": "launch" }
+                ],
+                "compounds": [
+                    { "name": "both", "configurations": ["server", "client"], "preLaunchTask": "build" },
+                    { "name": "broken", "configurations": ["missing"] }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let DebugTaskFile(scenarios) = file.try_into().unwrap();
+        assert_eq!(scenarios.len(), 3);
+        assert_eq!(scenarios[2].label, "both");
+        assert_eq!(scenarios[2].config["preLaunchTask"], "build");
+        let members: Vec<DebugScenario> =
+            serde_json::from_value(scenarios[2].config["compound"].clone()).unwrap();
+        assert_eq!(members, scenarios[..2]);
+    }
+
+    #[test]
+    fn test_server_ready_action() {
+        let action = |action: serde_json::Value| {
+            crate::ServerReadyAction::from_config(&json!({ "serverReadyAction": action }))
+        };
+        let default = action(json!({})).unwrap().unwrap();
+        assert_eq!(
+            default.url_in("Server listening on port 3000").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(
+            default
+                .url_in("listening on https://127.0.0.1:8443/a")
+                .as_deref(),
+            Some("https://127.0.0.1:8443/a")
+        );
+        assert_eq!(default.url_in("starting"), None);
+        let custom = action(json!({
+            "action": "openExternally",
+            "pattern": "Local: +port ([0-9]+)",
+            "uriFormat": "http://localhost:%s/app"
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            custom.url_in("  Local:  port 5173").as_deref(),
+            Some("http://localhost:5173/app")
+        );
+        let file_url = action(json!({ "pattern": "(file:\\S+)" }))
+            .unwrap()
+            .unwrap();
+        assert_eq!(file_url.url_in("file:///etc/passwd"), None);
+        assert!(action(json!({ "action": "debugWithChrome" })).is_err());
     }
 }
