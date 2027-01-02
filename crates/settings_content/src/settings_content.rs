@@ -280,6 +280,9 @@ pub struct SettingsContent {
 
     pub line_indicator_format: Option<LineIndicatorFormat>,
 
+    /// How CSV and TSV files are shown in the editor.
+    pub csv: Option<CsvSettingsContent>,
+
     pub outline_panel: Option<OutlinePanelSettingsContent>,
 
     pub project_panel: Option<ProjectPanelSettingsContent>,
@@ -359,7 +362,7 @@ impl SettingsContent {
 fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
-        agent_chat, call_hierarchy, file_finder, git_panel, tabs, tab_bar, tab_switcher, status_bar,
+        agent_chat, call_hierarchy, csv, file_finder, git_panel, tabs, tab_bar, tab_switcher, status_bar,
         activity_bar,
         preview_tabs,
         auto_update, base_keymap, browser, debugger, diagnostics,
@@ -1128,6 +1131,23 @@ pub struct MarkdownPreviewSettingsContent {
 }
 
 /// Settings for agent chats.
+#[with_fallible_options]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
+pub struct CsvSettingsContent {
+    /// Whether to color each column.
+    ///
+    /// Default: true
+    pub rainbow_columns: Option<bool>,
+    /// Whether to warn about rows with another number of fields than the header.
+    ///
+    /// Default: true
+    pub lint: Option<bool>,
+    /// Whether the status bar names the column the cursor is in.
+    ///
+    /// Default: true
+    pub cursor_info: Option<bool>,
+}
+
 #[with_fallible_options]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
 pub struct AgentChatSettingsContent {

@@ -204,6 +204,7 @@ impl VsCodeSettings {
             image_viewer: None,
             markdown_preview: None,
             line_indicator_format: None,
+            csv: None,
             log: None,
             node: self.node_binary_settings(),
 

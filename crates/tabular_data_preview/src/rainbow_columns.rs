@@ -1,6 +1,7 @@
 //! Colors the columns of CSV and TSV files in the editor, as VS Code does with the Rainbow CSV
 //! extension: ten colors from the theme, cycling by column, the header included.
 
+use settings::{RegisterSetting, Settings, SettingsStore};
 use std::{ops::Range, sync::Arc};
 
 use editor::{Addon, Editor, EditorEvent, HighlightKey};
@@ -35,6 +36,24 @@ actions!(
         ShrinkColumns
     ]
 );
+
+#[derive(Clone, Copy, RegisterSetting)]
+struct CsvSettings {
+    rainbow_columns: bool,
+    lint: bool,
+    cursor_info: bool,
+}
+
+impl Settings for CsvSettings {
+    fn from_settings(content: &settings::SettingsContent) -> Self {
+        let csv = content.csv.clone().unwrap_or_default();
+        Self {
+            rainbow_columns: csv.rainbow_columns.unwrap_or(true),
+            lint: csv.lint.unwrap_or(true),
+            cursor_info: csv.cursor_info.unwrap_or(true),
+        }
+    }
+}
 
 #[derive(Default)]
 struct RainbowColumns {
@@ -87,6 +106,16 @@ pub(crate) fn init(cx: &mut App) {
                 event,
                 EditorEvent::BufferEdited | EditorEvent::ScrollPositionChanged { .. }
             ) {
+                refresh(editor, cx);
+            }
+        })
+        .detach();
+        cx.observe_global::<SettingsStore>(|editor, cx| {
+            if let Some(state) = editor.addon_mut::<RainbowColumns>()
+                && state.version.is_some()
+            {
+                // Read again from the start, with whatever the settings now say.
+                state.version = None;
                 refresh(editor, cx);
             }
         })
@@ -511,7 +540,10 @@ impl StatusItemView for CsvColumnStatus {
 
 impl CsvColumnStatus {
     fn update_column(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
-        let column = editor.update(cx, column_at_cursor);
+        let column = CsvSettings::get_global(cx)
+            .cursor_info
+            .then(|| editor.update(cx, column_at_cursor))
+            .flatten();
         if column != self.column {
             self.column = column;
             cx.notify();
@@ -565,6 +597,11 @@ fn refresh(editor: &mut Editor, cx: &mut Context<Editor>) {
                 .await;
             editor
                 .update(cx, |editor, cx| {
+                    let uneven = if CsvSettings::get_global(cx).lint {
+                        uneven
+                    } else {
+                        Vec::new()
+                    };
                     report_uneven_rows(editor, &snapshot, uneven, cx);
                     let Some(state) = editor.addon_mut::<RainbowColumns>() else {
                         return;
@@ -617,6 +654,9 @@ fn color_rows(editor: &mut Editor, separator: char, rows: Range<u32>, cx: &mut C
                     ..multi_buffer.anchor_before(Point::new(row, range.end as u32)),
             );
         }
+    }
+    if !CsvSettings::get_global(cx).rainbow_columns {
+        ranges.iter_mut().for_each(Vec::clear);
     }
     for (color, ranges) in ranges.into_iter().enumerate() {
         let style = column_style(color, cx);
@@ -759,5 +799,16 @@ mod editor_tests {
         cx.run_until_parked();
         assert_eq!(colored(0, cx), ["new", "1"]);
         assert_eq!(colored(1, cx), ["id", "\"x", "y\""]);
+
+        cx.update(|_, cx| {
+            use gpui::UpdateGlobal as _;
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.csv.get_or_insert_default().rainbow_columns = Some(false);
+                });
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(colored(0, cx), Vec::<String>::new());
     }
 }
