@@ -49,6 +49,8 @@ pub(crate) struct SharedEnvironment {
     state: Rc<RefCell<EnvironmentState>>,
     /// Where WebView2 keeps its data; `paths::data_dir()/webview2` when unset.
     folder: Option<std::path::PathBuf>,
+    /// The DevTools protocol's port, for the environment of the pages being debugged.
+    debugging_port: Option<u16>,
 }
 
 #[derive(Default)]
@@ -66,6 +68,23 @@ impl SharedEnvironment {
         Self {
             state: Rc::default(),
             folder: Some(folder),
+            debugging_port: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debugging_in_folder(folder: std::path::PathBuf, port: u16) -> Self {
+        Self {
+            debugging_port: Some(port),
+            ..Self::in_folder(folder)
+        }
+    }
+
+    pub(crate) fn for_debugging(port: u16) -> Self {
+        Self {
+            state: Rc::default(),
+            folder: Some(paths::data_dir().join("webview2-debug")),
+            debugging_port: Some(port),
         }
     }
 
@@ -118,7 +137,7 @@ impl SharedEnvironment {
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
                 PCWSTR(folder.as_ptr()),
-                &webview::environment_options(),
+                &webview::environment_options(self.debugging_port),
                 &handler,
             )
         }
@@ -459,7 +478,8 @@ impl Profile {
     /// `None` for the default profile, which shared storage uses.
     fn for_storage(storage: &PageStorage) -> Option<Self> {
         match storage {
-            PageStorage::Shared => None,
+            // The debugging environment has its own folder, whose default profile this is.
+            PageStorage::Shared | PageStorage::Debugging => None,
             PageStorage::Named(name) => Some(Self {
                 name: profile_name(name),
                 in_private: false,

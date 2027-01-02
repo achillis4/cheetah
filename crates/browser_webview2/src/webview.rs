@@ -171,8 +171,13 @@ pub(crate) fn url_leaving_webview(options: &WebviewOptions, url: &str) -> Option
 }
 
 /// The environment options every page is created with.
-pub(crate) fn environment_options() -> ICoreWebView2EnvironmentOptions {
+pub(crate) fn environment_options(debugging_port: Option<u16>) -> ICoreWebView2EnvironmentOptions {
     let options = webview2_com::CoreWebView2EnvironmentOptions::default();
+    if let Some(port) = debugging_port {
+        unsafe {
+            options.set_additional_browser_arguments(format!("--remote-debugging-port={port}"))
+        };
+    }
     unsafe { options.set_scheme_registrations(vec![Some(scheme_registration())]) };
     options.into()
 }
@@ -191,6 +196,7 @@ mod tests {
             embedded_files: &[],
             allowed_origins: Vec::new(),
             retain_when_hidden: false,
+            project_root: None,
         };
         assert_eq!(
             url_leaving_webview(&options, "cheetah-webview://builtin-markdown/a.html"),

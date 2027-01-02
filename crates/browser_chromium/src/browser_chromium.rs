@@ -46,6 +46,7 @@ const HOST_DIRECTORY: &str = "cheetah-chromium-host";
 const PROFILE_VARIABLE: &str = "CHEETAH_BROWSER_PROFILE";
 const SOFTWARE_WEBGL_VARIABLE: &str = "CHEETAH_BROWSER_SOFTWARE_WEBGL";
 const CLEAR_ARGUMENT: &str = "--clear-data";
+const DEBUGGING_PORT_VARIABLE: &str = "CHEETAH_BROWSER_DEBUGGING_PORT";
 const DOWNLOADS_VARIABLE: &str = "CHEETAH_BROWSER_DOWNLOADS";
 
 pub fn init(cx: &mut App) {
@@ -395,17 +396,25 @@ struct Host {
 }
 
 impl Host {
-    fn start(cx: &mut App) -> Result<Self> {
+    /// With a port, a host for the pages being debugged, which has a profile of its own.
+    fn start(debugging_port: Option<u16>, cx: &mut App) -> Result<Self> {
         let binary = host_binary()?;
         let mut command = smol::process::Command::new(&binary);
         if BrowserSettings::get_global(cx).software_webgl {
             command.env(SOFTWARE_WEBGL_VARIABLE, "1");
         }
+        let mut profile = profile_directory();
+        if let Some(port) = debugging_port {
+            command.env(DEBUGGING_PORT_VARIABLE, port.to_string());
+            profile = profile.with_file_name("browser-debug");
+        } else {
+            command.env_remove(DEBUGGING_PORT_VARIABLE);
+        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .env(PROFILE_VARIABLE, profile_directory())
+            .env(PROFILE_VARIABLE, profile)
             .env(DOWNLOADS_VARIABLE, downloads_directory())
             .spawn()
             .with_context(|| format!("starting {}", binary.display()))?;
@@ -723,20 +732,26 @@ async fn read_events(
 #[derive(Default)]
 struct ChromiumProvider {
     host: RefCell<Weak<Host>>,
+    debugging_host: RefCell<Weak<Host>>,
+    debugging_port: std::cell::OnceCell<u16>,
 }
 
 impl ChromiumProvider {
-    fn host(&self, cx: &mut App) -> Result<Rc<Host>> {
-        let running = self
-            .host
+    fn host(&self, debugging_port: Option<u16>, cx: &mut App) -> Result<Rc<Host>> {
+        let slot = if debugging_port.is_some() {
+            &self.debugging_host
+        } else {
+            &self.host
+        };
+        let running = slot
             .borrow()
             .upgrade()
             .filter(|host| host.running.load(Ordering::Acquire));
         if let Some(host) = running {
             return Ok(host);
         }
-        let host = Rc::new(Host::start(cx)?);
-        *self.host.borrow_mut() = Rc::downgrade(&host);
+        let host = Rc::new(Host::start(debugging_port, cx)?);
+        *slot.borrow_mut() = Rc::downgrade(&host);
         Ok(host)
     }
 }
@@ -752,9 +767,41 @@ impl BrowserEngineProvider for ChromiumProvider {
         _: &mut Window,
         cx: &mut App,
     ) -> Result<Box<dyn BrowserEngine>> {
-        let engine = ChromiumEngine::new(self.host(cx)?, channels);
+        let engine = ChromiumEngine::new(self.host(None, cx)?, channels);
         engine.send(HostCommand::Create);
         Ok(Box::new(engine))
+    }
+
+    fn create_with_storage(
+        &self,
+        channels: EngineChannels,
+        storage: &browser::PageStorage,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<Box<dyn BrowserEngine>> {
+        match storage {
+            browser::PageStorage::Debugging => {
+                let port = self.debugging_port()?;
+                let engine = ChromiumEngine::new(self.host(Some(port), cx)?, channels);
+                engine.send(HostCommand::Create);
+                Ok(Box::new(engine))
+            }
+            browser::PageStorage::Shared => self.create(channels, window, cx),
+            browser::PageStorage::Ephemeral(partition) => {
+                self.create_private(channels, partition, window, cx)
+            }
+            browser::PageStorage::Named(_) => {
+                anyhow::bail!("The Chromium engine can't keep storage apart for each workspace.")
+            }
+        }
+    }
+
+    fn debugging_port(&self) -> Result<u16> {
+        if let Some(port) = self.debugging_port.get() {
+            return Ok(*port);
+        }
+        let port = browser::free_port()?;
+        Ok(*self.debugging_port.get_or_init(|| port))
     }
 
     fn shows_files(&self) -> bool {

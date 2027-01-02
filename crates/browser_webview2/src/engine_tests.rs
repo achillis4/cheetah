@@ -553,3 +553,39 @@ fn test_webviews_serve_their_files_and_post_messages(cx: &mut TestAppContext) {
         BrowserRequest::OpenInNewTab { url, .. } if url == "https://example.com/"
     ));
 }
+
+/// What a debugger asks first: the pages that can be attached to.
+fn debugger_targets(port: u16) -> std::io::Result<String> {
+    use std::io::{Read as _, Write as _};
+
+    let mut stream = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    write!(
+        stream,
+        "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut response = Vec::new();
+    let mut buffer = [0; 4096];
+    // The server may keep the connection open, so a read that times out ends it too.
+    while let Ok(read @ 1..) = stream.read(&mut buffer) {
+        response.extend_from_slice(&buffer[..read]);
+        if response.ends_with(b"]") || response.ends_with(b"]\n") {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&response).into_owned())
+}
+
+#[gpui::test]
+async fn test_debugger_can_find_a_debugging_page(cx: &mut TestAppContext) {
+    let mut window = TestWindow::new();
+    let port = browser::free_port().expect("a port is free");
+    let folder = tempfile::tempdir().expect("a data folder is created");
+    window.environment = SharedEnvironment::debugging_in_folder(folder.path().to_path_buf(), port);
+    let mut page = TestPage::new(&window, cx);
+    page.load(cx, "<title>being debugged</title>");
+
+    let targets = debugger_targets(port).expect("the debugging port answers");
+    assert!(targets.contains("being debugged"), "{targets}");
+    assert!(targets.contains("webSocketDebuggerUrl"), "{targets}");
+}

@@ -59,6 +59,35 @@ struct ServerReady {
     opened: Cell<bool>,
 }
 
+/// `"type": "cheetah-browser"` opens its page in a tab of Cheetah's browser and has the
+/// JavaScript debugger attach to it.
+fn attach_to_cheetah_browser(
+    config: &mut serde_json::Value,
+    window: &mut Window,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    let Some(config) = config.as_object_mut().filter(|config| {
+        config.get("type").and_then(|kind| kind.as_str()) == Some("cheetah-browser")
+    }) else {
+        return Ok(());
+    };
+    let url = config
+        .get("url")
+        .and_then(|url| url.as_str())
+        .ok_or_else(|| anyhow::anyhow!("a cheetah-browser configuration needs a \"url\""))?
+        .to_string();
+    let port = workspace::open_debug_page(&url, window, cx)?;
+    config.insert("type".into(), "pwa-chrome".into());
+    config.insert("request".into(), "attach".into());
+    config.insert("port".into(), port.into());
+    config.insert(
+        "urlFilter".into(),
+        format!("{}*", url.trim_end_matches('/')).into(),
+    );
+    config.remove("url");
+    Ok(())
+}
+
 pub struct DebugPanel {
     server_ready: HashMap<SessionId, Rc<ServerReady>>,
     active_session: Option<Entity<DebugSession>>,
@@ -308,7 +337,7 @@ impl DebugPanel {
 
     pub fn start_session(
         &mut self,
-        scenario: DebugScenario,
+        mut scenario: DebugScenario,
         task_context: SharedTaskContext,
         active_buffer: Option<Entity<Buffer>>,
         worktree_id: Option<WorktreeId>,
@@ -324,6 +353,18 @@ impl DebugPanel {
                 window,
                 cx,
             );
+            return;
+        }
+        if let Err(error) = attach_to_cheetah_browser(&mut scenario.config, window, cx) {
+            let workspace = self.workspace.clone();
+            let message = format!("{}: {error:#}", scenario.label);
+            cx.defer(move |cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.show_error(anyhow::anyhow!(message), cx)
+                    })
+                    .log_err();
+            });
             return;
         }
         let dap_store = self.project.read(cx).dap_store();

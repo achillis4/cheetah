@@ -2810,7 +2810,13 @@ fn run() -> Result<()> {
         None => (create_temporary_profile()?, None, None),
     };
 
+    // Only the host for pages being debugged is given a port.
+    let debugging_port = std::env::var("CHEETAH_BROWSER_DEBUGGING_PORT")
+        .ok()
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_default();
     let settings = Settings {
+        remote_debugging_port: debugging_port,
         windowless_rendering_enabled: true as _,
         root_cache_path: root.to_string_lossy().as_ref().into(),
         cache_path: cache_path

@@ -11,6 +11,8 @@ mod page_requests;
 #[cfg(target_os = "windows")]
 mod webview;
 
+#[cfg(target_os = "windows")]
+use anyhow::Context as _;
 use anyhow::Result;
 use browser::{
     BrowserEngine, BrowserEngineProvider, EngineChannels, PageStorage, WebviewBootstrap,
@@ -26,11 +28,26 @@ pub fn init(cx: &mut App) {
 pub struct WebView2Provider {
     #[cfg(target_os = "windows")]
     environment: engine::SharedEnvironment,
+    /// Made when a debug session first asks for it.
+    #[cfg(target_os = "windows")]
+    debugging: std::cell::OnceCell<(u16, engine::SharedEnvironment)>,
 }
 
 impl BrowserEngineProvider for WebView2Provider {
     fn name(&self) -> &'static str {
         "WebView2"
+    }
+
+    #[cfg(target_os = "windows")]
+    fn debugging_port(&self) -> Result<u16> {
+        if let Some((port, _)) = self.debugging.get() {
+            return Ok(*port);
+        }
+        let port = browser::free_port()?;
+        let (port, _) = self
+            .debugging
+            .get_or_init(|| (port, engine::SharedEnvironment::for_debugging(port)));
+        Ok(*port)
     }
 
     fn shows_files(&self) -> bool {
@@ -95,9 +112,20 @@ impl BrowserEngineProvider for WebView2Provider {
         #[cfg(target_os = "windows")]
         {
             let host = engine::Host::for_window(window, cx)?;
+            let environment = match storage {
+                PageStorage::Debugging => {
+                    self.debugging_port()?;
+                    &self
+                        .debugging
+                        .get()
+                        .context("the debugging environment wasn't made")?
+                        .1
+                }
+                _ => &self.environment,
+            };
             Ok(Box::new(engine::WebView2Engine::new(
                 channels,
-                &self.environment,
+                environment,
                 storage,
                 host,
             )))

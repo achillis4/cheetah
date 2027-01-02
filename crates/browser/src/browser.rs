@@ -697,7 +697,18 @@ pub trait BrowserEngineProvider {
                 "The {} engine can't keep storage apart for each workspace.",
                 self.name()
             ),
+            PageStorage::Debugging => {
+                anyhow::bail!("The {} engine has no debugging protocol.", self.name())
+            }
         }
+    }
+    /// The port of the DevTools protocol that pages in [`PageStorage::Debugging`] listen on.
+    fn debugging_port(&self) -> Result<u16> {
+        anyhow::bail!(
+            "The {} engine has no debugging protocol. Use \"type\": \"pwa-chrome\" to debug \
+             the page in Chrome.",
+            self.name()
+        )
     }
     /// Whether the engine shows PDF files and plays media from `file://` URLs.
     fn shows_files(&self) -> bool {
@@ -760,6 +771,15 @@ pub enum PageStorage {
     Named(String),
     /// A store kept in memory until Cheetah quits, shared by pages of the same partition.
     Ephemeral(String),
+    /// A store kept between runs for pages being debugged, whose engine listens for a
+    /// debugger. It is apart from the others so that nothing else can be reached that way.
+    Debugging,
+}
+
+/// A port of this machine that nothing listens on yet, for an engine's debugger.
+pub fn free_port() -> Result<u16> {
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    Ok(listener.local_addr()?.port())
 }
 
 impl PageStorage {
@@ -922,6 +942,7 @@ pub fn open_beside(
 pub fn init(cx: &mut App) {
     workspace::set_link_opener(open_link, cx);
     workspace::set_page_opener(open_page, cx);
+    workspace::set_debug_page_opener(open_debug_page, cx);
     workspace::register_serializable_item::<BrowserView>(cx);
     workspace::register_project_item::<BrowserView>(cx);
     site_permissions::init(cx);
@@ -1098,6 +1119,36 @@ fn open_link(url: &str, window: &mut Window, cx: &mut App) -> bool {
 
 fn open_page(url: &str, window: &mut Window, cx: &mut App) -> bool {
     is_enabled(cx) && is_web_page(url) && open_in_tab(url, window, cx)
+}
+
+fn open_debug_page(url: &str, window: &mut Window, cx: &mut App) -> Result<u16> {
+    anyhow::ensure!(
+        is_enabled(cx),
+        "turn on `browser.enabled` to debug pages in Cheetah"
+    );
+    let port = cx
+        .try_global::<GlobalEngineProvider>()
+        .context("this build has no browser engine")?
+        .0
+        .debugging_port()?;
+    let workspace =
+        Workspace::for_window(window, cx).context("there is no workspace in this window")?;
+    let url = url.to_string();
+    window.defer(cx, move |window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let view = cx.new(|cx| {
+                BrowserView::new(
+                    Some(url),
+                    PageStorage::Debugging,
+                    workspace.weak_handle(),
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(Box::new(view), None, false, window, cx);
+        });
+    });
+    Ok(port)
 }
 
 fn open_in_tab(url: &str, window: &mut Window, cx: &mut App) -> bool {
@@ -5035,6 +5086,7 @@ mod tests {
                 PageStorage::Ephemeral(partition) => {
                     self.create_private(channels, partition, window, cx)
                 }
+                PageStorage::Debugging => anyhow::bail!("no debugging"),
             }
         }
 

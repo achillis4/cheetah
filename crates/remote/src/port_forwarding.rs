@@ -33,6 +33,7 @@ pub struct OpenPort {
 
 impl OpenPort {
     /// For a command that asks the running connection to open the port, and one to close it.
+    #[cfg_attr(windows, allow(dead_code))]
     pub(crate) async fn with_commands(
         open: CommandTemplate,
         close: CommandTemplate,

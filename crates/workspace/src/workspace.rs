@@ -1309,6 +1309,26 @@ pub fn open_page(url: &str, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Opens a page in a tab whose engine a debugger can attach to, returning the port of its
+/// DevTools protocol.
+pub type DebugPageOpener = fn(&str, &mut Window, &mut App) -> anyhow::Result<u16>;
+
+struct GlobalDebugPageOpener(DebugPageOpener);
+
+impl Global for GlobalDebugPageOpener {}
+
+pub fn set_debug_page_opener(opener: DebugPageOpener, cx: &mut App) {
+    cx.set_global(GlobalDebugPageOpener(opener));
+}
+
+pub fn open_debug_page(url: &str, window: &mut Window, cx: &mut App) -> anyhow::Result<u16> {
+    let opener = cx
+        .try_global::<GlobalDebugPageOpener>()
+        .map(|opener| opener.0)
+        .context("Cheetah's browser isn't available")?;
+    opener(url, window, cx)
+}
+
 /// Opens a link that the user found in a file, a terminal or a preview, in Cheetah's own browser
 /// if they prefer it. Everything else, like signing in, uses `App::open_url`, because the user's
 /// accounts are in the system's browser.

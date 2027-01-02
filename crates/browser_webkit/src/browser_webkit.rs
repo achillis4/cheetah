@@ -88,6 +88,9 @@ impl BrowserEngineProvider for WebKitProvider {
         cx: &mut App,
     ) -> Result<Box<dyn BrowserEngine>> {
         match storage {
+            browser::PageStorage::Debugging => {
+                anyhow::bail!("the WebKit engine has no debugging protocol")
+            }
             browser::PageStorage::Shared => self.create(channels, window, cx),
             browser::PageStorage::Ephemeral(partition) => {
                 self.create_private(channels, partition, window, cx)
