@@ -115,16 +115,34 @@ impl Render for InvalidItemView {
                                 .child(Label::new(self.error.clone()).size(LabelSize::Small)),
                         )
                         .when(self.is_local, |contents| {
-                            contents.child(
-                                h_flex().justify_center().child(
-                                    Button::new("open-with-system", t!("Open in Default App"))
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_with_system(&abs_path);
+                            contents
+                                .child(h_flex().justify_center().child({
+                                    let abs_path = abs_path.clone();
+                                    Button::new("open-in-hex-editor", t!("Open in Hex Editor"))
+                                        .on_click(move |_, window, cx| {
+                                            let path = serde_json::json!({ "path": &*abs_path });
+                                            match cx
+                                                .build_action("hex_editor::OpenFile", Some(path))
+                                            {
+                                                Ok(action) => window.dispatch_action(action, cx),
+                                                Err(error) => log::error!("{error}"),
+                                            }
                                         })
                                         .style(ButtonStyle::Outlined)
-                                        .key_binding(KeyBinding::for_action(&OpenWithSystem, cx)),
-                                ),
-                            )
+                                }))
+                                .child(
+                                    h_flex().justify_center().child(
+                                        Button::new("open-with-system", t!("Open in Default App"))
+                                            .on_click(move |_, _, cx| {
+                                                cx.open_with_system(&abs_path);
+                                            })
+                                            .style(ButtonStyle::Outlined)
+                                            .key_binding(KeyBinding::for_action(
+                                                &OpenWithSystem,
+                                                cx,
+                                            )),
+                                    ),
+                                )
                         }),
                 ),
             )

@@ -1,0 +1,9 @@
+{
+  "Offset, such as 1024 or 0x400": "偏移量，例如 1024 或 0x400",
+  "Text, or bytes such as de ad be ef": "文本，或字节（例如 de ad be ef）",
+  "Not an offset": "不是偏移量",
+  "Not found": "未找到",
+  "Insert": "插入",
+  "Overwrite": "覆盖",
+  "Open in Hex Editor": "在十六进制编辑器中打开"
+}

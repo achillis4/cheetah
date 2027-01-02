@@ -5548,6 +5548,7 @@ mod tests {
                 "git_panel",
                 "git_picker",
                 "go_to_line",
+                "hex_editor",
                 "highlights_tree_view",
                 "html",
                 "icon_theme_selector",

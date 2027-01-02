@@ -1,0 +1,6 @@
+{
+  "hex_editor::OpenFile": {
+    "name": "在十六进制编辑器中打开",
+    "description": "在十六进制编辑器中打开文件。"
+  }
+}

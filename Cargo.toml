@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/hex_editor",
     "crates/activity_indicator",
     "crates/agent_chat",
     "crates/agent_harness",
@@ -279,6 +280,7 @@ gpui_wgpu = { path = "crates/gpui_wgpu" }
 gpui_windows = { path = "crates/gpui_windows", default-features = false }
 grammars = { path = "crates/grammars" }
 html_preview = { path = "crates/html_preview" }
+hex_editor = { path = "crates/hex_editor" }
 http_client = { path = "crates/http_client" }
 http_client_tls = { path = "crates/http_client_tls" }
 i18n = { path = "crates/i18n" }
