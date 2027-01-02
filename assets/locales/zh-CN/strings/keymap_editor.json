@@ -75,5 +75,6 @@
   "Your keybind would conflict with other actions": "此快捷键会与其他命令冲突",
   "Your keybind would conflict with the \"{action}\" action": "此快捷键会与“{action}”命令冲突",
   "Your keybind would conflict with the \"{action}\" action and 1 other binding": "此快捷键会与“{action}”命令以及另外 1 个快捷键冲突",
-  "Your keybind would conflict with the \"{action}\" action and {count} other bindings": "此快捷键会与“{action}”命令以及另外 {count} 个快捷键冲突"
+  "Your keybind would conflict with the \"{action}\" action and {count} other bindings": "此快捷键会与“{action}”命令以及另外 {count} 个快捷键冲突",
+  "This keybinding is overridden by the '{action}' binding from the vim keymap.": "此按键绑定被 Vim 键位映射中的“{action}”绑定覆盖。"
 }
