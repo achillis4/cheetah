@@ -170,7 +170,7 @@ const FILE_SUFFIXES_BY_ICON_KEY: &[(&str, &[&str])] = &[
             "tpl",
         ],
     ),
-    ("html", &["htm", "html"]),
+    ("html", &["htm", "html", "shtml", "xht", "xhtml"]),
     (
         "image",
         &[

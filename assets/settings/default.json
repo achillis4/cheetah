@@ -2074,6 +2074,8 @@
     ],
     "Markdown": [".rules", ".cursorrules", ".windsurfrules", ".clinerules"],
     "Env": [".env.*"],
+    // Extensions of HTML pages and templates that the HTML extension doesn't claim itself.
+    "HTML": ["xhtml", "xht", "tpl"],
   },
   // Settings for which version of Node.js and NPM to use when installing
   // language servers and Copilot.
