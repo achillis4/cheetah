@@ -194,7 +194,6 @@ fn refresh(editor: &mut Editor, cx: &mut Context<Editor>) {
     state.colored_rows = first_row..end_row;
     if is_new {
         // Colored with the rows found before until the new ones are in.
-        let snapshot = snapshot.clone();
         state.scan = Some(cx.spawn(async move |editor, cx| {
             let rows = cx
                 .background_spawn(async move {
