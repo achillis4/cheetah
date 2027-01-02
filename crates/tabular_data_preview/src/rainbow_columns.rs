@@ -4,9 +4,11 @@
 use std::{ops::Range, sync::Arc};
 
 use editor::{Addon, Editor, EditorEvent, HighlightKey};
-use gpui::{App, AppContext as _, Context, HighlightStyle, Task};
+use gpui::{App, AppContext as _, Context, Entity, HighlightStyle, Subscription, Task, Window};
+use i18n::t;
 use text::Point;
-use ui::ActiveTheme as _;
+use ui::{Label, LabelSize, prelude::*};
+use workspace::{HideStatusItem, ItemHandle, StatusItemView};
 
 const COLORS: usize = 10;
 const SEPARATORS: [char; 4] = [',', ';', '\t', '|'];
@@ -157,6 +159,92 @@ fn column_style(color: usize, cx: &App) -> HighlightStyle {
             color: Some(theme.colors().editor_foreground),
             ..Default::default()
         })
+}
+
+/// The number, from 1, and the header's name of the column the newest cursor is in.
+fn column_at_cursor(editor: &mut Editor, cx: &mut Context<Editor>) -> Option<(usize, String)> {
+    let (separator, quoted_rows) = {
+        let state = editor.addon::<RainbowColumns>()?;
+        state.version?;
+        (state.separator, state.quoted_rows.clone())
+    };
+    let cursor = editor
+        .selections
+        .newest::<Point>(&editor.display_snapshot(cx))
+        .head();
+    let text = editor.buffer().read(cx).as_singleton()?.read(cx).snapshot();
+    let line = |row| {
+        text.text_for_range(Point::new(row, 0)..Point::new(row, text.line_len(row)))
+            .collect::<String>()
+    };
+    let quoted = quoted_rows
+        .binary_search_by_key(&cursor.row, |(row, _)| *row)
+        .ok()
+        .and_then(|index| quoted_rows.get(index))
+        .map(|(_, column)| *column);
+    let cursor_line = line(cursor.row);
+    let (column, _) = split_line(&cursor_line, separator, quoted)
+        .0
+        .into_iter()
+        .take_while(|(_, range)| range.start <= cursor.column as usize)
+        .last()?;
+    let header = line(0);
+    let name = split_line(&header, separator, None)
+        .0
+        .get(column)
+        .map(|(_, range)| header[range.clone()].trim().trim_matches('"').to_string())
+        .unwrap_or_default();
+    Some((column + 1, name))
+}
+
+/// The status bar's "Column 3: name" for the cursor in a CSV or TSV file.
+#[derive(Default)]
+pub struct CsvColumnStatus {
+    column: Option<(usize, String)>,
+    _observe_editor: Option<Subscription>,
+}
+
+impl Render for CsvColumnStatus {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().when_some(self.column.as_ref(), |this, (column, name)| {
+            let text = t!("Column {column}: {name}", column = column, name = name);
+            this.child(Label::new(text).size(LabelSize::Small))
+        })
+    }
+}
+
+impl StatusItemView for CsvColumnStatus {
+    fn set_active_pane_item(
+        &mut self,
+        active_pane_item: Option<&dyn ItemHandle>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = active_pane_item.and_then(|item| item.act_as::<Editor>(cx));
+        self.column = None;
+        self._observe_editor = editor
+            .as_ref()
+            .map(|editor| cx.observe(editor, |this, editor, cx| this.update_column(&editor, cx)));
+        if let Some(editor) = editor {
+            self.update_column(&editor, cx);
+        }
+        cx.notify();
+    }
+
+    fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {
+        // Shown only for CSV and TSV files.
+        None
+    }
+}
+
+impl CsvColumnStatus {
+    fn update_column(&mut self, editor: &Entity<Editor>, cx: &mut Context<Self>) {
+        let column = editor.update(cx, column_at_cursor);
+        if column != self.column {
+            self.column = column;
+            cx.notify();
+        }
+    }
 }
 
 fn refresh(editor: &mut Editor, cx: &mut Context<Editor>) {
@@ -352,6 +440,15 @@ mod editor_tests {
         assert_eq!(colored(0, cx), ["id", "1"]);
         assert_eq!(colored(1, cx), ["name", "\"x", "y\""]);
         assert_eq!(colored(2, cx), ["z"]);
+
+        // Inside the quoted field that started on the line above.
+        let column = editor.update_in(cx, |editor, window, cx| {
+            editor.change_selections(Default::default(), window, cx, |selections| {
+                selections.select_ranges([Point::new(2, 0)..Point::new(2, 0)])
+            });
+            column_at_cursor(editor, cx)
+        });
+        assert_eq!(column, Some((2, "name".to_string())));
 
         buffer.update(cx, |buffer, cx| buffer.edit([(0..0, "new,")], None, cx));
         cx.run_until_parked();

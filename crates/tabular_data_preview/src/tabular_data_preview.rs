@@ -18,6 +18,7 @@ use workspace::{Item, Pane, Workspace};
 use crate::{parser::EditorState, settings::TabularDataPreviewSettings, types::TableLikeContent};
 
 mod rainbow_columns;
+pub use rainbow_columns::CsvColumnStatus;
 mod parser;
 mod renderer;
 mod settings;
