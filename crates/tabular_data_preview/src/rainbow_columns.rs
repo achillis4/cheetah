@@ -28,7 +28,11 @@ actions!(
     csv,
     [
         /// Copies the CSV or TSV file as a Markdown table.
-        CopyAsMarkdownTable
+        CopyAsMarkdownTable,
+        /// Pads the columns of the CSV or TSV file so that they line up.
+        AlignColumns,
+        /// Removes the spaces around the fields of the CSV or TSV file.
+        ShrinkColumns
     ]
 );
 
@@ -58,6 +62,20 @@ pub(crate) fn init(cx: &mut App) {
             return;
         }
         editor.register_addon(RainbowColumns::default());
+        let weak = cx.weak_entity();
+        editor
+            .register_action(move |_: &AlignColumns, window, cx| {
+                weak.update(cx, |editor, cx| rewrite_buffer(editor, align, window, cx))
+                    .ok();
+            })
+            .detach();
+        let weak = cx.weak_entity();
+        editor
+            .register_action(move |_: &ShrinkColumns, window, cx| {
+                weak.update(cx, |editor, cx| rewrite_buffer(editor, shrink, window, cx))
+                    .ok();
+            })
+            .detach();
         let weak = cx.weak_entity();
         editor
             .register_action(move |_: &CopyAsMarkdownTable, _, cx| {
@@ -285,6 +303,106 @@ fn copy_as_markdown_table(editor: &mut Editor, cx: &mut Context<Editor>) {
     };
     let text = editor.buffer().read(cx).snapshot(cx).text();
     cx.write_to_clipboard(ClipboardItem::new_string(markdown_table(&text, separator)));
+}
+
+/// The text with every field padded to its column's widest, so that the separators line up.
+/// Lines of a record that spans several rows are left as they are: padding them would change
+/// the quoted text.
+fn align(text: &str, separator: char) -> String {
+    let lines = rows_with_fields(text, separator);
+    let mut widths = Vec::new();
+    for (line, fields) in &lines {
+        let Some(fields) = fields else { continue };
+        for (column, range) in fields {
+            let width = line[range.clone()].trim().chars().count();
+            match widths.get_mut(*column) {
+                Some(widest) => *widest = width.max(*widest),
+                None => widths.push(width),
+            }
+        }
+    }
+    rewrite(&lines, separator, |column, field, is_last| {
+        let field = field.trim();
+        let padding = widths
+            .get(column)
+            .map_or(0, |width| width.saturating_sub(field.chars().count()));
+        let padding = if is_last { 0 } else { padding };
+        format!("{field}{}", " ".repeat(padding))
+    })
+}
+
+/// The text with the spaces around every field removed.
+fn shrink(text: &str, separator: char) -> String {
+    let lines = rows_with_fields(text, separator);
+    rewrite(&lines, separator, |_, field, _| field.trim().to_string())
+}
+
+/// Each line with its fields, or without them when it is part of a record over several rows.
+fn rows_with_fields(
+    text: &str,
+    separator: char,
+) -> Vec<(&str, Option<Vec<(usize, Range<usize>)>>)> {
+    let mut quoted = None;
+    text.split('\n')
+        .map(|line| {
+            let continues = quoted.is_some();
+            let (fields, left_open) = split_line(line, separator, quoted);
+            quoted = left_open;
+            let whole = !continues && left_open.is_none() && !line.is_empty();
+            (line, whole.then_some(fields))
+        })
+        .collect()
+}
+
+fn rewrite(
+    lines: &[(&str, Option<Vec<(usize, Range<usize>)>>)],
+    separator: char,
+    field_text: impl Fn(usize, &str, bool) -> String,
+) -> String {
+    lines
+        .iter()
+        .map(|(line, fields)| match fields {
+            Some(fields) => {
+                let last = fields.len().saturating_sub(1);
+                fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (column, range))| {
+                        field_text(*column, &line[range.clone()], index == last)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(&separator.to_string())
+            }
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn rewrite_buffer(
+    editor: &mut Editor,
+    change: fn(&str, char) -> String,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) {
+    let Some(separator) = editor
+        .addon::<RainbowColumns>()
+        .filter(|state| state.version.is_some())
+        .map(|state| state.separator)
+    else {
+        return;
+    };
+    if editor.read_only(cx) {
+        return;
+    }
+    let text = editor.buffer().read(cx).snapshot(cx).text();
+    let changed = change(&text, separator);
+    if changed != text {
+        editor.transact(window, cx, |editor, window, cx| {
+            editor.select_all(&editor::actions::SelectAll, window, cx);
+            editor.insert(&changed, window, cx);
+        });
+    }
 }
 
 fn column_style(color: usize, cx: &App) -> HighlightStyle {
@@ -537,6 +655,14 @@ mod tests {
     fn test_rows_with_another_number_of_fields() {
         let text = "a,b\n1,2\n\n3\n4,\"x\ny\",z\n5,6\n";
         assert_eq!(uneven_rows(text.split('\n'), ','), [(3, 1), (4, 3)]);
+    }
+
+    #[test]
+    fn test_align_and_shrink() {
+        let text = "a,bbbb,c\n111,2,3\n4,\"x\ny\",5\n";
+        let aligned = align(text, ',');
+        assert_eq!(aligned, "a  ,bbbb,c\n111,2   ,3\n4,\"x\ny\",5\n");
+        assert_eq!(shrink(&aligned, ','), text);
     }
 
     #[test]

@@ -8,5 +8,13 @@
   },
   "tabular_data::OpenPreviewToTheSide": {
     "name": "打开侧边预览"
+  },
+  "csv::AlignColumns": {
+    "description": "补齐 CSV 或 TSV 文件的各列，使其对齐。",
+    "name": "对齐列"
+  },
+  "csv::ShrinkColumns": {
+    "description": "去掉 CSV 或 TSV 文件各字段两侧的空格。",
+    "name": "收缩列"
   }
 }
