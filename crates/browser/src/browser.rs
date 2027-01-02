@@ -6924,7 +6924,10 @@ mod tests {
         let player_path = url::Url::parse(&player).unwrap().to_file_path().unwrap();
         let page = std::fs::read_to_string(&player_path).unwrap();
         assert!(
-            page.contains(r#"<video controls src="file:///files/a%20&amp;%20b.MP4""#),
+            page.contains(&format!(
+                r#"<video controls src="{}""#,
+                util::uri!("file:///files/a%20&amp;%20b.MP4")
+            )),
             "{page}"
         );
         assert!(
@@ -6966,7 +6969,8 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(take_calls(&log), ["reload"]);
         let page = std::fs::read_to_string(&player_path).unwrap();
-        assert!(page.contains(r#"src="file:///files/c.mp4""#), "{page}");
+        let source = format!(r#"src="{}""#, util::uri!("file:///files/c.mp4"));
+        assert!(page.contains(&source), "{page}");
     }
 
     #[gpui::test]
@@ -7068,7 +7072,8 @@ mod tests {
             .unwrap();
         let view = item.downcast::<BrowserView>().unwrap();
         cx.run_until_parked();
-        assert!(take_calls(&log).contains(&"navigate file:///files/a%20b.pdf".to_string()));
+        let pdf = format!("navigate {}", util::uri!("file:///files/a%20b.pdf"));
+        assert!(take_calls(&log).contains(&pdf));
         let describe = |cx: &mut VisualTestContext| {
             view.read_with(cx, |view, cx| {
                 (
@@ -7092,7 +7097,7 @@ mod tests {
         let events = log.borrow().events.clone().unwrap();
         events
             .unbounded_send(BrowserEvent::UrlChanged(
-                "file:///files/a%20b.pdf#page=4".into(),
+                util::uri!("file:///files/a%20b.pdf#page=4").into(),
             ))
             .unwrap();
         fs.save(
@@ -7114,7 +7119,10 @@ mod tests {
         .await
         .unwrap();
         wait(cx);
-        assert_eq!(take_calls(&log), ["navigate file:///files/c.pdf"]);
+        assert_eq!(
+            take_calls(&log),
+            [format!("navigate {}", util::uri!("file:///files/c.pdf"))]
+        );
         assert_eq!(describe(cx), ("c.pdf".into(), true, false));
 
         fs.remove_file(util::path!("/files/c.pdf").as_ref(), Default::default())

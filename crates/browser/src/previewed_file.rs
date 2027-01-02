@@ -931,16 +931,17 @@ mod tests {
         player
             .clone()
             .write(
-                Path::new("/files/a.mkv"),
+                Path::new(util::path!("/files/a.mkv")),
                 Some("cheetah-media://token/"),
                 false,
             )
             .unwrap();
         let page = std::fs::read_to_string(&player.path).unwrap();
         assert!(
-            page.contains(
-                r#"data-file="file:///files/a.mkv" data-stream="cheetah-media://token/""#
-            ),
+            page.contains(&format!(
+                r#"data-file="{}" data-stream="cheetah-media://token/""#,
+                util::uri!("file:///files/a.mkv")
+            )),
             "{page}"
         );
         assert!(!page.contains(" src="), "the page streams the file: {page}");
@@ -948,13 +949,14 @@ mod tests {
 
         player
             .clone()
-            .write(Path::new("/files/a.mp4"), None, false)
+            .write(Path::new(util::path!("/files/a.mp4")), None, false)
             .unwrap();
         let page = std::fs::read_to_string(&player.path).unwrap();
-        assert!(page.contains(r#"src="file:///files/a.mp4""#), "{page}");
+        let source = format!(r#"src="{}""#, util::uri!("file:///files/a.mp4"));
+        assert!(page.contains(&source), "{page}");
         player
             .clone()
-            .write(Path::new("/files/a.avi"), None, true)
+            .write(Path::new(util::path!("/files/a.avi")), None, true)
             .unwrap();
         let page = std::fs::read_to_string(&player.path).unwrap();
         assert!(page.contains("#needs-ffmpeg"), "{page}");
