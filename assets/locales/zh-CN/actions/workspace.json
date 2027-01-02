@@ -331,5 +331,9 @@
   "workspace::ZoomOut": {
     "description": "将最大化的当前窗格还原。",
     "name": "还原窗格"
+  },
+  "workspace::ToggleVimMode": {
+    "description": "开启或关闭 Vim 模式。",
+    "name": "切换 Vim 模式"
   }
 }

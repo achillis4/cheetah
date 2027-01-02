@@ -1,0 +1,946 @@
+{
+  "vim::AngleBrackets": {
+    "name": "尖括号",
+    "description": "尖括号。"
+  },
+  "vim::AnyBrackets": {
+    "name": "任意括号",
+    "description": "任意括号。"
+  },
+  "vim::AnyPair": {
+    "name": "任意配对符号",
+    "description": "任意配对符号。"
+  },
+  "vim::AnyQuotes": {
+    "name": "任意引号",
+    "description": "任意引号。"
+  },
+  "vim::Argument": {
+    "name": "参数",
+    "description": "参数。"
+  },
+  "vim::ArgumentRequired": {
+    "name": "需要参数",
+    "description": "需要参数。"
+  },
+  "vim::AutoIndent": {
+    "name": "自动缩进",
+    "description": "自动缩进。"
+  },
+  "vim::BackQuotes": {
+    "name": "反引号",
+    "description": "反引号。"
+  },
+  "vim::ChangeCase": {
+    "name": "切换大小写",
+    "description": "切换大小写。"
+  },
+  "vim::ChangeListNewer": {
+    "name": "较新的修改位置",
+    "description": "较新的修改位置。"
+  },
+  "vim::ChangeListOlder": {
+    "name": "较旧的修改位置",
+    "description": "较旧的修改位置。"
+  },
+  "vim::ChangeToEndOfLine": {
+    "name": "修改到行尾",
+    "description": "修改到行尾。"
+  },
+  "vim::Class": {
+    "name": "类",
+    "description": "类。"
+  },
+  "vim::ClearExchange": {
+    "name": "清除交换",
+    "description": "清除交换。"
+  },
+  "vim::ClearOperators": {
+    "name": "清除操作符",
+    "description": "清除操作符。"
+  },
+  "vim::ColumnLeft": {
+    "name": "左移一列",
+    "description": "左移一列。"
+  },
+  "vim::ColumnRight": {
+    "name": "右移一列",
+    "description": "右移一列。"
+  },
+  "vim::Comment": {
+    "name": "注释",
+    "description": "注释。"
+  },
+  "vim::ConvertToLowerCase": {
+    "name": "转为小写",
+    "description": "转为小写。"
+  },
+  "vim::ConvertToRot13": {
+    "name": "ROT13 转换",
+    "description": "ROT13 转换。"
+  },
+  "vim::ConvertToRot47": {
+    "name": "ROT47 转换",
+    "description": "ROT47 转换。"
+  },
+  "vim::ConvertToUpperCase": {
+    "name": "转为大写",
+    "description": "转为大写。"
+  },
+  "vim::CountCommand": {
+    "name": "带计数的命令",
+    "description": "带计数的命令。"
+  },
+  "vim::CurlyBrackets": {
+    "name": "花括号",
+    "description": "花括号。"
+  },
+  "vim::CurrentLine": {
+    "name": "当前行",
+    "description": "当前行。"
+  },
+  "vim::Decrement": {
+    "name": "减一",
+    "description": "减一。"
+  },
+  "vim::DeleteLeft": {
+    "name": "向左删除",
+    "description": "向左删除。"
+  },
+  "vim::DeleteRight": {
+    "name": "向右删除",
+    "description": "向右删除。"
+  },
+  "vim::DeleteToEndOfLine": {
+    "name": "删除到行尾",
+    "description": "删除到行尾。"
+  },
+  "vim::DoubleQuotes": {
+    "name": "双引号",
+    "description": "双引号。"
+  },
+  "vim::Down": {
+    "name": "下移",
+    "description": "下移。"
+  },
+  "vim::EndOfDocument": {
+    "name": "文档末尾",
+    "description": "文档末尾。"
+  },
+  "vim::EndOfLine": {
+    "name": "行尾",
+    "description": "行尾。"
+  },
+  "vim::EndOfLineDownward": {
+    "name": "向下到行尾",
+    "description": "向下到行尾。"
+  },
+  "vim::EndOfParagraph": {
+    "name": "段落末尾",
+    "description": "段落末尾。"
+  },
+  "vim::EndRepeat": {
+    "name": "结束重复",
+    "description": "结束重复。"
+  },
+  "vim::Enter": {
+    "name": "回车",
+    "description": "回车。"
+  },
+  "vim::EntireFile": {
+    "name": "整个文件",
+    "description": "整个文件。"
+  },
+  "vim::Exchange": {
+    "name": "交换",
+    "description": "交换。"
+  },
+  "vim::FindCommand": {
+    "name": "查找命令",
+    "description": "查找命令。"
+  },
+  "vim::FirstNonWhitespace": {
+    "name": "首个非空白字符",
+    "description": "首个非空白字符。"
+  },
+  "vim::GoToColumn": {
+    "name": "转到列",
+    "description": "转到列。"
+  },
+  "vim::GoToNextReference": {
+    "name": "转到下一个引用",
+    "description": "转到下一个引用。"
+  },
+  "vim::GoToPercentage": {
+    "name": "按百分比跳转",
+    "description": "按百分比跳转。"
+  },
+  "vim::GoToPreviousReference": {
+    "name": "转到上一个引用",
+    "description": "转到上一个引用。"
+  },
+  "vim::GoToPreviousTab": {
+    "name": "上一个标签页",
+    "description": "上一个标签页。"
+  },
+  "vim::GoToTab": {
+    "name": "转到标签页",
+    "description": "转到标签页。"
+  },
+  "vim::HalfPageLeft": {
+    "name": "左移半页",
+    "description": "左移半页。"
+  },
+  "vim::HalfPageRight": {
+    "name": "右移半页",
+    "description": "右移半页。"
+  },
+  "vim::Increment": {
+    "name": "加一",
+    "description": "加一。"
+  },
+  "vim::Indent": {
+    "name": "增加缩进",
+    "description": "增加缩进。"
+  },
+  "vim::IndentObj": {
+    "name": "缩进块",
+    "description": "缩进块。"
+  },
+  "vim::InnerObject": {
+    "name": "内部对象",
+    "description": "内部对象。"
+  },
+  "vim::InsertAfter": {
+    "name": "在光标后插入",
+    "description": "在光标后插入。"
+  },
+  "vim::InsertAtPrevious": {
+    "name": "在上次插入处插入",
+    "description": "在上次插入处插入。"
+  },
+  "vim::InsertBefore": {
+    "name": "在光标前插入",
+    "description": "在光标前插入。"
+  },
+  "vim::InsertEmptyLineAbove": {
+    "name": "在上方插入空行",
+    "description": "在上方插入空行。"
+  },
+  "vim::InsertEmptyLineBelow": {
+    "name": "在下方插入空行",
+    "description": "在下方插入空行。"
+  },
+  "vim::InsertEndOfLine": {
+    "name": "在行尾插入",
+    "description": "在行尾插入。"
+  },
+  "vim::InsertFirstNonWhitespace": {
+    "name": "在首个非空白字符处插入",
+    "description": "在首个非空白字符处插入。"
+  },
+  "vim::InsertFromAbove": {
+    "name": "插入上一行字符",
+    "description": "插入上一行字符。"
+  },
+  "vim::InsertFromBelow": {
+    "name": "插入下一行字符",
+    "description": "插入下一行字符。"
+  },
+  "vim::InsertLineAbove": {
+    "name": "在上方新开一行",
+    "description": "在上方新开一行。"
+  },
+  "vim::InsertLineBelow": {
+    "name": "在下方新开一行",
+    "description": "在下方新开一行。"
+  },
+  "vim::JoinLines": {
+    "name": "合并行",
+    "description": "合并行。"
+  },
+  "vim::JoinLinesNoWhitespace": {
+    "name": "合并行（不加空格）",
+    "description": "合并行（不加空格）。"
+  },
+  "vim::Left": {
+    "name": "左移",
+    "description": "左移。"
+  },
+  "vim::LineDown": {
+    "name": "下移一行",
+    "description": "下移一行。"
+  },
+  "vim::LineUp": {
+    "name": "上移一行",
+    "description": "上移一行。"
+  },
+  "vim::Literal": {
+    "name": "按字面输入",
+    "description": "按字面输入。"
+  },
+  "vim::Matching": {
+    "name": "匹配项",
+    "description": "匹配项。"
+  },
+  "vim::MaximizePane": {
+    "name": "最大化窗格",
+    "description": "最大化窗格。"
+  },
+  "vim::MenuSelectNext": {
+    "name": "菜单下一项",
+    "description": "菜单下一项。"
+  },
+  "vim::MenuSelectPrevious": {
+    "name": "菜单上一项",
+    "description": "菜单上一项。"
+  },
+  "vim::Method": {
+    "name": "方法",
+    "description": "方法。"
+  },
+  "vim::MiddleOfLine": {
+    "name": "行中间",
+    "description": "行中间。"
+  },
+  "vim::MiniBrackets": {
+    "name": "就近括号",
+    "description": "就近括号。"
+  },
+  "vim::MiniQuotes": {
+    "name": "就近引号",
+    "description": "就近引号。"
+  },
+  "vim::MoveToNext": {
+    "name": "移到下一个",
+    "description": "移到下一个。"
+  },
+  "vim::MoveToNextMatch": {
+    "name": "移到下一个匹配项",
+    "description": "移到下一个匹配项。"
+  },
+  "vim::MoveToPrevious": {
+    "name": "移到上一个",
+    "description": "移到上一个。"
+  },
+  "vim::MoveToPreviousMatch": {
+    "name": "移到上一个匹配项",
+    "description": "移到上一个匹配项。"
+  },
+  "vim::NextComment": {
+    "name": "下一个注释",
+    "description": "下一个注释。"
+  },
+  "vim::NextGreaterIndent": {
+    "name": "下一个缩进更深处",
+    "description": "下一个缩进更深处。"
+  },
+  "vim::NextLesserIndent": {
+    "name": "下一个缩进更浅处",
+    "description": "下一个缩进更浅处。"
+  },
+  "vim::NextLineStart": {
+    "name": "下一行开头",
+    "description": "下一行开头。"
+  },
+  "vim::NextMethodEnd": {
+    "name": "下一个方法末尾",
+    "description": "下一个方法末尾。"
+  },
+  "vim::NextMethodStart": {
+    "name": "下一个方法开头",
+    "description": "下一个方法开头。"
+  },
+  "vim::NextSameIndent": {
+    "name": "下一个相同缩进处",
+    "description": "下一个相同缩进处。"
+  },
+  "vim::NextSectionEnd": {
+    "name": "下一节末尾",
+    "description": "下一节末尾。"
+  },
+  "vim::NextSectionStart": {
+    "name": "下一节开头",
+    "description": "下一节开头。"
+  },
+  "vim::NextSubwordEnd": {
+    "name": "下一个子词末尾",
+    "description": "下一个子词末尾。"
+  },
+  "vim::NextSubwordStart": {
+    "name": "下一个子词开头",
+    "description": "下一个子词开头。"
+  },
+  "vim::NextWordEnd": {
+    "name": "下一个词尾",
+    "description": "下一个词尾。"
+  },
+  "vim::NextWordStart": {
+    "name": "下一个词首",
+    "description": "下一个词首。"
+  },
+  "vim::NormalBefore": {
+    "name": "返回普通模式",
+    "description": "返回普通模式。"
+  },
+  "vim::Number": {
+    "name": "数字",
+    "description": "数字。"
+  },
+  "vim::OpenDefaultKeymap": {
+    "name": "打开默认 Vim 键位映射",
+    "description": "打开默认 Vim 键位映射。"
+  },
+  "vim::OtherEnd": {
+    "name": "选区另一端",
+    "description": "选区另一端。"
+  },
+  "vim::OtherEndRowAware": {
+    "name": "选区另一端（按行）",
+    "description": "选区另一端（按行）。"
+  },
+  "vim::Outdent": {
+    "name": "减少缩进",
+    "description": "减少缩进。"
+  },
+  "vim::PageDown": {
+    "name": "下一页",
+    "description": "下一页。"
+  },
+  "vim::PageUp": {
+    "name": "上一页",
+    "description": "上一页。"
+  },
+  "vim::Paragraph": {
+    "name": "段落",
+    "description": "段落。"
+  },
+  "vim::Parentheses": {
+    "name": "圆括号",
+    "description": "圆括号。"
+  },
+  "vim::Paste": {
+    "name": "粘贴",
+    "description": "粘贴。"
+  },
+  "vim::PreviousComment": {
+    "name": "上一个注释",
+    "description": "上一个注释。"
+  },
+  "vim::PreviousGreaterIndent": {
+    "name": "上一个缩进更深处",
+    "description": "上一个缩进更深处。"
+  },
+  "vim::PreviousLesserIndent": {
+    "name": "上一个缩进更浅处",
+    "description": "上一个缩进更浅处。"
+  },
+  "vim::PreviousLineStart": {
+    "name": "上一行开头",
+    "description": "上一行开头。"
+  },
+  "vim::PreviousMethodEnd": {
+    "name": "上一个方法末尾",
+    "description": "上一个方法末尾。"
+  },
+  "vim::PreviousMethodStart": {
+    "name": "上一个方法开头",
+    "description": "上一个方法开头。"
+  },
+  "vim::PreviousSameIndent": {
+    "name": "上一个相同缩进处",
+    "description": "上一个相同缩进处。"
+  },
+  "vim::PreviousSectionEnd": {
+    "name": "上一节末尾",
+    "description": "上一节末尾。"
+  },
+  "vim::PreviousSectionStart": {
+    "name": "上一节开头",
+    "description": "上一节开头。"
+  },
+  "vim::PreviousSubwordEnd": {
+    "name": "上一个子词末尾",
+    "description": "上一个子词末尾。"
+  },
+  "vim::PreviousSubwordStart": {
+    "name": "上一个子词开头",
+    "description": "上一个子词开头。"
+  },
+  "vim::PreviousWordEnd": {
+    "name": "上一个词尾",
+    "description": "上一个词尾。"
+  },
+  "vim::PreviousWordStart": {
+    "name": "上一个词首",
+    "description": "上一个词首。"
+  },
+  "vim::PushAddSurrounds": {
+    "name": "添加包围符号",
+    "description": "添加包围符号。"
+  },
+  "vim::PushAutoIndent": {
+    "name": "自动缩进操作符",
+    "description": "自动缩进操作符。"
+  },
+  "vim::PushChange": {
+    "name": "修改操作符",
+    "description": "修改操作符。"
+  },
+  "vim::PushChangeSurrounds": {
+    "name": "更改包围符号",
+    "description": "更改包围符号。"
+  },
+  "vim::PushDelete": {
+    "name": "删除操作符",
+    "description": "删除操作符。"
+  },
+  "vim::PushDeleteSurrounds": {
+    "name": "删除包围符号",
+    "description": "删除包围符号。"
+  },
+  "vim::PushDigraph": {
+    "name": "输入二合字母",
+    "description": "输入二合字母。"
+  },
+  "vim::PushFindBackward": {
+    "name": "向后查找字符",
+    "description": "向后查找字符。"
+  },
+  "vim::PushFindForward": {
+    "name": "向前查找字符",
+    "description": "向前查找字符。"
+  },
+  "vim::PushForcedMotion": {
+    "name": "强制移动方式",
+    "description": "强制移动方式。"
+  },
+  "vim::PushIndent": {
+    "name": "缩进操作符",
+    "description": "缩进操作符。"
+  },
+  "vim::PushJump": {
+    "name": "跳转到标记",
+    "description": "跳转到标记。"
+  },
+  "vim::PushLiteral": {
+    "name": "按字面输入操作符",
+    "description": "按字面输入操作符。"
+  },
+  "vim::PushLowercase": {
+    "name": "小写操作符",
+    "description": "小写操作符。"
+  },
+  "vim::PushMark": {
+    "name": "设置标记",
+    "description": "设置标记。"
+  },
+  "vim::PushObject": {
+    "name": "文本对象",
+    "description": "文本对象。"
+  },
+  "vim::PushOppositeCase": {
+    "name": "反转大小写操作符",
+    "description": "反转大小写操作符。"
+  },
+  "vim::PushOutdent": {
+    "name": "减少缩进操作符",
+    "description": "减少缩进操作符。"
+  },
+  "vim::PushRecordRegister": {
+    "name": "录制到寄存器",
+    "description": "录制到寄存器。"
+  },
+  "vim::PushRegister": {
+    "name": "指定寄存器",
+    "description": "指定寄存器。"
+  },
+  "vim::PushReplace": {
+    "name": "替换字符",
+    "description": "替换字符。"
+  },
+  "vim::PushReplaceWithRegister": {
+    "name": "用寄存器内容替换",
+    "description": "用寄存器内容替换。"
+  },
+  "vim::PushReplayRegister": {
+    "name": "重放寄存器",
+    "description": "重放寄存器。"
+  },
+  "vim::PushRewrap": {
+    "name": "重新换行操作符",
+    "description": "重新换行操作符。"
+  },
+  "vim::PushRot13": {
+    "name": "ROT13 操作符",
+    "description": "ROT13 操作符。"
+  },
+  "vim::PushRot47": {
+    "name": "ROT47 操作符",
+    "description": "ROT47 操作符。"
+  },
+  "vim::PushShellCommand": {
+    "name": "Shell 命令操作符",
+    "description": "Shell 命令操作符。"
+  },
+  "vim::PushSneak": {
+    "name": "向前 Sneak 跳转",
+    "description": "向前 Sneak 跳转。"
+  },
+  "vim::PushSneakBackward": {
+    "name": "向后 Sneak 跳转",
+    "description": "向后 Sneak 跳转。"
+  },
+  "vim::PushToggleBlockComments": {
+    "name": "切换块注释操作符",
+    "description": "切换块注释操作符。"
+  },
+  "vim::PushToggleComments": {
+    "name": "切换注释操作符",
+    "description": "切换注释操作符。"
+  },
+  "vim::PushUppercase": {
+    "name": "大写操作符",
+    "description": "大写操作符。"
+  },
+  "vim::PushYank": {
+    "name": "复制操作符",
+    "description": "复制操作符。"
+  },
+  "vim::Quotes": {
+    "name": "单引号",
+    "description": "单引号。"
+  },
+  "vim::Redo": {
+    "name": "重做",
+    "description": "重做。"
+  },
+  "vim::Repeat": {
+    "name": "重复",
+    "description": "重复。"
+  },
+  "vim::RepeatFind": {
+    "name": "重复查找",
+    "description": "重复查找。"
+  },
+  "vim::RepeatFindReversed": {
+    "name": "反向重复查找",
+    "description": "反向重复查找。"
+  },
+  "vim::ReplayLastRecording": {
+    "name": "重放上次录制",
+    "description": "重放上次录制。"
+  },
+  "vim::ResetPaneSizes": {
+    "name": "重置窗格大小",
+    "description": "重置窗格大小。"
+  },
+  "vim::ResizePaneDown": {
+    "name": "向下调整窗格",
+    "description": "向下调整窗格。"
+  },
+  "vim::ResizePaneLeft": {
+    "name": "向左调整窗格",
+    "description": "向左调整窗格。"
+  },
+  "vim::ResizePaneRight": {
+    "name": "向右调整窗格",
+    "description": "向右调整窗格。"
+  },
+  "vim::ResizePaneUp": {
+    "name": "向上调整窗格",
+    "description": "向上调整窗格。"
+  },
+  "vim::RestoreVisualSelection": {
+    "name": "恢复可视选区",
+    "description": "恢复可视选区。"
+  },
+  "vim::Rewrap": {
+    "name": "重新换行",
+    "description": "重新换行。"
+  },
+  "vim::Right": {
+    "name": "右移",
+    "description": "右移。"
+  },
+  "vim::ScrollDown": {
+    "name": "向下滚动",
+    "description": "向下滚动。"
+  },
+  "vim::ScrollUp": {
+    "name": "向上滚动",
+    "description": "向上滚动。"
+  },
+  "vim::Search": {
+    "name": "搜索",
+    "description": "搜索。"
+  },
+  "vim::SearchSubmit": {
+    "name": "提交搜索",
+    "description": "提交搜索。"
+  },
+  "vim::SearchUnderCursor": {
+    "name": "搜索光标处的词",
+    "description": "搜索光标处的词。"
+  },
+  "vim::SearchUnderCursorPrevious": {
+    "name": "向上搜索光标处的词",
+    "description": "向上搜索光标处的词。"
+  },
+  "vim::SelectLargerSyntaxNode": {
+    "name": "选择更大的语法节点",
+    "description": "选择更大的语法节点。"
+  },
+  "vim::SelectNext": {
+    "name": "选择下一个",
+    "description": "选择下一个。"
+  },
+  "vim::SelectNextMatch": {
+    "name": "选择下一个匹配项",
+    "description": "选择下一个匹配项。"
+  },
+  "vim::SelectNextSyntaxNode": {
+    "name": "选择下一个语法节点",
+    "description": "选择下一个语法节点。"
+  },
+  "vim::SelectPrevious": {
+    "name": "选择上一个",
+    "description": "选择上一个。"
+  },
+  "vim::SelectPreviousMatch": {
+    "name": "选择上一个匹配项",
+    "description": "选择上一个匹配项。"
+  },
+  "vim::SelectPreviousSyntaxNode": {
+    "name": "选择上一个语法节点",
+    "description": "选择上一个语法节点。"
+  },
+  "vim::SelectRegister": {
+    "name": "选择寄存器",
+    "description": "选择寄存器。"
+  },
+  "vim::SelectSmallerSyntaxNode": {
+    "name": "选择更小的语法节点",
+    "description": "选择更小的语法节点。"
+  },
+  "vim::Sentence": {
+    "name": "句子",
+    "description": "句子。"
+  },
+  "vim::SentenceBackward": {
+    "name": "上一个句子",
+    "description": "上一个句子。"
+  },
+  "vim::SentenceForward": {
+    "name": "下一个句子",
+    "description": "下一个句子。"
+  },
+  "vim::ShellCommand": {
+    "name": "Shell 命令",
+    "description": "Shell 命令。"
+  },
+  "vim::ShowLocation": {
+    "name": "显示位置",
+    "description": "显示位置。"
+  },
+  "vim::SquareBrackets": {
+    "name": "方括号",
+    "description": "方括号。"
+  },
+  "vim::StartOfDocument": {
+    "name": "文档开头",
+    "description": "文档开头。"
+  },
+  "vim::StartOfLine": {
+    "name": "行首",
+    "description": "行首。"
+  },
+  "vim::StartOfLineDownward": {
+    "name": "向下到行首",
+    "description": "向下到行首。"
+  },
+  "vim::StartOfParagraph": {
+    "name": "段落开头",
+    "description": "段落开头。"
+  },
+  "vim::Substitute": {
+    "name": "替换内容",
+    "description": "替换内容。"
+  },
+  "vim::SubstituteLine": {
+    "name": "替换整行",
+    "description": "替换整行。"
+  },
+  "vim::Subword": {
+    "name": "子词",
+    "description": "子词。"
+  },
+  "vim::SwitchToInsertMode": {
+    "name": "切换到插入模式",
+    "description": "切换到插入模式。"
+  },
+  "vim::SwitchToNormalMode": {
+    "name": "切换到普通模式",
+    "description": "切换到普通模式。"
+  },
+  "vim::SwitchToReplaceMode": {
+    "name": "切换到替换模式",
+    "description": "切换到替换模式。"
+  },
+  "vim::SwitchToVisualBlockMode": {
+    "name": "切换到可视块模式",
+    "description": "切换到可视块模式。"
+  },
+  "vim::SwitchToVisualLineMode": {
+    "name": "切换到可视行模式",
+    "description": "切换到可视行模式。"
+  },
+  "vim::SwitchToVisualMode": {
+    "name": "切换到可视模式",
+    "description": "切换到可视模式。"
+  },
+  "vim::Tab": {
+    "name": "制表符",
+    "description": "制表符。"
+  },
+  "vim::Tag": {
+    "name": "标签",
+    "description": "标签。"
+  },
+  "vim::TemporaryNormal": {
+    "name": "临时普通模式",
+    "description": "临时普通模式。"
+  },
+  "vim::ToggleBlockComments": {
+    "name": "切换块注释",
+    "description": "切换块注释。"
+  },
+  "vim::ToggleComments": {
+    "name": "切换注释",
+    "description": "切换注释。"
+  },
+  "vim::ToggleMarksView": {
+    "name": "显示或隐藏标记",
+    "description": "显示或隐藏标记。"
+  },
+  "vim::ToggleProjectPanelFocus": {
+    "name": "切换项目面板焦点",
+    "description": "切换项目面板焦点。"
+  },
+  "vim::ToggleRecord": {
+    "name": "开始或停止录制",
+    "description": "开始或停止录制。"
+  },
+  "vim::ToggleRegistersView": {
+    "name": "显示或隐藏寄存器",
+    "description": "显示或隐藏寄存器。"
+  },
+  "vim::ToggleReplace": {
+    "name": "切换替换模式",
+    "description": "切换替换模式。"
+  },
+  "vim::ToggleVisual": {
+    "name": "切换可视模式",
+    "description": "切换可视模式。"
+  },
+  "vim::ToggleVisualBlock": {
+    "name": "切换可视块模式",
+    "description": "切换可视块模式。"
+  },
+  "vim::ToggleVisualLine": {
+    "name": "切换可视行模式",
+    "description": "切换可视行模式。"
+  },
+  "vim::Undo": {
+    "name": "撤销",
+    "description": "撤销。"
+  },
+  "vim::UndoLastLine": {
+    "name": "撤销本行修改",
+    "description": "撤销本行修改。"
+  },
+  "vim::UndoReplace": {
+    "name": "撤销替换",
+    "description": "撤销替换。"
+  },
+  "vim::UnmatchedBackward": {
+    "name": "上一个未配对符号",
+    "description": "上一个未配对符号。"
+  },
+  "vim::UnmatchedForward": {
+    "name": "下一个未配对符号",
+    "description": "下一个未配对符号。"
+  },
+  "vim::Up": {
+    "name": "上移",
+    "description": "上移。"
+  },
+  "vim::VerticalBars": {
+    "name": "竖线",
+    "description": "竖线。"
+  },
+  "vim::VisualCommand": {
+    "name": "可视模式命令",
+    "description": "可视模式命令。"
+  },
+  "vim::VisualDelete": {
+    "name": "删除选区",
+    "description": "删除选区。"
+  },
+  "vim::VisualDeleteLine": {
+    "name": "删除所选行",
+    "description": "删除所选行。"
+  },
+  "vim::VisualInsertEndOfLine": {
+    "name": "在所选行尾插入",
+    "description": "在所选行尾插入。"
+  },
+  "vim::VisualInsertFirstNonWhiteSpace": {
+    "name": "在所选行首插入",
+    "description": "在所选行首插入。"
+  },
+  "vim::VisualYank": {
+    "name": "复制选区",
+    "description": "复制选区。"
+  },
+  "vim::VisualYankLine": {
+    "name": "复制所选行",
+    "description": "复制所选行。"
+  },
+  "vim::WindowBottom": {
+    "name": "窗口底部",
+    "description": "窗口底部。"
+  },
+  "vim::WindowMiddle": {
+    "name": "窗口中部",
+    "description": "窗口中部。"
+  },
+  "vim::WindowTop": {
+    "name": "窗口顶部",
+    "description": "窗口顶部。"
+  },
+  "vim::Word": {
+    "name": "单词",
+    "description": "单词。"
+  },
+  "vim::WrappingLeft": {
+    "name": "左移（可换行）",
+    "description": "左移（可换行）。"
+  },
+  "vim::WrappingRight": {
+    "name": "右移（可换行）",
+    "description": "右移（可换行）。"
+  },
+  "vim::Yank": {
+    "name": "复制",
+    "description": "复制。"
+  },
+  "vim::YankLine": {
+    "name": "复制行",
+    "description": "复制行。"
+  },
+  "vim::YankToEndOfLine": {
+    "name": "复制到行尾",
+    "description": "复制到行尾。"
+  }
+}
