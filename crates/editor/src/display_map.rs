@@ -1412,6 +1412,7 @@ pub(crate) struct Highlights<'a> {
 #[derive(Default, Debug, Clone, Copy)]
 pub struct HighlightStyles {
     pub inlay_hint: Option<HighlightStyle>,
+    pub inline_completion: Option<HighlightStyle>,
 }
 
 #[derive(Clone)]
@@ -1900,6 +1901,7 @@ impl DisplaySnapshot {
             language_aware,
             HighlightStyles {
                 inlay_hint: Some(editor_style.inlay_hints_style),
+                inline_completion: Some(editor_style.inline_completion_style),
             },
         )
         .flat_map({

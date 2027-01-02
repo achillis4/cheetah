@@ -202,6 +202,7 @@ impl VsCodeSettings {
             hide_mouse: None,
             browser: self.browser_settings_content(),
             image_viewer: None,
+            inline_completion: None,
             markdown_preview: None,
             line_indicator_format: None,
             csv: None,

@@ -1364,4 +1364,13 @@
       "shift-enter": "browser::FindPrevious",
     },
   },
+  // After the other editor bindings, so that Tab takes a suggestion that is showing.
+  {
+    "context": "Editor && inline_completion && !showing_completions",
+    "bindings": {
+      "tab": "inline_completion::Accept",
+      "ctrl-right": "inline_completion::AcceptWord",
+      "escape": "inline_completion::Dismiss",
+    },
+  },
 ]

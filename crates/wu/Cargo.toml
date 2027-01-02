@@ -119,6 +119,7 @@ browser.workspace = true
 browser_tools.workspace = true
 hex_editor.workspace = true
 image_viewer.workspace = true
+inline_completion.workspace = true
 inspector_ui.workspace = true
 install_cli.workspace = true
 json_schema_store.workspace = true

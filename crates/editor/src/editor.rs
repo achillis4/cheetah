@@ -524,6 +524,7 @@ pub struct EditorStyle {
     pub syntax: Arc<SyntaxTheme>,
     pub status: StatusColors,
     pub inlay_hints_style: HighlightStyle,
+    pub inline_completion_style: HighlightStyle,
     pub unnecessary_code_fade: f32,
     pub show_underlines: bool,
 }
@@ -544,6 +545,7 @@ impl Default for EditorStyle {
             // style and retrieve them directly from the theme.
             status: StatusColors::dark(),
             inlay_hints_style: HighlightStyle::default(),
+            inline_completion_style: HighlightStyle::default(),
             unnecessary_code_fade: Default::default(),
             show_underlines: true,
         }
@@ -11349,6 +11351,10 @@ impl Editor {
             syntax: cx.theme().syntax().clone(),
             status: cx.theme().status().clone(),
             inlay_hints_style: make_inlay_hints_style(cx),
+            inline_completion_style: HighlightStyle {
+                color: Some(cx.theme().status().predictive),
+                ..HighlightStyle::default()
+            },
             unnecessary_code_fade: settings.unnecessary_code_fade,
             show_underlines: !self.mode.is_minimap(),
         }

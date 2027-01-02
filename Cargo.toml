@@ -79,6 +79,7 @@ members = [
     "crates/i18n",
     "crates/icons",
     "crates/image_viewer",
+    "crates/inline_completion",
     "crates/inspector_ui",
     "crates/install_cli",
     "crates/json_schema_store",
@@ -287,6 +288,7 @@ http_client_tls = { path = "crates/http_client_tls" }
 i18n = { path = "crates/i18n" }
 icons = { path = "crates/icons" }
 image_viewer = { path = "crates/image_viewer" }
+inline_completion = { path = "crates/inline_completion" }
 inspector_ui = { path = "crates/inspector_ui" }
 install_cli = { path = "crates/install_cli" }
 json_schema_store = { path = "crates/json_schema_store" }

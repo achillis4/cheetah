@@ -503,6 +503,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             cx.new(|_| line_ending_selector::LineEndingIndicator::default());
         let git_blame_status = cx.new(|_| git_ui::GitBlameStatus::default());
         let git_status_item = cx.new(|cx| git_ui::GitStatusItem::new(workspace, cx));
+        let inline_completion_button = cx.new(inline_completion::InlineCompletionButton::new);
         workspace.status_bar().update(cx, |status_bar, cx| {
             status_bar.add_left_item(git_status_item, window, cx);
             status_bar.add_left_item(lsp_button, window, cx);
@@ -510,6 +511,7 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
             status_bar.add_left_item(active_file_name, window, cx);
             status_bar.add_left_item(git_blame_status, window, cx);
             status_bar.add_left_item(activity_indicator, window, cx);
+            status_bar.add_right_item(inline_completion_button, window, cx);
             status_bar.add_right_item(csv_column, window, cx);
             status_bar.add_right_item(active_buffer_encoding, window, cx);
             status_bar.add_right_item(active_buffer_language, window, cx);
@@ -5555,6 +5557,7 @@ mod tests {
                 "html",
                 "icon_theme_selector",
                 "image_viewer",
+                "inline_completion",
                 "keymap_editor",
                 "keystroke_input",
                 "language_selector",

@@ -78,5 +78,6 @@
   "worktree_picker": "工作树选择器",
   "cheetah": "Cheetah",
   "html": "HTML",
-  "test_explorer": "测试资源管理器"
+  "test_explorer": "测试资源管理器",
+  "inline_completion": "行内补全"
 }

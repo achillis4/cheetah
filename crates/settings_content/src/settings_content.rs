@@ -260,6 +260,9 @@ pub struct SettingsContent {
     /// The settings for the browser.
     pub browser: Option<BrowserSettingsContent>,
 
+    /// Suggestions shown at the cursor while typing.
+    pub inline_completion: Option<InlineCompletionSettingsContent>,
+
     /// The settings for the image viewer.
     pub image_viewer: Option<ImageViewerSettingsContent>,
 
@@ -376,7 +379,7 @@ fallible_options::flattened_deserialize!(SettingsContent {
         preview_tabs,
         auto_update, base_keymap, browser, debugger, diagnostics,
         git,
-        global_lsp_settings, image_viewer, markdown_preview, hide_mouse,
+        global_lsp_settings, image_viewer, inline_completion, markdown_preview, hide_mouse,
         log, line_indicator_format, outline_panel, project_panel, search_panel,
         node, proxy, reduce_motion, server_url, credentials_url, session, terminal,
         title_bar, vim_mode, vim, modeline_lines,
@@ -1635,6 +1638,22 @@ pub enum AgentChatModelPickerLayout {
     Full,
     /// An effort slider above a short model list.
     Compact,
+}
+
+/// Suggestions shown at the cursor while typing.
+#[with_fallible_options]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
+pub struct InlineCompletionSettingsContent {
+    /// Whether to suggest text while typing. The text of the file being edited is sent to the
+    /// suggestion service.
+    ///
+    /// Default: false
+    pub enabled: Option<bool>,
+    /// A language server that supports inline completion, and its arguments. GitHub
+    /// Copilot's is used if this is empty.
+    ///
+    /// Default: []
+    pub command: Option<Vec<String>>,
 }
 
 /// The settings for the browser.

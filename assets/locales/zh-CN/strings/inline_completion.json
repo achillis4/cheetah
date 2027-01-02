@@ -1,0 +1,8 @@
+{
+  "Cancel": "取消",
+  "Copy Code and Open GitHub": "复制代码并打开 GitHub",
+  "Enter the code {code} on GitHub to sign in to Copilot.": "在 GitHub 上输入代码 {code} 以登录 Copilot。",
+  "Signed in to GitHub Copilot.": "已登录 GitHub Copilot。",
+  "Signed out of GitHub Copilot.": "已退出 GitHub Copilot。",
+  "Suggestions are on. Click to turn them off.": "已开启代码建议。点击关闭。"
+}

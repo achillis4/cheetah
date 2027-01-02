@@ -164,6 +164,14 @@
       "instructions": null,
     },
   },
+  // Grey text suggested at the cursor while typing, accepted with Tab. Turned on, the file
+  // being edited is sent to the suggestion service.
+  "inline_completion": {
+    "enabled": false,
+    // A language server that supports inline completion, and its arguments. Empty for
+    // GitHub Copilot's; sign in with the "inline completion: sign in" command.
+    "command": [],
+  },
   // Browser settings
   "browser": {
     // Whether the built-in browser is available. While it is off, its commands are hidden and

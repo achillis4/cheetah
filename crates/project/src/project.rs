@@ -430,6 +430,8 @@ pub enum InlayId {
     Hint(usize),
     Color(usize),
     ReplResult(usize),
+    /// Text suggested at the cursor, not yet accepted.
+    InlineCompletion(usize),
 }
 
 impl InlayId {
@@ -439,6 +441,7 @@ impl InlayId {
             Self::Hint(id) => *id,
             Self::Color(id) => *id,
             Self::ReplResult(id) => *id,
+            Self::InlineCompletion(id) => *id,
         }
     }
 }

@@ -5986,6 +5986,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f4c7245a08504955605670dbf141fceab975f15ca21570696aebe9d2e71576bd"
 
 [[package]]
+name = "inline_completion"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "editor",
+ "fs",
+ "futures 0.3.32",
+ "gpui",
+ "i18n",
+ "language",
+ "log",
+ "lsp",
+ "multi_buffer",
+ "node_runtime",
+ "parking_lot",
+ "paths",
+ "project",
+ "serde",
+ "serde_json",
+ "settings",
+ "theme",
+ "theme_settings",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "inotify"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -17178,6 +17207,7 @@ dependencies = [
  "i18n",
  "image",
  "image_viewer",
+ "inline_completion",
  "inspector_ui",
  "install_cli",
  "itertools 0.14.0",

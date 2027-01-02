@@ -1,0 +1,30 @@
+{
+  "inline_completion::Accept": {
+    "name": "接受",
+    "description": "接受光标处显示的建议。"
+  },
+  "inline_completion::AcceptWord": {
+    "name": "接受一个词",
+    "description": "接受建议中的下一个词。"
+  },
+  "inline_completion::Dismiss": {
+    "name": "忽略",
+    "description": "隐藏建议。"
+  },
+  "inline_completion::Trigger": {
+    "name": "触发",
+    "description": "在光标处请求建议。"
+  },
+  "inline_completion::Toggle": {
+    "name": "切换",
+    "description": "开启或关闭输入时的建议。"
+  },
+  "inline_completion::SignIn": {
+    "name": "登录",
+    "description": "登录 GitHub Copilot。"
+  },
+  "inline_completion::SignOut": {
+    "name": "退出登录",
+    "description": "退出 GitHub Copilot。"
+  }
+}
