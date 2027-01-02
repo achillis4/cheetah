@@ -42,6 +42,7 @@ struct CsvSettings {
     rainbow_columns: bool,
     lint: bool,
     cursor_info: bool,
+    alternating_rows: bool,
 }
 
 impl Settings for CsvSettings {
@@ -51,9 +52,12 @@ impl Settings for CsvSettings {
             rainbow_columns: csv.rainbow_columns.unwrap_or(true),
             lint: csv.lint.unwrap_or(true),
             cursor_info: csv.cursor_info.unwrap_or(true),
+            alternating_rows: csv.alternating_rows.unwrap_or(false),
         }
     }
 }
+
+enum AlternatingRows {}
 
 #[derive(Default)]
 struct RainbowColumns {
@@ -655,6 +659,20 @@ fn color_rows(editor: &mut Editor, separator: char, rows: Range<u32>, cx: &mut C
             );
         }
     }
+    editor.clear_row_highlights::<AlternatingRows>();
+    if CsvSettings::get_global(cx).alternating_rows {
+        // Only the rows being colored, as a large file has too many to mark them all.
+        for row in (rows.start..end_row).filter(|row| row % 2 == 1) {
+            let range = multi_buffer.anchor_before(Point::new(row, 0))
+                ..multi_buffer.anchor_before(Point::new(row, 0));
+            editor.highlight_rows::<AlternatingRows>(
+                range,
+                |cx| cx.theme().colors().editor_active_line_background,
+                Default::default(),
+                cx,
+            );
+        }
+    }
     if !CsvSettings::get_global(cx).rainbow_columns {
         ranges.iter_mut().for_each(Vec::clear);
     }
@@ -810,5 +828,19 @@ mod editor_tests {
         });
         cx.run_until_parked();
         assert_eq!(colored(0, cx), Vec::<String>::new());
+
+        cx.update(|_, cx| {
+            use gpui::UpdateGlobal as _;
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.csv.get_or_insert_default().alternating_rows = Some(true);
+                });
+            });
+        });
+        cx.run_until_parked();
+        let shaded = editor.update(cx, |editor, cx| {
+            editor.highlighted_rows::<AlternatingRows>(cx).count()
+        });
+        assert_eq!(shaded, 2);
     }
 }

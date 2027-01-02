@@ -1146,6 +1146,10 @@ pub struct CsvSettingsContent {
     ///
     /// Default: true
     pub cursor_info: Option<bool>,
+    /// Whether every other row has a background.
+    ///
+    /// Default: false
+    pub alternating_rows: Option<bool>,
 }
 
 #[with_fallible_options]

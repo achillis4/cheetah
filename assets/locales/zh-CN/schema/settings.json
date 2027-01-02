@@ -988,5 +988,6 @@
   "How CSV and TSV files are shown in the editor.": "CSV 和 TSV 文件在编辑器中的显示方式。",
   "Whether the status bar names the column the cursor is in.\n\nDefault: true": "状态栏是否显示光标所在的列。\n\n默认值：true",
   "Whether to color each column.\n\nDefault: true": "是否为各列着色。\n\n默认值：true",
-  "Whether to warn about rows with another number of fields than the header.\n\nDefault: true": "是否对字段数与表头不一致的行给出警告。\n\n默认值：true"
+  "Whether to warn about rows with another number of fields than the header.\n\nDefault: true": "是否对字段数与表头不一致的行给出警告。\n\n默认值：true",
+  "Whether every other row has a background.\n\nDefault: false": "是否为隔行添加底色。\n\n默认值：false"
 }

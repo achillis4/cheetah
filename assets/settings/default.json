@@ -2566,7 +2566,9 @@
     // Warn about rows with another number of fields than the header.
     "lint": true,
     // Name the column the cursor is in, in the status bar.
-    "cursor_info": true
+    "cursor_info": true,
+    // Give every other row a background.
+    "alternating_rows": false
   },
   // Set a proxy to use. The proxy protocol is specified by the URI scheme.
   //

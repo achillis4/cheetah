@@ -962,6 +962,8 @@
   "Window Decorations": "窗口装饰",
   "Window Zoom Level": "窗口缩放级别",
   "Zoom Per Window": "按窗口缩放",
+  "Alternating CSV Rows": "CSV 隔行底色",
+  "Give every other row of CSV and TSV files a background.": "为 CSV 和 TSV 文件的隔行添加底色。",
   "CSV And TSV Files": "CSV 和 TSV 文件",
   "Color CSV Columns": "CSV 列着色",
   "Color each column of CSV and TSV files.": "为 CSV 和 TSV 文件的各列着色。",

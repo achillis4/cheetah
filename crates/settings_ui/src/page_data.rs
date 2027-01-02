@@ -2903,7 +2903,7 @@ fn editor_page() -> SettingsPage {
         ]
     }
 
-    fn csv_section() -> [SettingsPageItem; 4] {
+    fn csv_section() -> [SettingsPageItem; 5] {
         [
             SettingsPageItem::SectionHeader(n!("CSV And TSV Files")),
             SettingsPageItem::SettingItem(SettingItem {
@@ -2942,6 +2942,24 @@ fn editor_page() -> SettingsPage {
                     pick: |settings_content| settings_content.csv.as_ref()?.cursor_info.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.csv.get_or_insert_default().cursor_info = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: n!("Alternating CSV Rows"),
+                description: n!("Give every other row of CSV and TSV files a background."),
+                field: Box::new(SettingField {
+                    json_path: Some("csv.alternating_rows"),
+                    pick: |settings_content| {
+                        settings_content.csv.as_ref()?.alternating_rows.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .csv
+                            .get_or_insert_default()
+                            .alternating_rows = value;
                     },
                 }),
                 metadata: None,
