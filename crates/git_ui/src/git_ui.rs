@@ -65,6 +65,7 @@ pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
 mod pull_request;
+mod pull_request_form;
 mod pull_request_view;
 pub(crate) mod remote_output;
 pub mod repository_selector;
@@ -216,11 +217,7 @@ pub fn init(cx: &mut App) {
         }
         workspace.register_action(
             |workspace, _: &wu_actions::git::CreatePullRequest, window, cx| {
-                if let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) {
-                    panel.update(cx, |panel, cx| {
-                        panel.create_pull_request(window, cx);
-                    });
-                }
+                pull_request_view::create(workspace, window, cx);
             },
         );
         workspace.register_action(|workspace, _: &git::Fetch, window, cx| {

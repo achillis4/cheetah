@@ -1,11 +1,16 @@
 //! Reads and reviews GitHub pull requests with the GitHub command line tool, which keeps the
 //! account of the user.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context as _, Result};
+use collections::HashMap;
 use futures::AsyncWriteExt as _;
 use i18n::t;
+use remote::CommandTemplate;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use util::command::{Stdio, new_command};
@@ -14,7 +19,7 @@ const PULL_REQUESTS_QUERY: &str = "query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     pullRequests(first: 100, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
       nodes {
-        number title isDraft reviewDecision body url
+        number title isDraft reviewDecision body url isCrossRepository
         author { login }
         headRefName headRefOid baseRefName baseRefOid
       }
@@ -70,6 +75,50 @@ const UNRESOLVE_QUERY: &str = "mutation($thread: ID!) {
   unresolveReviewThread(input: {threadId: $thread}) { thread { id } }
 }";
 
+/// Turns a program, its arguments, environment and folder into the command that runs it on the
+/// machine of a remote project.
+pub(crate) type RemoteCommands = Arc<
+    dyn Fn(&str, &[String], &HashMap<String, String>, &Path) -> Result<CommandTemplate>
+        + Send
+        + Sync,
+>;
+
+/// Where `gh` and `git` run: this machine, or the one a remote project is on.
+#[derive(Clone, Default)]
+pub(crate) struct Machine(pub(crate) Option<RemoteCommands>);
+
+impl std::fmt::Debug for Machine {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(if self.0.is_some() { "Remote" } else { "Local" })
+    }
+}
+
+impl PartialEq for Machine {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_some() == other.0.is_some()
+    }
+}
+
+impl Eq for Machine {}
+
+/// What the user can set on a pull request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PullRequestDetails {
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) base: String,
+    pub(crate) draft: bool,
+    pub(crate) reviewers: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum MergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
 /// A repository on GitHub, and the folder of its clone
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GitHubRepository {
@@ -80,6 +129,7 @@ pub(crate) struct GitHubRepository {
     pub(crate) directory: PathBuf,
     /// The GitHub command line tool
     pub(crate) tool: PathBuf,
+    pub(crate) machine: Machine,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -111,6 +161,9 @@ pub(crate) struct PullRequest {
     pub(crate) base_ref_oid: String,
     pub(crate) body: String,
     pub(crate) url: String,
+    /// Whether its branch is in a fork.
+    #[serde(default)]
+    pub(crate) is_cross_repository: bool,
 }
 
 /// The version of a file that a comment is about
@@ -203,13 +256,41 @@ impl GitHubRepository {
         arguments: &[&str],
         input: Option<String>,
     ) -> Result<Vec<u8>> {
-        let mut child = new_command(program)
-            .args(arguments)
-            .current_dir(&self.directory)
-            // There is no terminal to answer questions in.
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
+        // There is no terminal to answer questions in.
+        let env = [
+            ("GH_PROMPT_DISABLED", "1"),
+            ("GH_NO_UPDATE_NOTIFIER", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+        let mut command = match &self.machine.0 {
+            None => {
+                let mut command = new_command(program);
+                command
+                    .args(arguments)
+                    .current_dir(&self.directory)
+                    .envs(env);
+                command
+            }
+            Some(remote) => {
+                let arguments = arguments
+                    .iter()
+                    .map(|argument| argument.to_string())
+                    .collect::<Vec<_>>();
+                let template = remote(
+                    &program.to_string_lossy(),
+                    &arguments,
+                    &env,
+                    &self.directory,
+                )?;
+                let mut command = new_command(template.program);
+                command.args(template.args).envs(template.env);
+                command
+            }
+        };
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -412,6 +493,98 @@ impl GitHubRepository {
         self.mutate(query, json!({ "thread": thread_id })).await
     }
 
+    fn rest_path(&self, rest: &str) -> String {
+        format!("repos/{}/{}{rest}", self.owner, self.name)
+    }
+
+    async fn rest(&self, method: &str, rest: &str, input: serde_json::Value) -> Result<Vec<u8>> {
+        self.api(&["--method", method, &self.rest_path(rest)], input)
+            .await
+    }
+
+    /// The branch that new pull requests go into unless the user says otherwise.
+    pub(crate) async fn default_branch(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Repository {
+            default_branch: String,
+        }
+        let response = self
+            .api(&["--method", "GET", &self.rest_path("")], json!({}))
+            .await?;
+        Ok(serde_json::from_slice::<Repository>(&response)?.default_branch)
+    }
+
+    /// `head` is a branch, or `owner:branch` for one in a fork. Returns the new number.
+    pub(crate) async fn create_pull_request(
+        &self,
+        head: &str,
+        details: &PullRequestDetails,
+    ) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct Created {
+            number: u64,
+        }
+        let response = self
+            .rest(
+                "POST",
+                "/pulls",
+                json!({
+                    "title": details.title,
+                    "body": details.body,
+                    "head": head,
+                    "base": details.base,
+                    "draft": details.draft,
+                }),
+            )
+            .await?;
+        Ok(serde_json::from_slice::<Created>(&response)?.number)
+    }
+
+    pub(crate) async fn request_reviewers(&self, number: u64, reviewers: &[String]) -> Result<()> {
+        self.rest(
+            "POST",
+            &format!("/pulls/{number}/requested_reviewers"),
+            json!({ "reviewers": reviewers }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn edit_pull_request(
+        &self,
+        number: u64,
+        details: &PullRequestDetails,
+    ) -> Result<()> {
+        self.rest(
+            "PATCH",
+            &format!("/pulls/{number}"),
+            json!({ "title": details.title, "body": details.body }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Fails if the branch has moved on from the commit that was looked at.
+    pub(crate) async fn merge(
+        &self,
+        pull_request: &PullRequest,
+        method: MergeMethod,
+    ) -> Result<()> {
+        self.rest(
+            "PUT",
+            &format!("/pulls/{}/merge", pull_request.number),
+            json!({ "merge_method": method, "sha": pull_request.head_ref_oid }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete_branch(&self, branch: &str) -> Result<()> {
+        self.rest("DELETE", &format!("/git/refs/heads/{branch}"), json!({}))
+            .await?;
+        Ok(())
+    }
+
     async fn mutate(&self, query: &str, variables: serde_json::Value) -> Result<()> {
         self.query::<serde_json::Value>(query, variables).await?;
         Ok(())
@@ -573,6 +746,7 @@ mod tests {
             remote_url: String::new(),
             directory: directory.path().to_path_buf(),
             tool,
+            machine: Machine::default(),
         };
         Ok((directory, repository))
     }
@@ -623,6 +797,7 @@ mod tests {
             base_ref_oid: "def".into(),
             body: String::new(),
             url: String::new(),
+            is_cross_repository: false,
         };
         let comment = DraftComment {
             path: "a.rs".into(),
@@ -668,6 +843,85 @@ mod tests {
                 ],
             })
         );
+
+        let sent = |directory: &Path| -> Result<(String, serde_json::Value)> {
+            Ok((
+                std::fs::read_to_string(directory.join("arguments"))?
+                    .trim()
+                    .to_string(),
+                serde_json::from_slice(&std::fs::read(directory.join("input"))?)?,
+            ))
+        };
+        std::fs::write(directory.path().join("answer"), r#"{"number": 7}"#)?;
+        let details = PullRequestDetails {
+            title: "Add it".into(),
+            body: "Why".into(),
+            base: "main".into(),
+            draft: true,
+            reviewers: vec!["someone".into()],
+        };
+        assert_eq!(
+            repository
+                .create_pull_request("fork:feature", &details)
+                .await?,
+            7
+        );
+        let (arguments, input) = sent(directory.path())?;
+        assert!(
+            arguments.ends_with("--method POST repos/owner/name/pulls"),
+            "{arguments}"
+        );
+        assert_eq!(
+            input,
+            json!({ "title": "Add it", "body": "Why", "head": "fork:feature",
+                    "base": "main", "draft": true })
+        );
+        repository.request_reviewers(7, &details.reviewers).await?;
+        let (arguments, input) = sent(directory.path())?;
+        assert!(
+            arguments.ends_with("pulls/7/requested_reviewers"),
+            "{arguments}"
+        );
+        assert_eq!(input, json!({ "reviewers": ["someone"] }));
+        repository.edit_pull_request(7, &details).await?;
+        let (arguments, input) = sent(directory.path())?;
+        assert!(
+            arguments.ends_with("--method PATCH repos/owner/name/pulls/7"),
+            "{arguments}"
+        );
+        assert_eq!(input, json!({ "title": "Add it", "body": "Why" }));
+        repository.merge(&pull_request, MergeMethod::Squash).await?;
+        let (arguments, input) = sent(directory.path())?;
+        assert!(
+            arguments.ends_with("--method PUT repos/owner/name/pulls/3/merge"),
+            "{arguments}"
+        );
+        assert_eq!(input, json!({ "merge_method": "squash", "sha": "abc" }));
+        repository.delete_branch("feature").await?;
+        let (arguments, _) = sent(directory.path())?;
+        assert!(
+            arguments.ends_with("--method DELETE repos/owner/name/git/refs/heads/feature"),
+            "{arguments}"
+        );
+
+        // In a remote project the same command runs on the other machine.
+        let tool = repository.tool.clone();
+        let remote = GitHubRepository {
+            tool: "gh".into(),
+            machine: Machine(Some(Arc::new(move |program, arguments, env, folder| {
+                assert_eq!(program, "gh");
+                assert_eq!(env["GH_PROMPT_DISABLED"], "1");
+                assert!(folder.is_absolute());
+                Ok(CommandTemplate {
+                    program: tool.to_string_lossy().into_owned(),
+                    args: arguments.to_vec(),
+                    env: Default::default(),
+                })
+            }))),
+            ..repository.clone()
+        };
+        remote.delete_branch("far").await?;
+        assert!(sent(directory.path())?.0.ends_with("refs/heads/far"));
 
         repository.check_out(3).await?;
         assert_eq!(

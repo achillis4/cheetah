@@ -18,17 +18,21 @@ use editor::{
     },
     hover_markdown_style,
 };
-use git::{GitHostingProviderRegistry, parse_git_remote_url, repository::RepoPath};
+use git::{
+    GitHostingProviderRegistry, parse_git_remote_url,
+    repository::{RepoPath, UpstreamTracking},
+};
 use gpui::{
     AnyElement, App, AppContext as _, AsyncWindowContext, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, IntoElement, ParentElement, Render, ScrollHandle, SharedString, Styled,
-    Task, WeakEntity, Window,
+    FocusHandle, Focusable, IntoElement, ParentElement, PromptLevel, Render, ScrollHandle,
+    SharedString, Styled, Task, WeakEntity, Window,
 };
 use i18n::t;
 use language::{Capability, OffsetRangeExt as _, Point};
 use markdown::{Markdown, MarkdownElement};
 use multi_buffer::{MultiBufferRow, MultiBufferSnapshot, ToPoint as _};
 use project::{Project, git_store::Repository};
+use remote::Interactive;
 use settings::Settings as _;
 use ui::{
     Chip, ContextMenu, ContextMenuEntry, Disclosure, PopoverMenu, Tooltip, WithScrollbar,
@@ -45,11 +49,13 @@ use wu_actions::git::{AddReviewComment, ReviewPullRequest};
 
 use crate::{
     commit_view::show_files,
+    git_panel::GitPanel,
     picker_prompt,
     pull_request::{
-        Check, CheckState, DiffSide, DraftComment, GitHubRepository, PullRequest, ReviewDecision,
-        ReviewThread, Verdict,
+        Check, CheckState, DiffSide, DraftComment, GitHubRepository, Machine, MergeMethod,
+        PullRequest, PullRequestDetails, ReviewDecision, ReviewThread, Verdict,
     },
+    pull_request_form::{PullRequestForm, Submit},
 };
 
 /// GitHub only accepts comments this close to a change.
@@ -77,6 +83,8 @@ pub(crate) struct PullRequestView {
     is_loading: bool,
     is_sending: bool,
     is_checking_out: bool,
+    is_merged: bool,
+    workspace: WeakEntity<Workspace>,
     error: Option<SharedString>,
     _load: Task<()>,
     _load_checks: Task<()>,
@@ -147,13 +155,7 @@ async fn choose_and_open(
     let repository = project
         .read_with(cx, |project, cx| project.active_repository(cx))
         .with_context(|| t!("No active repository"))?;
-    let is_local = project.read_with(cx, |project, _| project.is_local());
-    anyhow::ensure!(
-        is_local,
-        "{}",
-        t!("Pull requests can only be reviewed in projects on this computer.")
-    );
-    let github = cx.update(|_, cx| github_repository(repository.read(cx), cx))?;
+    let github = cx.update(|_, cx| github_for(&project, repository.read(cx), cx))??;
     let github = github.with_context(|| t!("This repository has no remote on GitHub."))?;
     let pull_requests = github.open_pull_requests().await?;
     anyhow::ensure!(
@@ -189,6 +191,17 @@ async fn choose_and_open(
     else {
         return Ok(());
     };
+    open(github, pull_request, project, repository, &workspace, cx)
+}
+
+fn open(
+    github: GitHubRepository,
+    pull_request: PullRequest,
+    project: Entity<Project>,
+    repository: Entity<Repository>,
+    workspace: &WeakEntity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
     workspace.update_in(cx, |workspace, window, cx| {
         let existing = workspace
             .items_of_type::<PullRequestView>(cx)
@@ -219,6 +232,191 @@ async fn choose_and_open(
     })
 }
 
+/// The repository on GitHub, with `gh` and `git` run where the project's files are.
+fn github_for(
+    project: &Entity<Project>,
+    repository: &Repository,
+    cx: &App,
+) -> Result<Option<GitHubRepository>> {
+    let project = project.read(cx);
+    let machine = if project.is_local() {
+        Machine::default()
+    } else {
+        let connection = project
+            .remote_client()
+            .and_then(|client| client.read(cx).remote_connection())
+            .with_context(|| t!("Pull requests need a connection to the project's machine."))?;
+        Machine(Some(Arc::new(move |program, arguments, env, folder| {
+            connection.build_command(
+                Some(program.to_string()),
+                arguments,
+                env,
+                Some(folder.to_string_lossy().into_owned()),
+                None,
+                Interactive::No,
+            )
+        })))
+    };
+    Ok(github_repository(repository, cx).map(|github| GitHubRepository { machine, ..github }))
+}
+
+/// Opens the form for a pull request of the current branch. Repositories that aren't on GitHub,
+/// or without `gh`, get their hosting service's page instead.
+pub(crate) fn create(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    let project = workspace.project().clone();
+    let panel = workspace.panel::<GitPanel>(cx);
+    let handle = cx.weak_entity();
+    cx.spawn_in(window, async move |_, cx| {
+        let prepared = prepare_to_create(&project, cx).await;
+        match prepared {
+            Ok(prepared) => show_create_form(prepared, project, handle, cx),
+            Err(error) => {
+                log::info!("Opening the hosting service's page instead: {error:#}");
+                if let Some(panel) = panel {
+                    panel.update_in(cx, |panel, window, cx| {
+                        panel.create_pull_request(window, cx)
+                    })?;
+                }
+                Ok(())
+            }
+        }
+    })
+    .detach_and_prompt_err(
+        &t!("Failed to create the pull request"),
+        window,
+        cx,
+        |error, _, _| Some(error.to_string()),
+    );
+}
+
+struct Prepared {
+    github: GitHubRepository,
+    repository: Entity<Repository>,
+    head: String,
+    details: PullRequestDetails,
+}
+
+async fn prepare_to_create(
+    project: &Entity<Project>,
+    cx: &mut AsyncWindowContext,
+) -> Result<Prepared> {
+    let repository = project
+        .read_with(cx, |project, cx| project.active_repository(cx))
+        .with_context(|| t!("No active repository"))?;
+    let (github, head, title) = cx.update(|_, cx| {
+        let github = github_for(project, repository.read(cx), cx)?
+            .with_context(|| t!("This repository has no remote on GitHub."))?;
+        let snapshot = repository.read(cx);
+        let branch = snapshot
+            .branch
+            .as_ref()
+            .with_context(|| t!("No active branch"))?;
+        let upstream = branch
+            .upstream
+            .as_ref()
+            .filter(|upstream| matches!(upstream.tracking, UpstreamTracking::Tracked(_)))
+            .with_context(|| t!("Push the branch first."))?;
+        let mut head = upstream
+            .branch_name()
+            .with_context(|| t!("Push the branch first."))?
+            .to_string();
+        // A branch in a fork is named with the fork's owner.
+        let head_remote = match upstream.remote_name() {
+            Some("upstream") => snapshot.remote_upstream_url.as_deref(),
+            _ => snapshot.remote_origin_url.as_deref(),
+        };
+        if let Some((_, remote)) = head_remote
+            .and_then(|url| parse_git_remote_url(GitHostingProviderRegistry::global(cx), url))
+            && remote.owner.as_ref() != github.owner
+        {
+            head = format!("{}:{head}", remote.owner);
+        }
+        let title = branch
+            .most_recent_commit
+            .as_ref()
+            .map(|commit| commit.subject.to_string())
+            .unwrap_or_default();
+        anyhow::Ok((github, head, title))
+    })??;
+    let base = github.default_branch().await?;
+    Ok(Prepared {
+        github,
+        repository,
+        head,
+        details: PullRequestDetails {
+            title,
+            base,
+            ..Default::default()
+        },
+    })
+}
+
+fn show_create_form(
+    prepared: Prepared,
+    project: Entity<Project>,
+    workspace: WeakEntity<Workspace>,
+    cx: &mut AsyncWindowContext,
+) -> Result<()> {
+    let Prepared {
+        github,
+        repository,
+        head,
+        details,
+    } = prepared;
+    let heading = t!(
+        "New pull request from {branch} in {repository}",
+        branch = head,
+        repository = format!("{}/{}", github.owner, github.name)
+    );
+    let handle = workspace.clone();
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.toggle_modal(window, cx, |window, cx| {
+            let submit: Submit = Box::new(move |details, window, cx| {
+                let github = github.clone();
+                let head = head.clone();
+                let project = project.clone();
+                let repository = repository.clone();
+                let workspace = handle.clone();
+                let task = window.spawn(cx, async move |cx| {
+                    let number = github.create_pull_request(&head, &details).await?;
+                    // The pull request exists now, so what follows must not be retried by
+                    // sending the form again.
+                    if !details.reviewers.is_empty()
+                        && let Err(error) =
+                            github.request_reviewers(number, &details.reviewers).await
+                    {
+                        workspace
+                            .update(cx, |workspace, cx| {
+                                workspace.show_error(
+                                    anyhow::anyhow!(
+                                        "{}",
+                                        t!(
+                                            "The reviewers weren't added: {error}",
+                                            error = format!("{error:#}")
+                                        )
+                                    ),
+                                    cx,
+                                )
+                            })
+                            .log_err();
+                    }
+                    let created = github
+                        .open_pull_requests()
+                        .await
+                        .log_err()
+                        .and_then(|all| all.into_iter().find(|one| one.number == number));
+                    if let Some(created) = created {
+                        open(github, created, project, repository, &workspace, cx).log_err();
+                    }
+                    Ok(())
+                });
+                Box::pin(task)
+            });
+            PullRequestForm::new(heading, details, true, submit, window, cx)
+        });
+    })
+}
+
 fn github_repository(repository: &Repository, cx: &App) -> Option<GitHubRepository> {
     [
         &repository.remote_upstream_url,
@@ -238,6 +436,7 @@ fn github_repository(repository: &Repository, cx: &App) -> Option<GitHubReposito
             remote_url: url.clone(),
             directory: repository.work_directory_abs_path.to_path_buf(),
             tool: PathBuf::from("gh"),
+            machine: Machine::default(),
         })
     })
 }
@@ -325,6 +524,7 @@ impl PullRequestView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let weak_workspace = workspace.downgrade();
         let multibuffer = cx.new(|cx| {
             let mut multibuffer = MultiBuffer::new(Capability::ReadOnly);
             multibuffer.set_all_diff_hunks_expanded(cx);
@@ -396,6 +596,8 @@ impl PullRequestView {
             is_loading: true,
             is_sending: false,
             is_checking_out: false,
+            is_merged: false,
+            workspace: weak_workspace,
             error: None,
             _load: Task::ready(()),
             _load_checks: Task::ready(()),
@@ -1169,6 +1371,127 @@ impl PullRequestView {
         );
     }
 
+    fn edit_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let details = PullRequestDetails {
+            title: self.pull_request.title.clone(),
+            body: self.pull_request.body.clone(),
+            ..Default::default()
+        };
+        let heading = t!(
+            "Edit pull request #{number}",
+            number = self.pull_request.number
+        );
+        let view = cx.entity().downgrade();
+        let github = self.github.clone();
+        let number = self.pull_request.number;
+        window.defer(cx, move |window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |window, cx| {
+                    let submit: Submit = Box::new(move |details, window, cx| {
+                        let github = github.clone();
+                        let view = view.clone();
+                        let task = window.spawn(cx, async move |cx| {
+                            github.edit_pull_request(number, &details).await?;
+                            view.update_in(cx, |view, window, cx| {
+                                view.pull_request.title = details.title;
+                                view.pull_request.body = details.body;
+                                view.load(window, cx);
+                                cx.emit(EditorEvent::TitleChanged);
+                            })
+                        });
+                        Box::pin(task)
+                    });
+                    PullRequestForm::new(heading, details, false, submit, window, cx)
+                });
+            });
+        });
+    }
+
+    /// Merges after asking, then offers to delete the branch.
+    fn merge(&mut self, method: MergeMethod, window: &mut Window, cx: &mut Context<Self>) {
+        let question = t!(
+            "Merge pull request #{number} into {branch}?",
+            number = self.pull_request.number,
+            branch = self.pull_request.base_ref_name
+        );
+        let confirmed = window.prompt(
+            PromptLevel::Warning,
+            &question,
+            None,
+            &[t!("Merge").as_str(), t!("Cancel").as_str()],
+            cx,
+        );
+        let github = self.github.clone();
+        let pull_request = self.pull_request.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if confirmed.await != Ok(0) {
+                return Ok(());
+            }
+            github.merge(&pull_request, method).await?;
+            this.update(cx, |this, cx| {
+                this.is_merged = true;
+                cx.notify();
+            })?;
+            // A fork's branch is its owner's to delete.
+            if pull_request.is_cross_repository {
+                return Ok(());
+            }
+            let delete = cx.update(|window, cx| {
+                window.prompt(
+                    PromptLevel::Info,
+                    &t!(
+                        "Merged. Delete the branch {branch} on GitHub?",
+                        branch = pull_request.head_ref_name
+                    ),
+                    None,
+                    &[t!("Delete Branch").as_str(), t!("Keep Branch").as_str()],
+                    cx,
+                )
+            })?;
+            if delete.await == Ok(0) {
+                github.delete_branch(&pull_request.head_ref_name).await?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_prompt_err(
+            &t!("GitHub did not accept this"),
+            window,
+            cx,
+            |error, _, _| Some(error.to_string()),
+        );
+    }
+
+    fn render_merge_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        PopoverMenu::new("merge-pull-request")
+            .trigger(
+                Button::new("merge", t!("Merge"))
+                    .label_size(LabelSize::Small)
+                    .disabled(self.is_loading || self.pull_request.is_draft),
+            )
+            .menu(move |window, cx| {
+                let view = view.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    [
+                        (t!("Create a Merge Commit"), MergeMethod::Merge),
+                        (t!("Squash and Merge"), MergeMethod::Squash),
+                        (t!("Rebase and Merge"), MergeMethod::Rebase),
+                    ]
+                    .into_iter()
+                    .fold(menu, |menu, (label, method)| {
+                        let view = view.clone();
+                        menu.entry(label, None, move |window, cx| {
+                            view.update(cx, |view, cx| view.merge(method, window, cx))
+                                .log_err();
+                        })
+                    })
+                }))
+            })
+    }
+
     fn render_checks(&self) -> Option<impl IntoElement> {
         let checks = self.checks.clone().filter(|checks| !checks.is_empty())?;
         let count = |state| checks.iter().filter(|check| check.state == state).count();
@@ -1260,6 +1583,17 @@ impl PullRequestView {
                             }),
                     )
                     .child(
+                        IconButton::new("edit-pull-request", IconName::Pencil)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text(t!("Edit the title and description")))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.edit_details(window, cx)),
+                            ),
+                    )
+                    .when(!self.is_merged, |this| {
+                        this.child(self.render_merge_button(cx))
+                    })
+                    .child(
                         Button::new("check-out", t!("Check Out"))
                             .label_size(LabelSize::Small)
                             .disabled(self.is_checking_out)
@@ -1319,6 +1653,9 @@ impl PullRequestView {
                         )
                         .into(),
                     ))
+                    .when(self.is_merged, |this| {
+                        this.child(Chip::new(t!("Merged")).label_color(Color::Success))
+                    })
                     .when(pull_request.is_draft, |this| {
                         this.child(Chip::new(t!("Draft")))
                     })
@@ -1708,6 +2045,7 @@ mod tests {
             base_ref_oid: "base".into(),
             body: String::new(),
             url: format!("https://github.com/owner/name/pull/{style:?}"),
+            is_cross_repository: false,
         };
         let github = GitHubRepository {
             owner: "owner".into(),
@@ -1716,6 +2054,7 @@ mod tests {
             remote_url: String::new(),
             directory: PathBuf::new(),
             tool: PathBuf::new(),
+            machine: Default::default(),
         };
         let changes = repository
             .read_with(cx, |repository, cx| {
