@@ -69,4 +69,8 @@ pub enum ExtensionCapabilityContent {
         /// or `*` for any host an extension lists.
         host: String,
     },
+    /// Extensions' web view pages may load images, media, fonts and data files of the open
+    /// project, when the extension asks for it too.
+    #[serde(rename = "webview:project-files")]
+    WebviewProjectFiles,
 }

@@ -206,6 +206,13 @@ impl ExtensionManifest {
             .collect()
     }
 
+    /// Whether the extension's web view pages may load files of the open project: the manifest
+    /// asks for it and `granted` allows it.
+    pub fn webview_project_files(&self, granted: &[ExtensionCapability]) -> bool {
+        let capability = ExtensionCapability::WebviewProjectFiles;
+        self.capabilities.contains(&capability) && granted.contains(&capability)
+    }
+
     pub fn allow_remote_load(&self) -> bool {
         self.remote_load().is_some()
     }

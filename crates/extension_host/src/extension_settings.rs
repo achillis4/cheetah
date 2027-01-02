@@ -69,6 +69,9 @@ impl Settings for ExtensionSettings {
                     settings::ExtensionCapabilityContent::WebviewNetwork { host } => {
                         ExtensionCapability::WebviewNetwork(WebviewNetworkCapability { host })
                     }
+                    settings::ExtensionCapabilityContent::WebviewProjectFiles => {
+                        ExtensionCapability::WebviewProjectFiles
+                    }
                 })
                 .collect(),
         }

@@ -5,7 +5,10 @@ mod custom_editors;
 mod panels;
 mod reopen_with;
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use anyhow::{Context as _, Result};
 use browser::{BrowserView, BrowserViewEvent, WebviewOptions};
@@ -20,6 +23,7 @@ use gpui::{
     Action, App, AppContext as _, Entity, EntityId, Global, Task, TaskExt as _, WeakEntity,
 };
 use i18n::t;
+use project::Project;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use settings::Settings as _;
@@ -172,6 +176,29 @@ fn allowed_origins(extension_id: &str, cx: &App) -> Vec<String> {
     extension
         .manifest
         .webview_origins(&ExtensionSettings::get_global(cx).granted_capabilities)
+}
+
+/// The project folder the extension's web view pages may load files from, if they may.
+fn webview_project_root(
+    extension_id: &str,
+    project: &Entity<Project>,
+    cx: &App,
+) -> Option<PathBuf> {
+    let manifest = &cx
+        .global::<ExtensionUi>()
+        .extensions
+        .get(extension_id)?
+        .manifest;
+    if !manifest.webview_project_files(&ExtensionSettings::get_global(cx).granted_capabilities) {
+        return None;
+    }
+    let project = project.read(cx);
+    // Only a local project's files are on this machine to serve.
+    if !project.is_local() {
+        return None;
+    }
+    let worktree = project.visible_worktrees(cx).next()?;
+    Some(worktree.read(cx).abs_path().to_path_buf())
 }
 
 #[derive(Default)]
@@ -450,7 +477,12 @@ impl ExtensionUiProxy for UiProxy {
             .installed_dir()
             .context("the extension has no folder")?
             .join("webview");
+        let project_root = window.update(cx, |_, _, cx| {
+            let project = workspace.read(cx).project().clone();
+            webview_project_root(&extension_id, &project, cx)
+        })?;
         let options = WebviewOptions {
+            project_root,
             owner: extension_id.to_string(),
             root,
             entry: request.entry.unwrap_or_else(|| "index.html".into()),

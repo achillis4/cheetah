@@ -21,4 +21,7 @@ pub enum ExtensionCapability {
     NpmInstallPackage(NpmInstallPackageCapability),
     #[serde(rename = "webview:network")]
     WebviewNetwork(WebviewNetworkCapability),
+    /// Lets web view pages load images, media, fonts and data files of the open project.
+    #[serde(rename = "webview:project-files")]
+    WebviewProjectFiles,
 }

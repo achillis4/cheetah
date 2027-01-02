@@ -10,6 +10,11 @@
   let state = bootstrap.state;
   let acquired = false;
   const api = Object.freeze({
+    // The address of a file of the open project, for extensions allowed to load them.
+    asWebviewUri(path) {
+      const encoded = path.split("/").map(encodeURIComponent).join("/");
+      return new URL(`/__project/${encoded}`, location.href).href;
+    },
     postMessage(data) {
       send({ kind: "message", data });
     },

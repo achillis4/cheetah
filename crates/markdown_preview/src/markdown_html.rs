@@ -358,6 +358,7 @@ fn open_web_preview(
         enable_scripts: false,
         embedded_files: PAGE_FILES,
         allowed_origins: Vec::new(),
+        project_root: None,
         retain_when_hidden: false,
     };
     let base = options.url(&folder);

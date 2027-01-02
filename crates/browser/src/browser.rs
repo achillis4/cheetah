@@ -7319,6 +7319,7 @@ mod tests {
                         enable_scripts: true,
                         embedded_files: &[],
                         allowed_origins: Vec::new(),
+                        project_root: None,
                         retain_when_hidden: false,
                     },
                     "Preview".into(),

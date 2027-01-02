@@ -23,6 +23,9 @@ pub const WEBVIEW_SCHEME: &str = "cheetah-webview";
 /// Where a web view's embedded files are served, ahead of its folder.
 pub const EMBEDDED_PREFIX: &str = "__cheetah/";
 
+/// Where the files of the open project are served.
+pub const PROJECT_PREFIX: &str = "__project";
+
 const BRIDGE_SCRIPT: &str = include_str!("webview_bridge.js");
 
 /// What a web view shows and what it may do.
@@ -35,6 +38,9 @@ pub struct WebviewOptions {
     pub root: PathBuf,
     /// The page first shown, relative to `root`.
     pub entry: String,
+    /// The project folder whose images, media, fonts and data files pages may load from
+    /// `/__project/`, if the owner was allowed that.
+    pub project_root: Option<PathBuf>,
     /// Whether files from `root` may run as scripts. Leave it off when `root` holds content
     /// rather than the owner's code, such as the folder of a document being previewed.
     pub enable_scripts: bool,
@@ -145,17 +151,59 @@ impl WebviewOptions {
                 .with_context(|| format!("no built-in file {path:?}"))?;
             return Ok((contents.as_bytes().to_vec(), mime_type(embedded)));
         }
-        let root = fs::canonicalize(&self.root)
-            .with_context(|| format!("the web view's folder {:?} is missing", self.root))?;
+        let (root, relative) = match relative.strip_prefix(PROJECT_PREFIX) {
+            Ok(relative) => {
+                // Anything that could run as a script stays out, as `script-src 'self'` would
+                // let a page run it.
+                anyhow::ensure!(
+                    is_data_file(relative),
+                    "web views may only load images, media, fonts and data files of the project"
+                );
+                let root = self
+                    .project_root
+                    .as_ref()
+                    .context("this web view may not load files of the project")?;
+                (root, relative.to_path_buf())
+            }
+            Err(_) => (&self.root, relative),
+        };
+        let root = fs::canonicalize(root)
+            .with_context(|| format!("the web view's folder {root:?} is missing"))?;
         let file = fs::canonicalize(root.join(&relative))
             .with_context(|| format!("{relative:?} is not in the web view's folder"))?;
         anyhow::ensure!(
             file.starts_with(&root),
             "{relative:?} leads outside the web view's folder"
         );
+        // A link named like a data file may point at a script.
+        anyhow::ensure!(
+            !root_is_project(&self.project_root, &root) || is_data_file(&file),
+            "{relative:?} is not a data file"
+        );
         let contents = fs::read(&file).with_context(|| format!("could not read {file:?}"))?;
         Ok((contents, mime_type(&file)))
     }
+}
+
+fn root_is_project(project_root: &Option<PathBuf>, root: &Path) -> bool {
+    project_root
+        .as_ref()
+        .and_then(|project_root| fs::canonicalize(project_root).ok())
+        .is_some_and(|project_root| project_root == root)
+}
+
+fn is_data_file(path: &Path) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico", "mp3", "wav", "ogg",
+        "mp4", "webm", "woff", "woff2", "ttf", "otf", "json", "csv", "tsv", "txt", "md",
+    ];
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            EXTENSIONS
+                .iter()
+                .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+        })
 }
 
 /// What a web view's pages start with: their saved state and the theme.
@@ -382,6 +430,7 @@ mod tests {
 
     fn options(root: &Path) -> WebviewOptions {
         WebviewOptions {
+            project_root: None,
             owner: "builtin-test".into(),
             root: root.to_path_buf(),
             entry: "index.html".into(),
@@ -524,5 +573,34 @@ mod tests {
                 variables["--vscode-button-background"]
             );
         });
+    }
+
+    #[test]
+    fn test_project_files() -> Result<()> {
+        let extension = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+        fs::write(project.path().join("a.png"), "png")?;
+        fs::write(project.path().join("a.js"), "alert()")?;
+        std::os::unix::fs::symlink(project.path().join("a.js"), project.path().join("link.png"))?;
+        let mut options = WebviewOptions {
+            owner: "test".into(),
+            root: extension.path().to_path_buf(),
+            project_root: Some(project.path().to_path_buf()),
+            entry: "index.html".into(),
+            enable_scripts: true,
+            embedded_files: &[],
+            allowed_origins: Vec::new(),
+            retain_when_hidden: false,
+        };
+        let read = |options: &WebviewOptions, path: &str| {
+            options.read_file(&format!("cheetah-webview://test/__project/{path}"))
+        };
+        assert_eq!(read(&options, "a.png")?.0, b"png");
+        assert!(read(&options, "a.js").is_err());
+        assert!(read(&options, "link.png").is_err());
+        assert!(read(&options, "../secret.png").is_err());
+        options.project_root = None;
+        assert!(read(&options, "a.png").is_err());
+        Ok(())
     }
 }

@@ -326,6 +326,7 @@ impl CustomEditor {
             .map(|dir| dir.join("webview"))
             .unwrap_or_default();
         let options = WebviewOptions {
+            project_root: crate::webview_project_root(&editor.extension, &project, cx),
             owner: editor.extension.to_string(),
             root,
             entry: editor.entry.clone(),

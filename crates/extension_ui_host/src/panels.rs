@@ -14,6 +14,7 @@ use gpui::{
     Window, actions, div, px,
 };
 use i18n::{n, t};
+use project::Project;
 use ui::{Button, ButtonStyle, Color, IconName, Label, LabelSize, prelude::*};
 use workspace::{
     Workspace,
@@ -112,6 +113,7 @@ type PanelKey = (Arc<str>, Arc<str>);
 
 pub(crate) struct ExtensionPanel<S: Side> {
     workspace: WeakEntity<Workspace>,
+    project: Entity<Project>,
     focus_handle: FocusHandle,
     selected: Option<PanelKey>,
     views: HashMap<PanelKey, (u32, Entity<BrowserView>)>,
@@ -125,18 +127,19 @@ pub(crate) fn add_panels(
     cx: &mut Context<Workspace>,
 ) {
     let weak_workspace = workspace.weak_handle();
+    let project = workspace.project().clone();
     workspace.add_panel(
-        cx.new(|cx| ExtensionPanel::<Left>::new(weak_workspace.clone(), cx)),
+        cx.new(|cx| ExtensionPanel::<Left>::new(weak_workspace.clone(), project.clone(), cx)),
         window,
         cx,
     );
     workspace.add_panel(
-        cx.new(|cx| ExtensionPanel::<Right>::new(weak_workspace.clone(), cx)),
+        cx.new(|cx| ExtensionPanel::<Right>::new(weak_workspace.clone(), project.clone(), cx)),
         window,
         cx,
     );
     workspace.add_panel(
-        cx.new(|cx| ExtensionPanel::<Bottom>::new(weak_workspace, cx)),
+        cx.new(|cx| ExtensionPanel::<Bottom>::new(weak_workspace, project, cx)),
         window,
         cx,
     );
@@ -218,7 +221,11 @@ fn drop_view<S: Side>(workspace: &Workspace, handle: u32, cx: &mut App) {
 }
 
 impl<S: Side> ExtensionPanel<S> {
-    fn new(workspace: WeakEntity<Workspace>, cx: &mut Context<Self>) -> Self {
+    fn new(
+        workspace: WeakEntity<Workspace>,
+        project: Entity<Project>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let registry = cx.observe_global::<ExtensionUi>(|panel: &mut Self, cx| {
             // Close the pages of panels that are no longer declared, such as an unloaded
             // extension's.
@@ -237,6 +244,7 @@ impl<S: Side> ExtensionPanel<S> {
             }
         });
         Self {
+            project,
             workspace,
             focus_handle: cx.focus_handle(),
             selected: None,
@@ -303,6 +311,7 @@ impl<S: Side> ExtensionPanel<S> {
         let extension = ui.extensions.get(&declaration.extension)?.calls.clone();
         let root = extension.installed_dir()?.join("webview");
         let options = WebviewOptions {
+            project_root: crate::webview_project_root(&declaration.extension, &self.project, cx),
             owner: declaration.extension.to_string(),
             root,
             entry: declaration.entry.clone(),

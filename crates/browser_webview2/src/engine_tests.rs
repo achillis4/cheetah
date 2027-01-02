@@ -499,6 +499,7 @@ fn test_webviews_serve_their_files_and_post_messages(cx: &mut TestAppContext) {
         enable_scripts: true,
         embedded_files: &[],
         allowed_origins: Vec::new(),
+        project_root: None,
         retain_when_hidden: false,
     };
     let bootstrap = WebviewBootstrap {
