@@ -205,81 +205,108 @@ pub fn theme(cx: &App) -> Value {
     let theme = cx.theme();
     let colors = theme.colors();
     let settings = ThemeSettings::get_global(cx);
+    let status = theme.status();
     let mut variables = Map::new();
+    // VS Code's colors, by the names its web views use, and the Cheetah colors that stand for them.
+    #[rustfmt::skip]
+    let vscode_colors = [
+        (colors.editor_background, "editor-background editorPane-background editorGutter-background breadcrumb-background button-foreground badge-foreground activityBarBadge-foreground"),
+        (colors.editor_foreground, "editor-foreground editorCursor-foreground"),
+        (colors.editor_line_number, "editorLineNumber-foreground"),
+        (colors.editor_active_line_number, "editorLineNumber-activeForeground"),
+        (colors.editor_active_line_background, "editor-lineHighlightBackground"),
+        (colors.editor_highlighted_line_background, "editor-rangeHighlightBackground"),
+        (colors.editor_document_highlight_read_background, "editor-wordHighlightBackground"),
+        (colors.editor_document_highlight_write_background, "editor-wordHighlightStrongBackground"),
+        (colors.editor_indent_guide, "editorIndentGuide-background1"),
+        (colors.editor_indent_guide_active, "editorIndentGuide-activeBackground1"),
+        (colors.editor_invisible, "editorWhitespace-foreground"),
+        (colors.editor_wrap_guide, "editorRuler-foreground"),
+        (colors.editor_subheader_background, "editorStickyScroll-background"),
+        (colors.search_match_background, "editor-findMatchBackground editor-findMatchHighlightBackground searchEditor-findMatchBackground"),
+        (colors.element_selection_background, "editor-selectionBackground selection-background editor-inactiveSelectionBackground"),
+        (colors.text, "foreground input-foreground dropdown-foreground checkbox-foreground sideBar-foreground sideBarTitle-foreground list-activeSelectionForeground list-hoverForeground editorWidget-foreground menu-foreground quickInput-foreground keybindingLabel-foreground button-secondaryForeground settings-headerForeground settings-textInputForeground"),
+        (colors.text_muted, "descriptionForeground tab-inactiveForeground titleBar-inactiveForeground panelTitle-inactiveForeground"),
+        (colors.text_disabled, "disabledForeground"),
+        (colors.text_placeholder, "input-placeholderForeground"),
+        (colors.text_accent, "textLink-foreground textLink-activeForeground button-background button-hoverBackground badge-background activityBarBadge-background progressBar-background list-highlightForeground pickerGroup-foreground editorLink-activeForeground inputOption-activeBorder"),
+        (colors.icon, "icon-foreground"),
+        (colors.border, "panel-border widget-border sideBar-border sideBarSectionHeader-border tab-border editorGroup-border editorWidget-border input-border dropdown-border checkbox-border button-border contrastBorder tree-indentGuidesStroke menu-border menu-separatorBackground keybindingLabel-border pickerGroup-border"),
+        (colors.border_variant, "textSeparator-foreground editorGroupHeader-border"),
+        (colors.border_focused, "focusBorder tab-activeBorderTop panelTitle-activeBorder inputValidation-infoBorder"),
+        (colors.element_background, "input-background dropdown-background checkbox-background button-secondaryBackground keybindingLabel-background settings-textInputBackground settings-dropdownBackground"),
+        (colors.element_hover, "button-secondaryHoverBackground inputOption-hoverBackground toolbar-hoverBackground"),
+        (colors.element_active, "toolbar-activeBackground inputOption-activeBackground"),
+        (colors.ghost_element_hover, "list-hoverBackground"),
+        (colors.ghost_element_selected, "list-activeSelectionBackground list-inactiveSelectionBackground list-focusBackground quickInputList-focusBackground menu-selectionBackground"),
+        (colors.surface_background, "textCodeBlock-background textBlockQuote-background textPreformat-background sideBarSectionHeader-background"),
+        (colors.elevated_surface_background, "editorWidget-background menu-background quickInput-background editorHoverWidget-background editorSuggestWidget-background notifications-background"),
+        (colors.panel_background, "sideBar-background panel-background"),
+        (colors.tab_bar_background, "editorGroupHeader-tabsBackground"),
+        (colors.tab_active_background, "tab-activeBackground"),
+        (colors.tab_inactive_background, "tab-inactiveBackground"),
+        (colors.title_bar_background, "titleBar-activeBackground"),
+        (colors.status_bar_background, "statusBar-background"),
+        (colors.scrollbar_thumb_background, "scrollbarSlider-background"),
+        (colors.scrollbar_thumb_hover_background, "scrollbarSlider-hoverBackground scrollbarSlider-activeBackground"),
+        (colors.terminal_ansi_black, "terminal-ansiBlack"),
+        (colors.terminal_ansi_bright_black, "terminal-ansiBrightBlack"),
+        (colors.terminal_ansi_red, "terminal-ansiRed"),
+        (colors.terminal_ansi_bright_red, "terminal-ansiBrightRed"),
+        (colors.terminal_ansi_green, "terminal-ansiGreen"),
+        (colors.terminal_ansi_bright_green, "terminal-ansiBrightGreen"),
+        (colors.terminal_ansi_yellow, "terminal-ansiYellow"),
+        (colors.terminal_ansi_bright_yellow, "terminal-ansiBrightYellow"),
+        (colors.terminal_ansi_blue, "terminal-ansiBlue"),
+        (colors.terminal_ansi_bright_blue, "terminal-ansiBrightBlue"),
+        (colors.terminal_ansi_magenta, "terminal-ansiMagenta"),
+        (colors.terminal_ansi_bright_magenta, "terminal-ansiBrightMagenta"),
+        (colors.terminal_ansi_cyan, "terminal-ansiCyan"),
+        (colors.terminal_ansi_bright_cyan, "terminal-ansiBrightCyan"),
+        (colors.terminal_ansi_white, "terminal-ansiWhite"),
+        (colors.terminal_ansi_bright_white, "terminal-ansiBrightWhite"),
+        (colors.terminal_foreground, "terminal-foreground"),
+        (colors.terminal_background, "terminal-background"),
+        (status.error, "errorForeground editorError-foreground inputValidation-errorBorder charts-red testing-iconFailed"),
+        (status.warning, "editorWarning-foreground inputValidation-warningBorder notificationsWarningIcon-foreground charts-orange charts-yellow"),
+        (status.info, "editorInfo-foreground notificationsInfoIcon-foreground charts-blue"),
+        (status.success, "charts-green testing-iconPassed"),
+        (status.hint, "charts-purple"),
+        (status.created, "gitDecoration-addedResourceForeground gitDecoration-untrackedResourceForeground editorGutter-addedBackground"),
+        (status.modified, "gitDecoration-modifiedResourceForeground editorGutter-modifiedBackground"),
+        (status.deleted, "gitDecoration-deletedResourceForeground editorGutter-deletedBackground"),
+        (status.ignored, "gitDecoration-ignoredResourceForeground"),
+        (status.conflict, "gitDecoration-conflictingResourceForeground"),
+        (status.error_background, "inputValidation-errorBackground diffEditor-removedTextBackground"),
+        (status.warning_background, "inputValidation-warningBackground"),
+        (status.info_background, "inputValidation-infoBackground"),
+        (status.created_background, "diffEditor-insertedTextBackground"),
+    ];
+    for (color, names) in vscode_colors {
+        for name in names.split(' ') {
+            variables.insert(format!("--vscode-{name}"), Value::String(css_color(color)));
+        }
+    }
+    for (color, name) in [
+        (colors.editor_background, "editor-background"),
+        (colors.editor_foreground, "editor-foreground"),
+        (colors.text, "foreground"),
+        (colors.text_muted, "muted-foreground"),
+        (colors.text_placeholder, "placeholder-foreground"),
+        (colors.border, "border"),
+        (colors.border_focused, "focus-border"),
+        (colors.text_accent, "link"),
+        (colors.element_background, "input-background"),
+        (colors.surface_background, "code-background"),
+        (colors.scrollbar_thumb_background, "scrollbar-thumb"),
+    ] {
+        variables.insert(format!("--cheetah-{name}"), Value::String(css_color(color)));
+    }
     let mut add = |names: &[&str], value: String| {
         for name in names {
             variables.insert((*name).to_string(), Value::String(value.clone()));
         }
     };
-    add(
-        &["--cheetah-editor-background", "--vscode-editor-background"],
-        css_color(colors.editor_background),
-    );
-    add(
-        &["--cheetah-editor-foreground", "--vscode-editor-foreground"],
-        css_color(colors.editor_foreground),
-    );
-    add(
-        &["--cheetah-foreground", "--vscode-foreground"],
-        css_color(colors.text),
-    );
-    add(
-        &[
-            "--cheetah-muted-foreground",
-            "--vscode-descriptionForeground",
-        ],
-        css_color(colors.text_muted),
-    );
-    add(
-        &[
-            "--cheetah-placeholder-foreground",
-            "--vscode-input-placeholderForeground",
-        ],
-        css_color(colors.text_placeholder),
-    );
-    add(
-        &[
-            "--cheetah-border",
-            "--vscode-panel-border",
-            "--vscode-widget-border",
-        ],
-        css_color(colors.border),
-    );
-    add(
-        &["--cheetah-focus-border", "--vscode-focusBorder"],
-        css_color(colors.border_focused),
-    );
-    add(
-        &[
-            "--cheetah-link",
-            "--vscode-textLink-foreground",
-            "--vscode-button-background",
-        ],
-        css_color(colors.text_accent),
-    );
-    add(
-        &["--vscode-button-foreground"],
-        css_color(colors.editor_background),
-    );
-    add(
-        &["--cheetah-input-background", "--vscode-input-background"],
-        css_color(colors.element_background),
-    );
-    add(&["--vscode-input-foreground"], css_color(colors.text));
-    add(
-        &[
-            "--cheetah-code-background",
-            "--vscode-textCodeBlock-background",
-        ],
-        css_color(colors.surface_background),
-    );
-    add(
-        &[
-            "--cheetah-scrollbar-thumb",
-            "--vscode-scrollbarSlider-background",
-        ],
-        css_color(colors.scrollbar_thumb_background),
-    );
     add(
         &["--cheetah-font-family", "--vscode-font-family"],
         css_font_family(&settings.ui_font.family),
@@ -470,5 +497,32 @@ mod tests {
             r#"const bootstrap = {"state":{"scroll":3},"theme":{"kind":"dark","variables":{}}};"#
         ));
         assert!(script.contains("(message => window.webkit.messageHandlers.cheetah.postMessage(message))(JSON.stringify(message))"));
+    }
+
+    #[gpui::test]
+    fn test_theme_variables(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings = settings::SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            let value = theme(cx);
+            let variables = value["variables"].as_object().expect("variables");
+            for name in [
+                "--vscode-editor-background",
+                "--vscode-button-background",
+                "--vscode-list-hoverBackground",
+                "--vscode-errorForeground",
+                "--vscode-terminal-ansiBrightRed",
+                "--vscode-font-family",
+                "--cheetah-link",
+            ] {
+                assert!(variables.contains_key(name), "{name} is missing");
+            }
+            // A button's label has to stand out from the button.
+            assert_ne!(
+                variables["--vscode-button-foreground"],
+                variables["--vscode-button-background"]
+            );
+        });
     }
 }
