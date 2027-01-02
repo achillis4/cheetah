@@ -18,7 +18,11 @@ use util::{ResultExt as _, paths::PathExt as _};
 use workspace::{ItemSettings, Pane, ProjectItem, invalid_item_view::InvalidItemView};
 use worktree::PathChange;
 
-use crate::{BrowserView, GlobalEngineProvider, PageStorage, is_enabled, matroska::Matroska};
+use crate::{
+    BrowserView, GlobalEngineProvider, PageStorage, is_enabled,
+    matroska::Matroska,
+    transcode::{Transcoder, find_ffmpeg},
+};
 
 /// Programs write a PDF in several steps, each of which the file system reports.
 const RELOAD_DELAY: Duration = Duration::from_millis(300);
@@ -64,8 +68,11 @@ impl FileKind {
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
         match extension.as_str() {
             "pdf" => Some(Self::Pdf),
-            "mp3" | "wav" | "ogg" | "oga" | "opus" | "flac" | "m4a" | "weba" => Some(Self::Audio),
-            "mp4" | "m4v" | "mov" | "webm" | "ogv" | "mkv" => Some(Self::Video),
+            "mp3" | "wav" | "ogg" | "oga" | "opus" | "flac" | "m4a" | "weba" | "wma" => {
+                Some(Self::Audio)
+            }
+            "mp4" | "m4v" | "mov" | "webm" | "ogv" | "mkv" | "avi" | "wmv" | "flv" | "mpg"
+            | "mpeg" | "m2ts" | "mts" | "3gp" => Some(Self::Video),
             _ => None,
         }
     }
@@ -75,30 +82,82 @@ impl FileKind {
 const UNPLAYABLE: &str = "unplayable";
 /// What the player adds to its address when it plays the picture but can't play the sound.
 const SILENT: &str = "silent";
+/// What the player adds to its address when the file needs FFmpeg, which isn't installed.
+const NEEDS_FFMPEG: &str = "needs-ffmpeg";
 
 /// The scheme a player fetches the parts of a streamed file from.
 pub const MEDIA_SCHEME: &str = "cheetah-media";
 
 /// The files players stream, by the token in their addresses.
-static STREAMS: LazyLock<parking_lot::Mutex<HashMap<String, Arc<Matroska>>>> =
+static STREAMS: LazyLock<parking_lot::Mutex<HashMap<String, Arc<StreamSource>>>> =
     LazyLock::new(Default::default);
 
-/// A Matroska or WebM file a player streams, until this is dropped. Only such files can be read
-/// through [`MEDIA_SCHEME`].
+enum StreamSource {
+    Matroska(Matroska),
+    Transcoder(Transcoder),
+}
+
+impl StreamSource {
+    fn respond(&self, path: &str) -> Result<(Vec<u8>, &'static str)> {
+        match self {
+            Self::Matroska(matroska) => matroska.respond(path),
+            Self::Transcoder(transcoder) => transcoder.respond(path),
+        }
+    }
+}
+
+/// A file a player streams, until this is dropped. Only such files can be read through
+/// [`MEDIA_SCHEME`].
 struct Stream {
     token: String,
 }
 
+/// How a file that needs streaming is played.
+struct StreamOpening {
+    stream: Option<Stream>,
+    /// Whether the file needs FFmpeg, which isn't installed.
+    needs_ffmpeg: bool,
+}
+
 impl Stream {
-    fn open(path: &Path) -> Option<Self> {
-        let matroska = Matroska::open(path)
-            .map_err(|error| {
-                log::info!("{} is played without streaming: {error:#}", path.display());
-            })
-            .ok()?;
+    /// Streams a Matroska or WebM file itself when it can, and through FFmpeg when it can't,
+    /// or when the file is in a format WebKit can't play.
+    fn open(path: &Path) -> StreamOpening {
+        let log_error = |error: anyhow::Error| {
+            log::info!("{} is played without streaming: {error:#}", path.display());
+        };
+        let mut matroska = None;
+        if is_matroska(path) {
+            match Matroska::open(path) {
+                Ok(opened) if !opened.is_silent() => {
+                    return StreamOpening {
+                        stream: Some(Self::register(StreamSource::Matroska(opened))),
+                        needs_ffmpeg: false,
+                    };
+                }
+                Ok(opened) => matroska = Some(opened),
+                Err(error) => log_error(error),
+            }
+        }
+        let transcoder = match find_ffmpeg() {
+            Some((ffmpeg, ffprobe)) => Transcoder::open(path, &ffmpeg, &ffprobe)
+                .map_err(log_error)
+                .ok(),
+            None => None,
+        };
+        let source = transcoder
+            .map(StreamSource::Transcoder)
+            .or(matroska.map(StreamSource::Matroska));
+        StreamOpening {
+            needs_ffmpeg: source.is_none() && needs_ffmpeg(path) && find_ffmpeg().is_none(),
+            stream: source.map(Self::register),
+        }
+    }
+
+    fn register(source: StreamSource) -> Self {
         let token = uuid::Uuid::new_v4().simple().to_string();
-        STREAMS.lock().insert(token.clone(), Arc::new(matroska));
-        Some(Self { token })
+        STREAMS.lock().insert(token.clone(), Arc::new(source));
+        Self { token }
     }
 
     fn url(&self) -> String {
@@ -112,14 +171,32 @@ impl Drop for Stream {
     }
 }
 
-fn is_matroska(path: &Path) -> bool {
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            ["mkv", "webm", "weba"]
+            extensions
                 .iter()
                 .any(|known| extension.eq_ignore_ascii_case(known))
         })
+}
+
+fn is_matroska(path: &Path) -> bool {
+    has_extension(path, &["mkv", "webm", "weba"])
+}
+
+/// Formats WebKit doesn't play at all.
+fn needs_ffmpeg(path: &Path) -> bool {
+    has_extension(
+        path,
+        &[
+            "ogv", "avi", "wmv", "flv", "mpg", "mpeg", "m2ts", "mts", "3gp", "wma",
+        ],
+    )
+}
+
+fn is_streamed(path: &Path) -> bool {
+    is_matroska(path) || needs_ffmpeg(path)
 }
 
 /// Answers a player's request for part of a file it streams.
@@ -130,12 +207,12 @@ pub fn respond_to_media_request(url: &str) -> Result<(Vec<u8>, &'static str)> {
         .with_context(|| format!("not a {MEDIA_SCHEME} address: {url}"))?;
     let (token, path) = rest.split_once('/').context("an address with no path")?;
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    let matroska = STREAMS
+    let source = STREAMS
         .lock()
         .get(token)
         .cloned()
         .context("the file is no longer open")?;
-    matroska.respond(path)
+    source.respond(path)
 }
 
 /// Plays a file through Media Source Extensions, fetching from the keyframe before the playhead
@@ -179,16 +256,80 @@ const STREAM_SCRIPT: &str = r#"
     if (end > start) buffer.remove(start, end);
     await settle(buffer);
   };
+  const isBuffered = time => buffers.every(({ buffer }) => {
+    const ranges = buffer.buffered;
+    for (let i = 0; i < ranges.length; i++) {
+      if (ranges.start(i) <= time && time < ranges.end(i)) return true;
+    }
+    return false;
+  });
+  const openSource = async () => {
+    source = new MediaSource();
+    media.srcObject = source;
+    await new Promise(resolve => source.addEventListener("sourceopen", resolve, { once: true }));
+    if (index.duration > 0) source.duration = index.duration;
+  };
+  // FFmpeg's stream from the playhead, restarted when the playhead leaves what is loaded.
+  const playTranscoded = async () => {
+    await openSource();
+    const buffer = source.addSourceBuffer(index.type);
+    buffers = [{ buffer }];
+    let start = 0, chunk = 0, generation = 0, restart = false, ended = false, pumping = false;
+    const pump = async () => {
+      if (pumping) return;
+      pumping = true;
+      try {
+        for (;;) {
+          if (restart) {
+            restart = false;
+            ended = false;
+            chunk = 0;
+            await remove(buffer, 0, Infinity);
+          }
+          if (ended) break;
+          const ranges = buffer.buffered;
+          const end = ranges.length ? ranges.end(ranges.length - 1) : start;
+          if (end - media.currentTime >= AHEAD) break;
+          const current = generation;
+          const data = await bytes(`chunk/${Math.round(start * 1000)}/${chunk}`);
+          if (current !== generation) continue;
+          if (data.byteLength === 0) {
+            ended = true;
+            await settle(buffer);
+            if (source.readyState === "open") source.endOfStream();
+            break;
+          }
+          await append(buffer, data);
+          chunk++;
+          const behind = media.currentTime - BEHIND;
+          if (buffer.buffered.length && buffer.buffered.start(0) < behind) {
+            await remove(buffer, 0, behind);
+          }
+        }
+      } catch (error) {
+        console.error(error);
+      } finally {
+        pumping = false;
+      }
+    };
+    media.addEventListener("seeking", () => {
+      if (isBuffered(media.currentTime)) return pump();
+      generation++;
+      restart = true;
+      start = media.currentTime;
+      pump();
+    });
+    media.addEventListener("timeupdate", pump);
+    pump();
+  };
   try {
     index = await (await get("index")).json();
+    if (index.mode === "transcode") return await playTranscoded();
     const tracks = index.tracks.filter(track => MediaSource.isTypeSupported(track.type));
     if (tracks.length === 0 || index.tracks.some(track => track.video && !tracks.includes(track))) {
       return playFile();
     }
-    source = new MediaSource();
-    media.srcObject = source;
-    await new Promise(resolve => source.addEventListener("sourceopen", resolve, { once: true }));
-    source.duration = index.duration;
+    await openSource();
     buffers = tracks.map(track => ({ track, buffer: source.addSourceBuffer(track.type) }));
     for (const { track, buffer } of buffers) {
       const data = await bytes(`init/${track.id}`);
@@ -212,13 +353,6 @@ const STREAM_SCRIPT: &str = r#"
     }
     return low;
   };
-  const isBuffered = time => buffers.every(({ buffer }) => {
-    const ranges = buffer.buffered;
-    for (let i = 0; i < ranges.length; i++) {
-      if (ranges.start(i) <= time && time < ranges.end(i)) return true;
-    }
-    return false;
-  });
   let next = 0, generation = 0, clear = false, pumping = false;
   const pump = async () => {
     if (pumping) return;
@@ -303,8 +437,14 @@ impl Player {
         })
     }
 
-    /// Writes the page, which streams the file from `stream` when there is one.
-    fn write(self, file: &Path, stream: Option<&str>) -> Result<()> {
+    /// Writes the page, which streams the file from `stream` when there is one. A file that
+    /// needs FFmpeg, which isn't installed, asks for it when the engine can't play it.
+    fn write(self, file: &Path, stream: Option<&str>, needs_ffmpeg: bool) -> Result<()> {
+        let unplayable = if needs_ffmpeg {
+            NEEDS_FFMPEG
+        } else {
+            UNPLAYABLE
+        };
         let Self {
             path,
             element,
@@ -328,7 +468,7 @@ body {{ margin: 0; height: 100vh; display: grid; place-items: center }}
 video {{ max-width: 100vw; max-height: 100vh }}
 audio {{ width: min(600px, 90vw) }}
 </style>
-<{element} controls {source_attribute} onerror="location.replace('#{UNPLAYABLE}')" onloadedmetadata="if (location.hash) location.replace('#')"></{element}>
+<{element} controls {source_attribute} onerror="location.replace('#{unplayable}')" onloadedmetadata="if (location.hash) location.replace('#')"></{element}>
 <script>
 // Space plays and pauses and the arrow keys skip 5 seconds, wherever the focus is in the page.
 // Captured, so that a focused control of the engine doesn't also act on the key.
@@ -502,18 +642,24 @@ impl PreviewedFile {
             let Some(local_path) = local_path.await.log_err() else {
                 return;
             };
-            let stream = if streams {
+            let StreamOpening {
+                stream,
+                needs_ffmpeg,
+            } = if streams {
                 let local_path = local_path.clone();
                 cx.background_spawn(async move { Stream::open(&local_path) })
                     .await
             } else {
-                None
+                StreamOpening {
+                    stream: None,
+                    needs_ffmpeg: false,
+                }
             };
             if let Some(player) = player {
                 cx.background_spawn({
                     let local_path = local_path.clone();
                     let stream = stream.as_ref().map(Stream::url);
-                    async move { player.write(&local_path, stream.as_deref()) }
+                    async move { player.write(&local_path, stream.as_deref(), needs_ffmpeg) }
                 })
                 .await
                 .log_err();
@@ -577,7 +723,7 @@ impl project::ProjectItem for PreviewedFile {
             return None;
         }
         let copies_local_file = kind != FileKind::Pdf && provider.0.reads_only_the_page_folder();
-        let streams = provider.0.streams_matroska() && is_matroska(&absolute_path);
+        let streams = provider.0.streams_media() && is_streamed(&absolute_path);
         let project = project.clone();
         let path = path.clone();
         let on_this_machine = path_on_this_machine(&project, &path, cx);
@@ -603,19 +749,25 @@ impl project::ProjectItem for PreviewedFile {
                         .await?
                 }
             };
-            let stream = if streams {
+            let StreamOpening {
+                stream,
+                needs_ffmpeg,
+            } = if streams {
                 let local_path = local_path.clone();
                 cx.background_spawn(async move { Stream::open(&local_path) })
                     .await
             } else {
-                None
+                StreamOpening {
+                    stream: None,
+                    needs_ffmpeg: false,
+                }
             };
             let player = cx.update(|cx| Player::new(kind, directory.path(), cx));
             if let Some(player) = player.clone() {
                 cx.background_spawn({
                     let local_path = local_path.clone();
                     let stream = stream.as_ref().map(Stream::url);
-                    async move { player.write(&local_path, stream.as_deref()) }
+                    async move { player.write(&local_path, stream.as_deref(), needs_ffmpeg) }
                 })
                 .await?;
             }
@@ -712,6 +864,7 @@ impl BrowserView {
         let message = match fragment {
             UNPLAYABLE => t!("Cheetah can't play the format of this file."),
             SILENT => t!("Cheetah can't play the sound of this file."),
+            NEEDS_FFMPEG => t!("Install FFmpeg to play this format in Cheetah."),
             _ => return None,
         };
         if !self.shows_file(cx) {
@@ -748,7 +901,7 @@ mod tests {
     #[test]
     fn test_streamed_files_are_served_while_open() {
         let file = crate::matroska::tests::write_file("V_VP9", &[], "A_OPUS");
-        let stream = Stream::open(file.path()).unwrap();
+        let stream = Stream::open(file.path()).stream.unwrap();
         let url = stream.url();
         assert!(url.starts_with("cheetah-media://"), "{url}");
         let (index, mime) = respond_to_media_request(&format!("{url}index")).unwrap();
@@ -763,7 +916,7 @@ mod tests {
         );
 
         let not_matroska = tempfile::NamedTempFile::new().unwrap();
-        assert!(Stream::open(not_matroska.path()).is_none());
+        assert!(Stream::open(not_matroska.path()).stream.is_none());
     }
 
     #[test]
@@ -777,7 +930,11 @@ mod tests {
         };
         player
             .clone()
-            .write(Path::new("/files/a.mkv"), Some("cheetah-media://token/"))
+            .write(
+                Path::new("/files/a.mkv"),
+                Some("cheetah-media://token/"),
+                false,
+            )
             .unwrap();
         let page = std::fs::read_to_string(&player.path).unwrap();
         assert!(
@@ -791,10 +948,16 @@ mod tests {
 
         player
             .clone()
-            .write(Path::new("/files/a.mp4"), None)
+            .write(Path::new("/files/a.mp4"), None, false)
             .unwrap();
         let page = std::fs::read_to_string(&player.path).unwrap();
         assert!(page.contains(r#"src="file:///files/a.mp4""#), "{page}");
+        player
+            .clone()
+            .write(Path::new("/files/a.avi"), None, true)
+            .unwrap();
+        let page = std::fs::read_to_string(&player.path).unwrap();
+        assert!(page.contains("#needs-ffmpeg"), "{page}");
         assert!(!page.contains("MediaSource"), "{page}");
         assert!(is_matroska(Path::new("a.MKV")) && !is_matroska(Path::new("a.mp4")));
     }

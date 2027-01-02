@@ -39,7 +39,7 @@ impl BrowserEngineProvider for WebKitProvider {
         true
     }
 
-    fn streams_matroska(&self) -> bool {
+    fn streams_media(&self) -> bool {
         true
     }
 

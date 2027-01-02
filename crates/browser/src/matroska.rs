@@ -259,6 +259,11 @@ impl Matroska {
         })
     }
 
+    /// Whether the file has sound that can't be streamed.
+    pub fn is_silent(&self) -> bool {
+        self.silent
+    }
+
     /// Answers the page's request for `path`: `index`, `init/<track>` or
     /// `segment/<track>/<number>`.
     pub fn respond(&self, path: &str) -> Result<(Vec<u8>, &'static str)> {
@@ -1649,7 +1654,7 @@ pub(crate) mod tests {
             element(CUES, &cue_points),
         ]
         .concat();
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = tempfile::Builder::new().suffix(".mkv").tempfile().unwrap();
         std::fs::write(
             file.path(),
             [header, element(SEGMENT, &segment_body)].concat(),
@@ -1776,7 +1781,7 @@ pub(crate) mod tests {
     fn test_files_that_cant_be_streamed() {
         let file = write_file("V_THEORA", &[], "A_OPUS");
         assert!(Matroska::open(file.path()).is_err());
-        let file = tempfile::NamedTempFile::new().unwrap();
+        let file = tempfile::Builder::new().suffix(".mkv").tempfile().unwrap();
         std::fs::write(file.path(), b"not a video").unwrap();
         assert!(Matroska::open(file.path()).is_err());
     }

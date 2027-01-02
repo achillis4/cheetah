@@ -23,6 +23,7 @@ mod previewed_file;
 mod remote_ports;
 mod site_permissions;
 mod tabs_picker;
+mod transcode;
 mod webview;
 
 pub use previewed_file::{MEDIA_SCHEME, respond_to_media_request};
@@ -703,8 +704,9 @@ pub trait BrowserEngineProvider {
         false
     }
     /// Whether the engine serves [`MEDIA_SCHEME`] with [`respond_to_media_request`], so that
-    /// Matroska and WebM files are played through Media Source Extensions.
-    fn streams_matroska(&self) -> bool {
+    /// Matroska and WebM files, and formats it can't play, are played through Media Source
+    /// Extensions.
+    fn streams_media(&self) -> bool {
         false
     }
     /// Whether a `file://` page may read only the files in its own folder, so that a file it
