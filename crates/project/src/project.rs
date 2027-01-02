@@ -1066,7 +1066,9 @@ pub enum PulledDiagnostics {
 }
 
 impl Project {
-    pub fn init(_client: &Arc<Client>, _cx: &mut App) {}
+    pub fn init(_client: &Arc<Client>, cx: &mut App) {
+        DapStore::add_locators(cx);
+    }
 
     pub fn local(
         client: Arc<Client>,

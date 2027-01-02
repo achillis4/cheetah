@@ -13378,6 +13378,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "test_explorer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "collections",
+ "dap",
+ "editor",
+ "gpui",
+ "i18n",
+ "language",
+ "project",
+ "quick-xml 0.38.3",
+ "serde_json",
+ "task",
+ "tempfile",
+ "ui",
+ "util",
+ "workspace",
+]
+
+[[package]]
 name = "text"
 version = "0.1.0"
 dependencies = [
@@ -17222,6 +17243,7 @@ dependencies = [
  "tasks_ui",
  "tempfile",
  "terminal_view",
+ "test_explorer",
  "theme",
  "theme_extension",
  "theme_selector",

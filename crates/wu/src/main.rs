@@ -629,6 +629,7 @@ fn main() {
         editor::init(cx);
         image_viewer::init(cx);
         hex_editor::init(cx);
+        test_explorer::init(cx);
         browser::init(cx);
         #[cfg(target_os = "macos")]
         browser_webkit::init(cx);

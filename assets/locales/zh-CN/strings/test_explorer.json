@@ -1,0 +1,18 @@
+{
+  "Debug This Test": "调试此测试",
+  "Find Tests Again": "重新查找测试",
+  "Finding tests…": "正在查找测试…",
+  "No Rust or Python tests were found.": "未找到 Rust 或 Python 测试。",
+  "No lcov report found. Make one, such as with `cargo llvm-cov --lcov --output-path lcov.info`.": "未找到 lcov 报告。请先生成，例如运行 `cargo llvm-cov --lcov --output-path lcov.info`。",
+  "Open a folder to see its tests.": "打开文件夹以查看其测试。",
+  "Rerun Failed Tests": "重新运行失败的测试",
+  "Run All Tests": "运行所有测试",
+  "Run These Tests": "运行这些测试",
+  "Run This Test": "运行此测试",
+  "Running {count} tests…": "正在运行 {count} 个测试…",
+  "Show or Hide Coverage": "显示或隐藏覆盖率",
+  "Tests": "测试",
+  "Tests can only be run in projects on this computer.": "只能在本机项目中运行测试。",
+  "{passed} passed, {failed} failed, {skipped} skipped in {seconds} s": "通过 {passed}，失败 {failed}，跳过 {skipped}，用时 {seconds} 秒",
+  "Trust this project to find and run its tests.": "信任此项目后才能查找和运行其测试。"
+}

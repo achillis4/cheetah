@@ -77,5 +77,6 @@
   "workspace": "工作区",
   "worktree_picker": "工作树选择器",
   "cheetah": "Cheetah",
-  "html": "HTML"
+  "html": "HTML",
+  "test_explorer": "测试资源管理器"
 }

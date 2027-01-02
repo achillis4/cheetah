@@ -154,6 +154,7 @@ members = [
     "crates/task",
     "crates/tasks_ui",
     "crates/terminal",
+    "crates/test_explorer",
     "crates/terminal_view",
     "crates/text",
     "crates/theme",
@@ -360,6 +361,7 @@ tabular_data_preview = { path = "crates/tabular_data_preview"}
 task = { path = "crates/task" }
 tasks_ui = { path = "crates/tasks_ui" }
 terminal = { path = "crates/terminal" }
+test_explorer = { path = "crates/test_explorer" }
 terminal_view = { path = "crates/terminal_view" }
 text = { path = "crates/text" }
 theme = { path = "crates/theme" }

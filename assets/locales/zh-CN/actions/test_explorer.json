@@ -1,0 +1,22 @@
+{
+  "test_explorer::ToggleFocus": {
+    "name": "切换焦点",
+    "description": "显示或隐藏测试面板。"
+  },
+  "test_explorer::RefreshTests": {
+    "name": "刷新测试",
+    "description": "重新列出项目的测试。"
+  },
+  "test_explorer::RunAllTests": {
+    "name": "运行所有测试",
+    "description": "运行列出的所有测试。"
+  },
+  "test_explorer::RerunFailedTests": {
+    "name": "重新运行失败的测试",
+    "description": "运行上次失败的测试。"
+  },
+  "test_explorer::ToggleCoverage": {
+    "name": "切换覆盖率",
+    "description": "读取 lcov 报告并标记覆盖的行，或移除标记。"
+  }
+}

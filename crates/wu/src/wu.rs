@@ -66,8 +66,8 @@ use search::search_panel::SearchPanel;
 use settings::{
     BaseKeymap, DEFAULT_KEYMAP_PATH, DefaultOpenBehavior, InvalidSettingsError, KeybindSource,
     KeymapFile, KeymapFileLoadResult, SPECIFIC_OVERRIDES_KEYMAP_PATH, Settings, SettingsFile,
-    SettingsStore, VIM_KEYMAP_PATH, initial_local_debug_tasks_content, initial_project_settings_content,
-    initial_tasks_content, update_settings_file,
+    SettingsStore, VIM_KEYMAP_PATH, initial_local_debug_tasks_content,
+    initial_project_settings_content, initial_tasks_content, update_settings_file,
 };
 #[cfg(debug_assertions)]
 use workspace::workspace_error::{ErrorAction, ErrorSeverity, WorkspaceError};
@@ -683,6 +683,8 @@ fn initialize_panels(window: &mut Window, cx: &mut Context<Workspace>) -> Task<a
                         });
                     }
                     workspace.add_panel(project_panel, window, cx);
+                    let test_panel = test_explorer::TestPanel::new(workspace, window, cx);
+                    workspace.add_panel(test_panel, window, cx);
                 })
                 .log_err();
         }
@@ -5589,6 +5591,7 @@ mod tests {
                 "terminal",
                 "terminal_panel",
                 "text_finder",
+                "test_explorer",
                 "theme",
                 "theme_selector",
                 "title_bar",
