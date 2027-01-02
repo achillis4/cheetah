@@ -3962,6 +3962,7 @@ dependencies = [
  "extension",
  "extension_host",
  "fs",
+ "futures 0.3.32",
  "fuzzy",
  "git",
  "gpui",

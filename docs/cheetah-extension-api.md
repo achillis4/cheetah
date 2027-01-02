@@ -17,6 +17,9 @@ script/cheetah-extension package ../my-extension  # writes dist/my-extension-0.1
 To try it, run "extensions: install dev extension" in Cheetah and choose the folder. To publish
 it, see [extension-registry.md](extension-registry.md).
 
+`README.md`, `CHANGELOG.md` and `icon.png` in the folder, if there are any, are packaged and
+shown on the extension's details page (click its name on the Extensions page).
+
 ## The manifest
 
 `extension.toml` has Zed's entries (`id`, `name`, `version`, `description`, `schema_version`,

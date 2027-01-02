@@ -124,6 +124,8 @@ window.addEventListener("message", (event) => {
 });
 SCRIPT
 
+    printf '# Changelog\n\n## 0.1.0\n\nThe first release.\n' > "$directory/CHANGELOG.md"
+
     printf 'target/\ndist/\nextension.wasm\n' > "$directory/.gitignore"
     printf '# %s\n\nDescribe the extension here.\n' "$id" > "$directory/README.md"
     echo "Made $directory. In Cheetah, run \"extensions: install dev extension\" and choose it."
@@ -175,9 +177,20 @@ publish() {
     package "$directory"
     local archive="$directory/dist/$id-$version.tar.gz"
     local url="https://github.com/$source/releases/download/v$version/$id-$version.tar.gz"
-    local entry
+    local entry assets
+    assets=("$archive")
     entry="$(python3 -I -c 'import json, sys; print(json.dumps(dict(zip(("id", "name", "version", "description", "url"), sys.argv[1:]))))' \
         "$id" "$name" "$version" "$description" "$url")"
+    # The details page shows these before the extension is installed.
+    local file field
+    for field in readme:README.md changelog:CHANGELOG.md icon:icon.png; do
+        file="${field#*:}"
+        field="${field%%:*}"
+        [ -f "$directory/$file" ] || continue
+        assets+=("$directory/$file")
+        entry="$(python3 -I -c 'import json, sys; entry = json.loads(sys.argv[1]); entry[sys.argv[2]] = sys.argv[3]; print(json.dumps(entry))' \
+            "$entry" "$field" "${url%/*}/$file")"
+    done
 
     if [ -n "$dry_run" ]; then
         echo "Would release v$version of $source with $archive"
@@ -185,7 +198,7 @@ publish() {
         return
     fi
 
-    gh release create "v$version" "$archive" --repo "$source" --title "$name $version" --notes "$description"
+    gh release create "v$version" "${assets[@]}" --repo "$source" --title "$name $version" --notes "$description"
 
     local work branch head
     work="$(mktemp -d)"

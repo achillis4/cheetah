@@ -24,6 +24,13 @@ pub struct RegistryEntry {
     pub description: String,
     /// The release's archive, absolute or relative to the index.
     pub url: String,
+    /// Addresses of what the details page shows before the extension is installed.
+    #[serde(default)]
+    pub readme: Option<String>,
+    #[serde(default)]
+    pub changelog: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 impl RegistryEntry {
@@ -49,11 +56,17 @@ fn parse_index(index_url: &Url, index: &[u8]) -> Result<Vec<RegistryEntry>> {
         .extensions
         .into_iter()
         .filter_map(|mut entry| {
-            let url = index_url.join(&entry.url).log_err()?;
-            // A page on the web must not have a file of this machine installed.
-            let allowed = url.scheme() == "https" || url.scheme() == index_url.scheme();
-            entry.url = url.to_string();
-            allowed.then_some(entry)
+            // A page on the web must not have a file of this machine read or installed.
+            let resolve = |address: &str| {
+                let url = index_url.join(address).log_err()?;
+                (url.scheme() == "https" || url.scheme() == index_url.scheme())
+                    .then(|| url.to_string())
+            };
+            entry.url = resolve(&entry.url)?;
+            entry.readme = entry.readme.as_deref().and_then(resolve);
+            entry.changelog = entry.changelog.as_deref().and_then(resolve);
+            entry.icon = entry.icon.as_deref().and_then(resolve);
+            Some(entry)
         })
         .collect())
 }
@@ -116,7 +129,8 @@ mod tests {
         let entries = parse_index(
             &url,
             br#"{"extensions": [
-                {"id": "a", "name": "A", "version": "1.2.0", "url": "releases/a.tar.gz"},
+                {"id": "a", "name": "A", "version": "1.2.0", "url": "releases/a.tar.gz",
+                 "readme": "a/README.md", "icon": "file:///etc/icon.png"},
                 {"id": "b", "name": "B", "version": "0.1.0", "url": "file:///etc/b.tar.gz"}
             ]}"#,
         )
@@ -126,6 +140,11 @@ mod tests {
             entries[0].url,
             "https://example.com/registry/releases/a.tar.gz"
         );
+        assert_eq!(
+            entries[0].readme.as_deref(),
+            Some("https://example.com/registry/a/README.md")
+        );
+        assert_eq!(entries[0].icon, None);
         assert!(entries[0].is_newer_than("1.1.9"));
         assert!(!entries[0].is_newer_than("1.2.0"));
         assert!(parse_index(&url, b"<html>").is_err());

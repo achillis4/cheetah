@@ -542,6 +542,11 @@ impl ExtensionStore {
         }
     }
 
+    /// The client extensions are fetched with.
+    pub fn http_client(&self) -> Arc<HttpClientWithUrl> {
+        self.http_client.clone()
+    }
+
     fn extensions_dir(&self) -> PathBuf {
         self.installed_dir.clone()
     }

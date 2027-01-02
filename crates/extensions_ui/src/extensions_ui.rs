@@ -1,4 +1,5 @@
 mod components;
+mod details;
 mod extension_suggest;
 mod extension_version_selector;
 mod install_from_url_modal;
@@ -525,72 +526,138 @@ impl ExtensionsPage {
         });
     }
 
+    /// Installed extensions that use Cheetah's API but that the registry doesn't list, such
+    /// as ones installed from a URL. Neither Zed's list nor the registry would show them.
+    fn unlisted_cheetah_extensions(&self, cx: &App) -> Vec<RegistryEntry> {
+        ExtensionStore::global(cx)
+            .read(cx)
+            .installed_extensions()
+            .iter()
+            .filter(|(id, extension)| {
+                let manifest = &extension.manifest;
+                !extension.dev
+                    && (!manifest.commands.is_empty()
+                        || !manifest.webview_panels.is_empty()
+                        || !manifest.custom_editors.is_empty()
+                        || !manifest.walkthroughs.is_empty())
+                    && !self.registry_entries.iter().any(|entry| entry.id == **id)
+            })
+            .map(|(id, extension)| RegistryEntry {
+                id: id.clone(),
+                name: extension.manifest.name.clone(),
+                version: extension.manifest.version.to_string(),
+                description: extension.manifest.description.clone().unwrap_or_default(),
+                url: String::new(),
+                readme: None,
+                changelog: None,
+                icon: None,
+            })
+            .collect()
+    }
+
     /// The registry's extensions that match what is searched for, above Zed's.
     fn render_registry(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.registry_entries.is_empty() && self.registry_error.is_none() {
+        let entries = self
+            .registry_entries
+            .iter()
+            .cloned()
+            .chain(self.unlisted_cheetah_extensions(cx))
+            .collect::<Vec<_>>();
+        if entries.is_empty() && self.registry_error.is_none() {
             return None;
         }
         let query = self.search_query(cx).unwrap_or_default().to_lowercase();
         let store = ExtensionStore::global(cx).read(cx);
-        let rows = self
-            .registry_entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| {
-                entry.name.to_lowercase().contains(&query) || entry.id.contains(&query)
-            })
-            .filter_map(|(index, entry)| {
-                let installed = store
-                    .installed_extensions()
-                    .get(&entry.id)
-                    .map(|installed| installed.manifest.version.clone());
-                let shown = match self.filter {
-                    ExtensionFilter::All => true,
-                    ExtensionFilter::Installed => installed.is_some(),
-                    ExtensionFilter::NotInstalled => installed.is_none(),
-                };
-                let (label, enabled) = match &installed {
-                    None => (t!("Install"), true),
-                    Some(version) if entry.is_newer_than(version) => (t!("Update"), true),
-                    Some(_) => (t!("Installed"), false),
-                };
-                let url = entry.url.clone();
-                let workspace = self.workspace.clone();
-                let button = Button::new(("registry-extension", index), label)
-                    .style(ButtonStyle::Outlined)
-                    .disabled(!enabled)
-                    .on_click(move |_, _, cx| {
-                        install_from_registry(url.clone(), workspace.clone(), cx)
-                    });
-                shown.then(|| {
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .justify_between()
-                        .child(
-                            v_flex()
-                                .min_w_0()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(Label::new(entry.name.clone()))
-                                        .child(
-                                            Label::new(format!("v{}", entry.version))
-                                                .size(LabelSize::Small)
-                                                .color(Color::Muted),
-                                        ),
-                                )
-                                .child(
-                                    Label::new(entry.description.clone())
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(button)
+        let rows =
+            entries
+                .into_iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    entry.name.to_lowercase().contains(&query) || entry.id.contains(&query)
                 })
-            })
-            .collect::<Vec<_>>();
+                .filter_map(|(index, entry)| {
+                    let installed = store
+                        .installed_extensions()
+                        .get(&entry.id)
+                        .map(|installed| installed.manifest.version.clone());
+                    let shown = match self.filter {
+                        ExtensionFilter::All => true,
+                        ExtensionFilter::Installed => installed.is_some(),
+                        ExtensionFilter::NotInstalled => installed.is_none(),
+                    };
+                    let install = match &installed {
+                        None => Some(t!("Install")),
+                        Some(version) if entry.is_newer_than(version) => Some(t!("Update")),
+                        Some(_) => None,
+                    };
+                    let install = install.map(|label| {
+                        let url = entry.url.clone();
+                        let workspace = self.workspace.clone();
+                        Button::new(("registry-extension", index), label)
+                            .style(ButtonStyle::Outlined)
+                            .on_click(move |_, _, cx| {
+                                install_from_registry(url.clone(), workspace.clone(), cx)
+                            })
+                    });
+                    let uninstall = installed.is_some().then(|| {
+                        let id = entry.id.clone();
+                        Button::new(("uninstall-registry-extension", index), t!("Uninstall"))
+                            .style(ButtonStyle::Outlined)
+                            .on_click(move |_, _, cx| {
+                                ExtensionStore::global(cx).update(cx, |store, cx| {
+                                    store
+                                        .uninstall_extension(id.clone(), cx)
+                                        .detach_and_log_err(cx)
+                                });
+                            })
+                    });
+                    let about = details::About {
+                        id: entry.id.clone(),
+                        name: entry.name.clone().into(),
+                        version: entry.version.clone().into(),
+                        description: entry.description.clone().into(),
+                        readme: entry.readme.clone(),
+                        changelog: entry.changelog.clone(),
+                        icon: entry.icon.clone(),
+                        ..Default::default()
+                    };
+                    shown.then(|| {
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                Button::new(
+                                                    ("registry-details", index),
+                                                    entry.name.clone(),
+                                                )
+                                                .on_click(move |_, window, cx| {
+                                                    details::open(about.clone(), window, cx)
+                                                }),
+                                            )
+                                            .child(
+                                                Label::new(format!("v{}", entry.version))
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted),
+                                            ),
+                                    )
+                                    .child(
+                                        Label::new(entry.description.clone())
+                                            .size(LabelSize::Small)
+                                            .color(Color::Muted)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(h_flex().gap_1().children(install).children(uninstall))
+                    })
+                })
+                .collect::<Vec<_>>();
         Some(
             v_flex()
                 .id("extension-registry")

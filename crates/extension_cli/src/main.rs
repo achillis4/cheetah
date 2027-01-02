@@ -346,6 +346,16 @@ async fn copy_extension_resources(
         .await?;
     }
 
+    // What the extension's details page shows.
+    for name in ["README.md", "CHANGELOG.md", "icon.png"] {
+        let source = extension_path.join(name);
+        if fs.is_file(&source).await {
+            fs.copy_file(&source, &output_dir.join(name), CopyOptions::default())
+                .await
+                .with_context(|| format!("failed to copy {name}"))?;
+        }
+    }
+
     // Pages for Cheetah's web views, served from the installed extension's `webview` folder.
     let webview_dir = extension_path.join("webview");
     if fs.is_dir(&webview_dir).await {

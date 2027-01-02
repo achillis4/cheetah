@@ -75,5 +75,8 @@
   "v{version} (dev)": "v{version}（开发版）",
   "v{version} is not compatible with this version of Cheetah.": "v{version} 与此版本的 Cheetah 不兼容。",
   "Cheetah Extensions": "Cheetah 扩展",
-  "Update": "更新"
+  "Update": "更新",
+  "README": "README",
+  "Changelog": "更新日志",
+  "This extension has no README or changelog here.": "此处没有该扩展的 README 或更新日志。"
 }

@@ -7,6 +7,8 @@ use gpui::{Anchor, ElementId, Entity, Point, SharedString, prelude::*};
 use i18n::{n, t};
 use num_format::{Locale, ToFormattedString};
 use release_channel::ReleaseChannel;
+
+use crate::details;
 use ui::{Chip, ContextMenu, PopoverMenu, Tooltip, prelude::*};
 
 type ContextMenuBuilder = Box<
@@ -562,6 +564,16 @@ impl RenderOnce for ExtensionCard {
         let is_dev = source.is_dev();
         let is_overridden = source.is_overridden();
         let repository_button_id = SharedString::from(format!("repository-{id}"));
+        let about_element_id = SharedString::from(format!("about-{id}"));
+        let about = details::About {
+            id: id.clone(),
+            name: name.clone(),
+            version: version.as_ref().to_string().into(),
+            description: description.clone().unwrap_or_default(),
+            authors: authors.clone(),
+            repository: repository_url.clone(),
+            ..Default::default()
+        };
         let context_menu_button_id = SharedString::from(format!("more-{id}"));
         let context_menu_extension_id = id;
         let context_menu_authors = authors.clone();
@@ -588,7 +600,15 @@ impl RenderOnce for ExtensionCard {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .gap_2()
-                                .child(Headline::new(name).size(HeadlineSize::Small))
+                                .child(
+                                    div()
+                                        .id(about_element_id)
+                                        .cursor_pointer()
+                                        .child(Headline::new(name).size(HeadlineSize::Small))
+                                        .on_click(move |_, window, cx| {
+                                            details::open(about.clone(), window, cx)
+                                        }),
+                                )
                                 .child(
                                     Headline::new(if is_dev {
                                         t!("v{version} (dev)", version = version).to_string()
