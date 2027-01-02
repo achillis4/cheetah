@@ -133,6 +133,36 @@ fn quoted_rows<'a>(lines: impl Iterator<Item = &'a str>, separator: char) -> Vec
     rows
 }
 
+/// The rows whose number of fields differs from the header's, with that number. A record that
+/// continues over several rows is counted once, at the row it starts on. Empty rows are left.
+fn uneven_rows<'a>(lines: impl Iterator<Item = &'a str>, separator: char) -> Vec<(u32, usize)> {
+    let mut expected = None;
+    let mut uneven = Vec::new();
+    let mut quoted = None;
+    let mut record_row = 0;
+    for (row, line) in lines.enumerate() {
+        if quoted.is_none() {
+            if line.trim_end_matches('\r').is_empty() {
+                continue;
+            }
+            record_row = row as u32;
+        }
+        let (fields, left_open) = split_line(line, separator, quoted);
+        quoted = left_open;
+        if quoted.is_some() {
+            continue;
+        }
+        let Some((last_column, _)) = fields.last() else {
+            continue;
+        };
+        let count = last_column + 1;
+        if *expected.get_or_insert(count) != count {
+            uneven.push((record_row, count));
+        }
+    }
+    uneven
+}
+
 fn column_style(color: usize, cx: &App) -> HighlightStyle {
     let theme = cx.theme();
     let name = match color {
@@ -374,6 +404,12 @@ mod tests {
         let (rest, open) = split_line(r#"c",d"#, ',', Some(1));
         assert_eq!(rest, [(1, 0..2), (2, 3..4)]);
         assert_eq!(open, None);
+    }
+
+    #[test]
+    fn test_rows_with_another_number_of_fields() {
+        let text = "a,b\n1,2\n\n3\n4,\"x\ny\",z\n5,6\n";
+        assert_eq!(uneven_rows(text.split('\n'), ','), [(3, 1), (4, 3)]);
     }
 
     #[test]
