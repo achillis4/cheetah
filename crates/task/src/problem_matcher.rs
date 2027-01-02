@@ -5,6 +5,7 @@ use collections::HashSet;
 use fancy_regex::{Captures, Regex};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
+use util::ResultExt as _;
 
 /// Finds errors and warnings in a task's output, so that they show in the Problems list.
 /// Either the name of a built-in matcher, such as `$rustc`, `$gcc`, `$tsc`, `$eslint-stylish` or `$go`,
@@ -106,6 +107,13 @@ pub struct BackgroundTemplate {
         skip_serializing_if = "Option::is_none"
     )]
     pub begins_pattern: Option<BackgroundPattern>,
+    /// Matches the line that ends a check. A background task is ready once it shows up.
+    #[serde(
+        default,
+        alias = "endsPattern",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ends_pattern: Option<BackgroundPattern>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -197,6 +205,7 @@ pub struct ProblemMatcher {
     severity: ProblemSeverity,
     patterns: Vec<(Regex, ProblemPattern)>,
     begins: Option<Regex>,
+    ends: Option<Regex>,
 }
 
 /// The parts of a problem found so far, in one or more lines.
@@ -292,6 +301,7 @@ impl ProblemMatcher {
                 severity: ProblemSeverity::Error,
                 patterns: Vec::new(),
                 begins: None,
+                ends: None,
             },
         };
         match &custom.pattern {
@@ -326,8 +336,17 @@ impl ProblemMatcher {
                 .as_ref()
                 .map(|pattern| compile(pattern.regexp()))
                 .transpose()?;
+            matcher.ends = background
+                .ends_pattern
+                .as_ref()
+                .map(|pattern| compile(pattern.regexp()))
+                .transpose()?;
         }
         Ok(matcher)
+    }
+
+    pub fn ends_pattern(&self) -> Option<&Regex> {
+        self.ends.as_ref()
     }
 
     /// The problems in the output so far, without repetitions.
@@ -531,6 +550,10 @@ fn built_in_matchers() -> Vec<(&'static str, ProblemMatcher)> {
                     severity: ProblemSeverity::Error,
                     patterns,
                     begins,
+                    // What `tsc --watch` prints after each check.
+                    ends: (name == "tsc-watch")
+                        .then(|| compile(r"Watching for file changes\.").log_err())
+                        .flatten(),
                 },
             )),
             (Err(error), _) | (_, Err(error)) => {

@@ -4,7 +4,7 @@ use serde::Deserialize;
 use util::ResultExt;
 
 use crate::{
-    EnvVariableReplacer, TaskTemplate, TaskTemplates, VariableName,
+    DependsOrder, EnvVariableReplacer, TaskTemplate, TaskTemplates, VariableName,
     problem_matcher::deserialize_problem_matchers,
 };
 
@@ -94,31 +94,27 @@ impl VsCodeTaskDefinition {
         self,
         replacer: &EnvVariableReplacer,
     ) -> anyhow::Result<Option<TaskTemplate>> {
-        if self.other_attributes.contains_key("dependsOn") {
-            log::warn!(
-                "Skipping deserializing of a task `{}` with the unsupported `dependsOn` key",
-                self.label
-            );
-            return Ok(None);
-        }
-        // `type` might not be set in e.g. tasks that use `dependsOn`; we still want to deserialize the whole object though (hence command is an Option),
-        // as that way we can provide more specific description of why deserialization failed.
-        // E.g. if the command is missing due to `dependsOn` presence, we can check other_attributes first before doing this (and provide nice error message)
-        // catch-all if on value.command presence.
-        let Some(command) = self.command else {
-            bail!("Missing `type` field in task");
+        let depends_on = match self.other_attributes.get("dependsOn") {
+            Some(serde_json_lenient::Value::String(label)) => vec![label.clone()],
+            Some(serde_json_lenient::Value::Array(labels)) => labels
+                .iter()
+                .filter_map(|label| label.as_str().map(str::to_owned))
+                .collect(),
+            _ => Vec::new(),
         };
-
-        let (command, args, cwd) = match command {
-            Command::Npm { script, path } => (
+        let (command, args, cwd) = match self.command {
+            Some(Command::Npm { script, path }) => (
                 "npm".to_owned(),
                 vec!["run".to_string(), script],
                 path.map(|path| {
                     format!("{}/{}", VariableName::WorktreeRoot.template_value(), path)
                 }),
             ),
-            Command::Shell { command, args } => (command, args, None),
-            Command::Gulp { task } => ("gulp".to_owned(), vec![task], None),
+            Some(Command::Shell { command, args }) => (command, args, None),
+            Some(Command::Gulp { task }) => ("gulp".to_owned(), vec![task], None),
+            // A task that only runs other tasks.
+            None if !depends_on.is_empty() => (String::new(), Vec::new(), None),
+            None => bail!("Missing `type` field in task"),
         };
         // Per VSC docs, only `command`, `args` and `options` support variable substitution.
         let command = replacer.replace(&command);
@@ -128,6 +124,20 @@ impl VsCodeTaskDefinition {
             command,
             args,
             cwd: cwd.map(|cwd| replacer.replace(&cwd)),
+            depends_on,
+            depends_order: match self
+                .other_attributes
+                .get("dependsOrder")
+                .and_then(|order| order.as_str())
+            {
+                Some("sequence") => DependsOrder::Sequence,
+                _ => DependsOrder::Parallel,
+            },
+            is_background: self
+                .other_attributes
+                .get("isBackground")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false),
             ..TaskTemplate::default()
         };
         if let Some(options) = self.options {
@@ -422,6 +432,12 @@ mod tests {
                 ],
                 ..Default::default()
             },
+            TaskTemplate {
+                label: "Ignored task without type".to_string(),
+                problem_matcher: vec![ProblemMatcherTemplate::Named("$rustc".to_string())],
+                depends_on: vec!["Without args".to_string(), "With args".to_string()],
+                ..Default::default()
+            },
         ];
         let tasks: TaskTemplates = vscode_definitions.try_into().unwrap();
         assert_eq!(tasks.0, expected);
@@ -516,6 +532,7 @@ mod tests {
                 args: vec!["run".to_string(), "watch".to_string()],
                 cwd: Some("$ZED_WORKTREE_ROOT/editors/code/".to_string()),
                 problem_matcher: in_extension("$tsc-watch"),
+                is_background: true,
                 ..Default::default()
             },
             TaskTemplate {
@@ -544,6 +561,21 @@ mod tests {
                 args: vec!["run".to_string(), "pretest".to_string()],
                 cwd: Some("$ZED_WORKTREE_ROOT/editors/code/".to_string()),
                 problem_matcher: in_extension("$tsc"),
+                ..Default::default()
+            },
+            TaskTemplate {
+                label: "Build Server and Extension".to_string(),
+                problem_matcher: vec![ProblemMatcherTemplate::Named("$rustc".to_string())],
+                depends_on: vec!["Build Server".to_string(), "Build Extension".to_string()],
+                ..Default::default()
+            },
+            TaskTemplate {
+                label: "Build Server (Release) and Extension".to_string(),
+                problem_matcher: vec![ProblemMatcherTemplate::Named("$rustc".to_string())],
+                depends_on: vec![
+                    "Build Server (Release)".to_string(),
+                    "Build Extension".to_string(),
+                ],
                 ..Default::default()
             },
         ];
@@ -608,5 +640,25 @@ mod tests {
             "shell"
         );
         assert_eq!(generate_label(&None), "Untitled Task");
+    }
+
+    #[test]
+    fn test_dependencies_and_background_tasks_are_read() {
+        let file: VsCodeTaskFile = serde_json_lenient::from_str(
+            r#"{ "version": "2.0.0", "tasks": [
+                { "label": "server", "type": "shell", "command": "serve", "isBackground": true },
+                { "label": "all", "dependsOn": ["server"], "dependsOrder": "sequence" },
+                { "label": "one", "type": "shell", "command": "true", "dependsOn": "server" }
+            ] }"#,
+        )
+        .unwrap();
+        let TaskTemplates(tasks) = file.try_into().unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert!(tasks[0].is_background);
+        assert_eq!(tasks[1].command, "");
+        assert_eq!(tasks[1].depends_on, ["server"]);
+        assert_eq!(tasks[1].depends_order, crate::DependsOrder::Sequence);
+        assert_eq!(tasks[2].depends_on, ["server"]);
+        assert_eq!(tasks[2].depends_order, crate::DependsOrder::Parallel);
     }
 }

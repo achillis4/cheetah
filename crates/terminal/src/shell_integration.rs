@@ -201,7 +201,6 @@ mod tests {
     use gpui::{
         AppContext as _, Entity, TestAppContext, VisualTestContext, bounds, point, px, size,
     };
-    use std::time::Duration;
     use util::paths::PathStyle;
 
     fn terminal<'a>(

@@ -1159,6 +1159,20 @@ impl RunningState {
                         (task, None)
                     }
                 };
+                // A task that depends on others or keeps running is run as a task is, and
+                // the debuggee starts once it is ready.
+                if !task_template.depends_on.is_empty() || task_template.is_background {
+                    Workspace::run_task_and_dependencies(
+                        weak_workspace.clone(),
+                        task_template.clone(),
+                        task::TaskContext::clone(&task_context),
+                        worktree_id,
+                        vec![task_template.label.clone()],
+                        cx.clone(),
+                    )
+                    .await?;
+                    None
+                } else {
                 let Some(mut task) = task_template.resolve_task("debug-build-task", &task_context) else {
                     anyhow::bail!(t!("Could not resolve task variables within a debug scenario"));
                 };
@@ -1251,6 +1265,7 @@ impl RunningState {
                     anyhow::bail!(t!("Build failed"));
                 }
                 Some((task.resolved.clone(), locator_name, extra_config))
+                }
             } else {
                 None
             };
@@ -1385,6 +1400,7 @@ impl RunningState {
             show_rerun: false,
             save: task::SaveStrategy::default(),
             problem_matchers: Vec::new(),
+            is_background: false,
         };
 
         let workspace = self.workspace.clone();

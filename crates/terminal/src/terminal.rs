@@ -29,10 +29,10 @@ use collections::{HashMap, VecDeque};
 use futures::StreamExt;
 use pty_info::{ProcessIdGetter, PtyProcessInfo};
 use serde::{Deserialize, Serialize};
+use settings::Settings;
 use shell_integration::{
     CommandResults, FinishedCommand, NearbyCommand, Prompt, TitleMeaning, arguments_to_show,
 };
-use settings::Settings;
 use task::{HideStrategy, Shell, ShellKind, SpawnInTerminal};
 use terminal_settings::{AlternateScroll, CursorShape as SettingsCursorShape, TerminalSettings};
 use theme::{ActiveTheme, Theme};
@@ -68,10 +68,10 @@ use gpui::{
 use crate::alacritty::current_child_signal_mask;
 use crate::alacritty::{
     AlacrittyCell, AlacrittyGridIterator, AlacrittyHyperlink, AlacrittySearch, AlacrittyTerm,
-    AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, PtySender, RegexSearches,
+    AlacrittyTermConfig, AlacrittyTermLock, HyperlinkMatch, PtySender, RegexSearches, all_prompts,
     append_text_to_term, apply_config, clear_saved_screen, content_text, display_offset,
     display_only_term_config, find_from_terminal_point, full_content_range, last_non_empty_lines,
-    all_prompts, make_content, new_term, open_pty, pty_options, pty_term_config, resize, screen_lines,
+    make_content, new_term, open_pty, pty_options, pty_term_config, resize, screen_lines,
     scroll_display, scroll_to_point, search_matches, selection_text, set_default_cursor_style,
     set_selection as set_term_selection, shrink_to_used, spawn_event_loop,
     toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
@@ -3190,8 +3190,21 @@ impl Terminal {
             return None;
         }
         const SHELLS: &[&str] = &[
-            "sh", "bash", "zsh", "fish", "nu", "csh", "tcsh", "ksh", "dash", "rc", "xonsh",
-            "elvish", "pwsh", "powershell", "cmd",
+            "sh",
+            "bash",
+            "zsh",
+            "fish",
+            "nu",
+            "csh",
+            "tcsh",
+            "ksh",
+            "dash",
+            "rc",
+            "xonsh",
+            "elvish",
+            "pwsh",
+            "powershell",
+            "cmd",
         ];
         // A nested interactive shell is idle; a shell given a script or command is a job.
         let runs_script = process
@@ -3207,6 +3220,60 @@ impl Terminal {
 
     pub fn task(&self) -> Option<&TaskState> {
         self.task.as_ref()
+    }
+
+    /// Waits until a background task is ready: until one of the `ends_pattern`s of its problem
+    /// matchers shows up, or until its first output if it has none. Returns a successful status
+    /// then, and the task's own status if it finishes first.
+    pub fn wait_for_ready_task(&self, cx: &mut Context<Self>) -> Task<Option<ExitStatus>> {
+        let Some(task) = self.task() else {
+            return Task::ready(None);
+        };
+        let patterns = task
+            .spawned_task
+            .problem_matchers
+            .iter()
+            .filter_map(|template| task::ProblemMatcher::new(template).log_err())
+            .filter_map(|matcher| matcher.ends_pattern().cloned())
+            .collect::<Vec<_>>();
+        // The line with the command, which is printed before the task has said anything.
+        let command_line = task.spawned_task.command_label.clone();
+        cx.spawn(async move |terminal, cx| {
+            loop {
+                let (running, ready) = terminal
+                    .read_with(cx, |terminal, _| {
+                        let running = terminal
+                            .task()
+                            .is_some_and(|task| task.status == TaskStatus::Running);
+                        let content = terminal.get_content();
+                        let ready = content.lines().any(|line| {
+                            let line = line.trim_end();
+                            if line.is_empty() || line.contains(&command_line) {
+                                false
+                            } else {
+                                patterns.is_empty()
+                                    || patterns
+                                        .iter()
+                                        .any(|pattern| pattern.is_match(line).unwrap_or(false))
+                            }
+                        });
+                        (running, ready)
+                    })
+                    .ok()?;
+                if !running {
+                    return terminal
+                        .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+                        .ok()?
+                        .await;
+                }
+                if ready {
+                    return Some(ExitStatus::default());
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+        })
     }
 
     pub fn wait_for_completed_task(&self, cx: &App) -> Task<Option<ExitStatus>> {

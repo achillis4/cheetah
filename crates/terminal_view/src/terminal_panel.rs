@@ -654,6 +654,18 @@ impl TerminalPanel {
         }
 
         let mut terminals_for_task = self.terminals_for_task(&task.full_label, cx);
+        // A background task that is still running is not started a second time.
+        if task.is_background
+            && let Some((_, _, terminal_view)) = terminals_for_task.iter().find(|(_, _, view)| {
+                view.read(cx)
+                    .terminal()
+                    .read(cx)
+                    .task()
+                    .is_some_and(|task| task.status == terminal::TaskStatus::Running)
+            })
+        {
+            return Task::ready(Ok(terminal_view.read(cx).terminal().downgrade()));
+        }
         let Some(existing) = terminals_for_task.pop() else {
             return self.spawn_in_new_terminal(task, window, cx);
         };
@@ -1811,6 +1823,7 @@ impl workspace::TerminalProvider for TerminalProvider {
         cx: &mut App,
     ) -> Task<Option<Result<ExitStatus>>> {
         let terminal_panel = self.0.clone();
+        let is_background = task.is_background;
         window.spawn(cx, async move |cx| {
             let terminal = terminal_panel
                 .update_in(cx, |terminal_panel, window, cx| {
@@ -1820,10 +1833,12 @@ impl workspace::TerminalProvider for TerminalProvider {
                 .await;
             match terminal {
                 Ok(terminal) => {
-                    let exit_status = terminal
-                        .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
-                        .ok()?
-                        .await?;
+                    let status = if is_background {
+                        terminal.update(cx, |terminal, cx| terminal.wait_for_ready_task(cx))
+                    } else {
+                        terminal.read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+                    };
+                    let exit_status = status.ok()?.await?;
                     Some(Ok(exit_status))
                 }
                 Err(e) => Some(Err(e)),

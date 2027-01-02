@@ -137,5 +137,9 @@
   "pane|Zoom Out": "还原窗格",
   "untitled": "未命名",
   "{path} contains unsaved edits. Do you want to save it?": "{path} 包含未保存的编辑。是否保存？",
-  "{path} is inside a WSL filesystem, some features may not work unless you open it with WSL remote": "{path} 位于 WSL 文件系统中，除非通过 WSL 远程打开，否则某些功能可能无法使用"
+  "{path} is inside a WSL filesystem, some features may not work unless you open it with WSL remote": "{path} 位于 WSL 文件系统中，除非通过 WSL 远程打开，否则某些功能可能无法使用",
+  "The task “{label}” depends on itself": "任务“{label}”依赖于自身",
+  "Couldn't find the task “{label}”": "找不到任务“{label}”",
+  "The task “{label}” failed": "任务“{label}”失败",
+  "Couldn't resolve the variables of the task “{label}”": "无法解析任务“{label}”的变量"
 }

@@ -25,8 +25,8 @@ pub use debug_format::{
 };
 pub use problem_matcher::{Problem, ProblemMatcher, ProblemMatcherTemplate, ProblemSeverity};
 pub use task_template::{
-    DebugArgsRequest, HideStrategy, RevealStrategy, SaveStrategy, TaskHook, TaskTemplate,
-    TaskTemplates, substitute_variables_in_map, substitute_variables_in_str,
+    DebugArgsRequest, DependsOrder, HideStrategy, RevealStrategy, SaveStrategy, TaskHook,
+    TaskTemplate, TaskTemplates, substitute_variables_in_map, substitute_variables_in_str,
 };
 pub use util::shell::{Shell, ShellKind};
 pub use util::shell_builder::ShellBuilder;
@@ -81,6 +81,8 @@ pub struct SpawnInTerminal {
     pub save: SaveStrategy,
     /// How to find errors and warnings in the output.
     pub problem_matchers: Vec<ProblemMatcherTemplate>,
+    /// Whether the task keeps running, so that it counts as done once it is ready.
+    pub is_background: bool,
 }
 
 impl SpawnInTerminal {
@@ -124,6 +126,8 @@ pub struct ResolvedTask {
     pub id: TaskId,
     /// A template the task got resolved from.
     original_task: TaskTemplate,
+    /// The context the task was resolved in, for resolving the tasks it depends on.
+    context: TaskContext,
     /// Full, unshortened label of the task after all resolutions are made.
     pub resolved_label: String,
     /// Variables that were substituted during the task template resolution.
@@ -134,6 +138,10 @@ pub struct ResolvedTask {
 }
 
 impl ResolvedTask {
+    pub fn context(&self) -> &TaskContext {
+        &self.context
+    }
+
     /// A task template before the resolution.
     pub fn original_task(&self) -> &TaskTemplate {
         &self.original_task

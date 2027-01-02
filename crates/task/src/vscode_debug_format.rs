@@ -3,10 +3,10 @@ use serde::Deserialize;
 use util::ResultExt as _;
 
 use crate::{
-    DebugScenario, DebugTaskFile, EnvVariableReplacer, TcpArgumentsTemplate, VariableName,
+    BuildTaskDefinition, DebugScenario, DebugTaskFile, EnvVariableReplacer, TcpArgumentsTemplate,
+    VariableName,
 };
 
-// TODO support preLaunchTask linkage with other tasks
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct VsCodeDebugTaskDefinition {
@@ -31,9 +31,13 @@ impl VsCodeDebugTaskDefinition {
                 config.insert("port".to_owned(), port.into());
             }
         }
+        let build = config
+            .get("preLaunchTask")
+            .and_then(|label| label.as_str())
+            .map(|label| BuildTaskDefinition::ByName(label.to_owned().into()));
         let definition = DebugScenario {
             label: label.into(),
-            build: None,
+            build,
             adapter: adapter.into(),
             tcp_connection: self.port.map(|port| TcpArgumentsTemplate {
                 port: Some(port),
@@ -189,6 +193,21 @@ mod tests {
                 tcp_connection: None,
                 build: None
             }])
+        );
+    }
+
+    #[test]
+    fn test_pre_launch_task_becomes_the_build_task() {
+        let file: VsCodeDebugTaskFile = serde_json_lenient::from_str(
+            r#"{ "configurations": [
+                { "name": "app", "type": "node", "request": "launch", "preLaunchTask": "server" }
+            ] }"#,
+        )
+        .unwrap();
+        let DebugTaskFile(scenarios) = file.try_into().unwrap();
+        assert_eq!(
+            scenarios[0].build,
+            Some(crate::BuildTaskDefinition::ByName("server".into()))
         );
     }
 }

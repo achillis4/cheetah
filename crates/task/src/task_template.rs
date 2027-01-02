@@ -26,7 +26,8 @@ use crate::{
 pub struct TaskTemplate {
     /// Human readable name of the task to display in the UI.
     pub label: String,
-    /// Executable command to spawn.
+    /// Executable command to spawn. May be left out by a task that only runs `depends_on`.
+    #[serde(default)]
     pub command: String,
     /// Arguments to the command.
     #[serde(default)]
@@ -90,6 +91,32 @@ pub struct TaskTemplate {
     )]
     #[schemars(with = "OneOrMany")]
     pub problem_matcher: Vec<ProblemMatcherTemplate>,
+    /// Labels of the tasks to run before this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    /// Whether the tasks of `depends_on` run at the same time or one after another.
+    #[serde(default, skip_serializing_if = "DependsOrder::is_parallel")]
+    pub depends_order: DependsOrder,
+    /// Whether the task keeps running, as a development server or a watcher does. Tasks and
+    /// debug sessions that depend on it start once the `background.ends_pattern` of its problem
+    /// matcher shows up in the output, or at the first output if there is no such pattern.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_background: bool,
+}
+
+/// How the tasks of `depends_on` are run.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DependsOrder {
+    #[default]
+    Parallel,
+    Sequence,
+}
+
+impl DependsOrder {
+    pub fn is_parallel(&self) -> bool {
+        *self == Self::Parallel
+    }
 }
 
 #[derive(Deserialize, Eq, PartialEq, Clone, Debug)]
@@ -172,7 +199,9 @@ impl TaskTemplate {
     /// Every [`ResolvedTask`] gets a [`TaskId`], based on the `id_base` (to avoid collision with various task sources),
     /// and hashes of its template and [`TaskContext`], see [`ResolvedTask`] fields' documentation for more details.
     pub fn resolve_task(&self, id_base: &str, cx: &TaskContext) -> Option<ResolvedTask> {
-        if self.label.trim().is_empty() || self.command.trim().is_empty() {
+        if self.label.trim().is_empty()
+            || (self.command.trim().is_empty() && self.depends_on.is_empty())
+        {
             return None;
         }
 
@@ -299,6 +328,7 @@ impl TaskTemplate {
             id: id.clone(),
             substituted_variables,
             original_task: self.clone(),
+            context: cx.clone(),
             resolved_label: full_label.clone(),
             resolved: SpawnInTerminal {
                 id,
@@ -327,6 +357,7 @@ impl TaskTemplate {
                 show_rerun: true,
                 save: self.save,
                 problem_matchers,
+                is_background: self.is_background,
             },
         })
     }

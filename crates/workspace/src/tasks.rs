@@ -1,18 +1,19 @@
 use std::process::ExitStatus;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use collections::HashSet;
+use futures::{FutureExt as _, future::LocalBoxFuture};
 use gpui::{AppContext, AsyncWindowContext, Context, Entity, Task, TaskExt, WeakEntity};
 use i18n::t;
 use language::Buffer;
 use project::{TaskSourceKind, WorktreeId};
 use remote::ConnectionState;
 use task::{
-    DebugScenario, ResolvedTask, SaveStrategy, SharedTaskContext, SpawnInTerminal, TaskContext,
-    TaskHook, TaskTemplate, TaskVariables, VariableName,
+    DebugScenario, DependsOrder, ResolvedTask, SaveStrategy, SharedTaskContext, SpawnInTerminal,
+    TaskContext, TaskHook, TaskTemplate, TaskVariables, VariableName,
 };
 use ui::Window;
-use util::TryFutureExt;
+use util::{ResultExt as _, TryFutureExt};
 
 use crate::{SaveIntent, Toast, Workspace, notifications::NotificationId};
 
@@ -109,6 +110,12 @@ impl Workspace {
         cx: &mut Context<Workspace>,
     ) {
         let spawn_in_terminal = resolved_task.resolved.clone();
+        let template = resolved_task.original_task().clone();
+        let task_context = resolved_task.context().clone();
+        let worktree_id = match &task_source_kind {
+            TaskSourceKind::Worktree { id, .. } => Some(*id),
+            _ => None,
+        };
         if !omit_history {
             if let Some(debugger_provider) = self.debugger_provider.as_ref() {
                 debugger_provider.task_scheduled(cx);
@@ -127,6 +134,34 @@ impl Workspace {
 
         if self.terminal_provider.is_some() {
             let task = cx.spawn_in(window, async move |workspace, cx| {
+                if !template.depends_on.is_empty() {
+                    let dependencies = Self::run_task_dependencies(
+                        workspace.clone(),
+                        template.clone(),
+                        task_context,
+                        worktree_id,
+                        vec![template.label.clone()],
+                        cx.clone(),
+                    )
+                    .await;
+                    // A task without a command only groups the tasks it depends on.
+                    let only_dependencies = template.command.trim().is_empty();
+                    let result = match dependencies {
+                        Ok(()) if only_dependencies => Some(ScheduledTaskResult::Success),
+                        Ok(()) => None,
+                        Err(error) => {
+                            Self::show_task_error(&workspace, &error, cx);
+                            Some(ScheduledTaskResult::SpawnFailed)
+                        }
+                    };
+                    if let Some(result) = result {
+                        if let Some(on_complete) = on_complete {
+                            on_complete(result, cx);
+                        }
+                        return;
+                    }
+                }
+
                 Self::save_for_task(&workspace, spawn_in_terminal.save, cx).await;
 
                 let spawn_task = workspace.update_in(cx, |workspace, window, cx| {
@@ -151,11 +186,7 @@ impl Workspace {
                         }
                         Some(Err(e)) => {
                             log::error!("Task spawn failed: {e:#}");
-                            _ = workspace.update(cx, |w, cx| {
-                                let id = NotificationId::unique::<ResolvedTask>();
-                                let message = t!("Task spawn failed: {error}", error = e);
-                                w.show_toast(Toast::new(id, message.to_string()), cx);
-                            });
+                            Self::show_task_error(&workspace, &e, cx);
                             ScheduledTaskResult::SpawnFailed
                         }
                         None => {
@@ -172,6 +203,124 @@ impl Workspace {
             });
             self.scheduled_tasks.push(task);
         }
+    }
+
+    fn show_task_error(
+        workspace: &WeakEntity<Self>,
+        error: &anyhow::Error,
+        cx: &mut AsyncWindowContext,
+    ) {
+        workspace
+            .update(cx, |workspace, cx| {
+                let id = NotificationId::unique::<ResolvedTask>();
+                let message = t!("Task spawn failed: {error}", error = format!("{error:#}"));
+                workspace.show_toast(Toast::new(id, message.to_string()), cx);
+            })
+            .log_err();
+    }
+
+    /// Runs the tasks that `template` depends on, then `template` itself, and returns once
+    /// they have succeeded or, for background tasks, are ready.
+    pub fn run_task_and_dependencies(
+        workspace: WeakEntity<Self>,
+        template: TaskTemplate,
+        task_context: TaskContext,
+        worktree_id: Option<WorktreeId>,
+        ancestors: Vec<String>,
+        mut cx: AsyncWindowContext,
+    ) -> LocalBoxFuture<'static, anyhow::Result<()>> {
+        async move {
+            if !template.depends_on.is_empty() {
+                Self::run_task_dependencies(
+                    workspace.clone(),
+                    template.clone(),
+                    task_context.clone(),
+                    worktree_id,
+                    ancestors,
+                    cx.clone(),
+                )
+                .await?;
+            }
+            if template.command.trim().is_empty() {
+                return Ok(());
+            }
+            let task = template
+                .resolve_task("dependency", &task_context)
+                .with_context(|| {
+                    t!(
+                        "Couldn't resolve the variables of the task “{label}”",
+                        label = template.label
+                    )
+                })?;
+            Self::save_for_task(&workspace, task.resolved.save, &mut cx).await;
+            let status = workspace.update_in(&mut cx, |workspace, window, cx| {
+                workspace.spawn_in_terminal(task.resolved, window, cx)
+            })?;
+            let status = status.await.transpose()?;
+            anyhow::ensure!(
+                status.is_some_and(|status| status.success()),
+                "{}",
+                t!("The task “{label}” failed", label = template.label)
+            );
+            Ok(())
+        }
+        .boxed_local()
+    }
+
+    async fn run_task_dependencies(
+        workspace: WeakEntity<Self>,
+        template: TaskTemplate,
+        task_context: TaskContext,
+        worktree_id: Option<WorktreeId>,
+        ancestors: Vec<String>,
+        mut cx: AsyncWindowContext,
+    ) -> anyhow::Result<()> {
+        let mut dependencies = Vec::new();
+        for label in &template.depends_on {
+            anyhow::ensure!(
+                !ancestors.contains(label),
+                "{}",
+                t!("The task “{label}” depends on itself", label = label)
+            );
+            let dependency = workspace
+                .update(&mut cx, |workspace, cx| {
+                    let inventory = workspace
+                        .project()
+                        .read(cx)
+                        .task_store()
+                        .read(cx)
+                        .task_inventory()?;
+                    Some(
+                        inventory
+                            .read(cx)
+                            .task_template_by_label(None, worktree_id, label, cx),
+                    )
+                })?
+                .with_context(|| t!("Couldn't find the task “{label}”", label = label))?
+                .await
+                .with_context(|| t!("Couldn't find the task “{label}”", label = label))?;
+            let mut ancestors = ancestors.clone();
+            ancestors.push(label.clone());
+            dependencies.push(Self::run_task_and_dependencies(
+                workspace.clone(),
+                dependency,
+                task_context.clone(),
+                worktree_id,
+                ancestors,
+                cx.clone(),
+            ));
+        }
+        match template.depends_order {
+            DependsOrder::Parallel => {
+                futures::future::try_join_all(dependencies).await?;
+            }
+            DependsOrder::Sequence => {
+                for dependency in dependencies {
+                    dependency.await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn save_for_task(
@@ -382,6 +531,143 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use task::TaskTemplate;
+
+    /// Records the commands it is asked to run; the command `fail` fails.
+    struct RecordingTerminalProvider {
+        commands: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TerminalProvider for RecordingTerminalProvider {
+        fn spawn(
+            &self,
+            task: SpawnInTerminal,
+            _window: &mut Window,
+            cx: &mut App,
+        ) -> Task<Option<Result<ExitStatus>>> {
+            let command = task.command.unwrap_or_default();
+            self.commands.lock().push(command.clone());
+            cx.spawn(async move |_| {
+                let status = if command == "fail" {
+                    // The shape of a Unix wait status with exit code 1.
+                    <ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(1 << 8)
+                } else {
+                    ExitStatus::default()
+                };
+                Some(Ok(status))
+            })
+        }
+    }
+
+    async fn run_task_with_dependencies(
+        label: &str,
+        cx: &mut TestAppContext,
+    ) -> (Vec<String>, Option<ScheduledTaskResult>) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let tasks = json!([
+            { "label": "install", "command": "install" },
+            { "label": "build", "command": "build", "depends_on": ["install"] },
+            { "label": "lint", "command": "lint" },
+            { "label": "all", "depends_on": ["build", "lint"], "depends_order": "sequence" },
+            { "label": "serve", "command": "serve", "depends_on": ["all"] },
+            { "label": "broken", "command": "fail" },
+            { "label": "after broken", "command": "never", "depends_on": ["broken"] },
+            { "label": "cycle a", "command": "never", "depends_on": ["cycle b"] },
+            { "label": "cycle b", "command": "never", "depends_on": ["cycle a"] },
+        ]);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/root",
+            json!({ ".cheetah": { "tasks.json": tasks.to_string() } }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        cx.run_until_parked();
+
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let result = Arc::new(Mutex::new(None));
+        let worktree_id = project
+            .read_with(cx, |project, cx| {
+                project
+                    .worktrees(cx)
+                    .next()
+                    .map(|worktree| worktree.read(cx).id())
+            })
+            .expect("the project has a worktree");
+        let template = workspace.update(cx, |workspace, cx| {
+            workspace
+                .project()
+                .read(cx)
+                .task_store()
+                .read(cx)
+                .task_inventory()
+                .expect("a local project has a task inventory")
+                .read(cx)
+                .task_template_by_label(None, Some(worktree_id), label, cx)
+        });
+        let task = template
+            .await
+            .expect("the task is in tasks.json")
+            .resolve_task("test", &TaskContext::default())
+            .expect("the task resolves");
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_terminal_provider(RecordingTerminalProvider {
+                commands: commands.clone(),
+            });
+            workspace.schedule_resolved_task_with_completion(
+                TaskSourceKind::Worktree {
+                    id: worktree_id,
+                    directory_in_worktree: util::rel_path::rel_path(".cheetah").into(),
+                    id_base: "test".into(),
+                },
+                task,
+                false,
+                {
+                    let result = result.clone();
+                    move |outcome, _| *result.lock() = Some(outcome)
+                },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let commands = commands.lock().clone();
+        let result = *result.lock();
+        (commands, result)
+    }
+
+    #[gpui::test]
+    async fn test_dependencies_run_first_and_in_order(cx: &mut TestAppContext) {
+        let (commands, result) = run_task_with_dependencies("serve", cx).await;
+        assert_eq!(commands, ["install", "build", "lint", "serve"]);
+        assert_eq!(result, Some(ScheduledTaskResult::Success));
+    }
+
+    #[gpui::test]
+    async fn test_a_task_of_only_dependencies_runs_no_command(cx: &mut TestAppContext) {
+        let (commands, result) = run_task_with_dependencies("all", cx).await;
+        assert_eq!(commands, ["install", "build", "lint"]);
+        assert_eq!(result, Some(ScheduledTaskResult::Success));
+    }
+
+    #[gpui::test]
+    async fn test_a_failed_dependency_stops_the_task(cx: &mut TestAppContext) {
+        let (commands, result) = run_task_with_dependencies("after broken", cx).await;
+        assert_eq!(commands, ["fail"]);
+        assert_eq!(result, Some(ScheduledTaskResult::SpawnFailed));
+    }
+
+    #[gpui::test]
+    async fn test_tasks_that_depend_on_each_other_do_not_run(cx: &mut TestAppContext) {
+        let (commands, result) = run_task_with_dependencies("cycle a", cx).await;
+        assert!(commands.is_empty(), "ran {commands:?}");
+        assert_eq!(result, Some(ScheduledTaskResult::SpawnFailed));
+    }
 
     struct Fixture {
         workspace: Entity<Workspace>,
