@@ -129,6 +129,12 @@ const CONNECTION_INITIALIZE_QUERY: &str = sql!(
     PRAGMA foreign_keys=TRUE;
 );
 
+#[cfg(any(test, feature = "test-support"))]
+const TEST_CONNECTION_INITIALIZE_QUERY: &str = sql!(
+    PRAGMA foreign_keys=TRUE;
+    PRAGMA read_uncommitted=TRUE;
+);
+
 const DB_INITIALIZE_QUERY: &str = sql!(
     PRAGMA busy_timeout=500;
     PRAGMA journal_mode=WAL;
@@ -245,14 +251,12 @@ async fn open_or_recreate_main_db<M: Migrator>(db_path: &Path) -> Option<ThreadS
 }
 
 fn is_unrecoverable_db_error(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| {
-            cause.downcast_ref::<MigrationChangedError>().is_some()
-                || cause
-                    .downcast_ref::<SqliteError>()
-                    .is_some_and(SqliteError::is_corruption)
-        })
+    error.chain().any(|cause| {
+        cause.downcast_ref::<MigrationChangedError>().is_some()
+            || cause
+                .downcast_ref::<SqliteError>()
+                .is_some_and(SqliteError::is_corruption)
+    })
 }
 
 /// Renames the database file and its `-wal` / `-shm` sidecars to a timestamped backup name
@@ -350,7 +354,10 @@ pub async fn open_test_db<M: Migrator>(db_name: &str) -> ThreadSafeConnection {
 
     ThreadSafeConnection::builder::<M>(db_name, false)
         .with_db_initialization_query(DB_INITIALIZE_QUERY)
-        .with_connection_initialize_query(CONNECTION_INITIALIZE_QUERY)
+        // In-memory databases share one cache between connections, where a
+        // reader's table lock fails a write at once with `SQLITE_LOCKED`
+        // (`busy_timeout` doesn't apply). Reading uncommitted takes no such lock.
+        .with_connection_initialize_query(TEST_CONNECTION_INITIALIZE_QUERY)
         // Serialize queued writes via a mutex and run them synchronously
         .with_write_queue_constructor(locking_queue())
         .build()
