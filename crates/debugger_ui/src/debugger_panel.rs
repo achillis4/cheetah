@@ -256,11 +256,7 @@ impl DebugPanel {
             seen = token;
             if let Some(url) = url {
                 server_ready.opened.set(true);
-                // A browser tab of Cheetah's own, whatever `open_links` says about links.
-                match cx.build_action("browser::OpenUrl", Some(serde_json::json!({ "url": url }))) {
-                    Ok(open) => window.dispatch_action(open, cx),
-                    Err(_) => cx.open_url(&url),
-                }
+                workspace::open_page(&url, window, cx);
             }
         })
         .detach();

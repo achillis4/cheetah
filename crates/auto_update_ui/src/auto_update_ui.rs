@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use auto_update::{AutoUpdater, release_notes_url};
+use auto_update::{AutoUpdater, ViewReleaseNotes, release_notes_url};
 use gpui::{
-    App, DismissEvent, EventEmitter, FocusHandle, Focusable, TaskExt, Window, actions,
-    prelude::*,
+    App, DismissEvent, EventEmitter, FocusHandle, Focusable, TaskExt, Window, actions, prelude::*,
 };
 use i18n::t;
 use release_channel::ReleaseChannel;
@@ -29,6 +28,10 @@ actions!(
 pub fn init(cx: &mut App) {
     notify_if_app_was_updated(cx);
     cx.observe_new(|workspace: &mut Workspace, _window, cx| {
+        // Takes the place of the application's handler, which has no window to open a tab in.
+        workspace.register_action(|workspace, _: &ViewReleaseNotes, window, cx| {
+            view_release_notes_locally(workspace, window, cx);
+        });
         workspace.register_action(|workspace, _: &ViewReleaseNotesLocally, window, cx| {
             view_release_notes_locally(workspace, window, cx);
         });
@@ -44,11 +47,11 @@ pub fn init(cx: &mut App) {
 
 fn view_release_notes_locally(
     _workspace: &mut Workspace,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
     if let Some(url) = release_notes_url(cx) {
-        cx.open_url(&url);
+        workspace::open_page(&url, window, cx);
     }
 }
 

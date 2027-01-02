@@ -677,8 +677,8 @@ impl RenderOnce for ExtensionCard {
                                                     cx,
                                                 )
                                             })
-                                            .on_click(move |_, _, cx| {
-                                                cx.open_url(&repository_url);
+                                            .on_click(move |_, window, cx| {
+                                                workspace::open_page(&repository_url, window, cx);
                                             }),
                                     )
                                 })

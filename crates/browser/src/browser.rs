@@ -921,6 +921,7 @@ pub fn open_beside(
 
 pub fn init(cx: &mut App) {
     workspace::set_link_opener(open_link, cx);
+    workspace::set_page_opener(open_page, cx);
     workspace::register_serializable_item::<BrowserView>(cx);
     workspace::register_project_item::<BrowserView>(cx);
     site_permissions::init(cx);
@@ -1092,9 +1093,14 @@ fn close_browsing_tabs(pane: &Entity<Pane>, window: &mut Window, cx: &mut App) {
 }
 
 fn open_link(url: &str, window: &mut Window, cx: &mut App) -> bool {
-    if !opens_here(url, cx) {
-        return false;
-    }
+    opens_here(url, cx) && open_in_tab(url, window, cx)
+}
+
+fn open_page(url: &str, window: &mut Window, cx: &mut App) -> bool {
+    is_enabled(cx) && is_web_page(url) && open_in_tab(url, window, cx)
+}
+
+fn open_in_tab(url: &str, window: &mut Window, cx: &mut App) -> bool {
     let Some(workspace) = Workspace::for_window(window, cx) else {
         return false;
     };

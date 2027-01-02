@@ -1291,6 +1291,24 @@ pub fn set_link_opener(opener: LinkOpener, cx: &mut App) {
     cx.set_global(GlobalLinkOpener(opener));
 }
 
+struct GlobalPageOpener(LinkOpener);
+
+impl Global for GlobalPageOpener {}
+
+pub fn set_page_opener(opener: LinkOpener, cx: &mut App) {
+    cx.set_global(GlobalPageOpener(opener));
+}
+
+/// Opens a page that belongs with what the user is doing, such as release notes or the server
+/// being debugged, in a tab of Cheetah's browser whatever `open_links` says. Goes to the system's
+/// browser if Cheetah's is turned off.
+pub fn open_page(url: &str, window: &mut Window, cx: &mut App) {
+    let opener = cx.try_global::<GlobalPageOpener>().map(|opener| opener.0);
+    if !opener.is_some_and(|open| open(url, window, cx)) {
+        cx.open_url(url);
+    }
+}
+
 /// Opens a link that the user found in a file, a terminal or a preview, in Cheetah's own browser
 /// if they prefer it. Everything else, like signing in, uses `App::open_url`, because the user's
 /// accounts are in the system's browser.
