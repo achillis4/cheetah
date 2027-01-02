@@ -20,6 +20,7 @@ use ui::prelude::*;
 use util::ResultExt as _;
 use workspace::{
     Workspace,
+    invalid_item_view::InvalidItemView,
     item::{Item, ItemEvent, SaveOptions},
 };
 
@@ -51,7 +52,14 @@ fn open_file(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    // The tab that says a file can't be opened is the one the hex editor takes the place of.
+    let unopened = workspace
+        .active_item(cx)
+        .and_then(|item| item.downcast::<InvalidItemView>());
     let path = action.path.clone().or_else(|| {
+        if let Some(unopened) = &unopened {
+            return Some(unopened.read(cx).abs_path.to_path_buf());
+        }
         let project_path = workspace.active_item(cx)?.project_path(cx)?;
         workspace
             .project()
@@ -73,6 +81,11 @@ fn open_file(
             let buffer = Buffer::open(&path)?;
             let item = cx.new(|cx| HexEditor::new(buffer, window, cx));
             workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+        }
+        if let Some(unopened) = unopened.filter(|unopened| *unopened.read(cx).abs_path == *path) {
+            workspace.active_pane().update(cx, |pane, cx| {
+                pane.remove_item(unopened.entity_id(), false, false, window, cx)
+            });
         }
         anyhow::Ok(())
     })();
@@ -161,11 +174,11 @@ fn inspect(bytes: &[u8]) -> Vec<(&'static str, String)> {
     if let Some(Ok(bytes)) = bytes.get(..4).map(<[u8; 4]>::try_from) {
         values.push(("u32", u32::from_le_bytes(bytes).to_string()));
         values.push(("i32", i32::from_le_bytes(bytes).to_string()));
-        values.push(("f32", f32::from_le_bytes(bytes).to_string()));
+        values.push(("f32", format!("{:e}", f32::from_le_bytes(bytes))));
     }
     if let Some(Ok(bytes)) = bytes.get(..8).map(<[u8; 8]>::try_from) {
         values.push(("u64", u64::from_le_bytes(bytes).to_string()));
-        values.push(("f64", f64::from_le_bytes(bytes).to_string()));
+        values.push(("f64", format!("{:e}", f64::from_le_bytes(bytes))));
     }
     values
 }
@@ -584,6 +597,7 @@ impl Render for HexEditor {
                 h_flex()
                     .px_3()
                     .py_1()
+                    .flex_wrap()
                     .gap_4()
                     .border_t_1()
                     .border_color(cx.theme().colors().border)
