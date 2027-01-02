@@ -95,9 +95,12 @@ async fn main() -> Result<()> {
 
     validate_extension_manifest(&manifest)?;
     let extension_provides = manifest.provides();
-    // Cheetah's commands and web view panels aren't among the registry's features, but an
-    // extension may provide only those.
-    let provides_cheetah_ui = !manifest.commands.is_empty() || !manifest.webview_panels.is_empty();
+    // What Cheetah's API adds isn't among Zed's registry's features, but an extension may
+    // provide only that.
+    let provides_cheetah_ui = !manifest.commands.is_empty()
+        || !manifest.webview_panels.is_empty()
+        || !manifest.custom_editors.is_empty()
+        || !manifest.walkthroughs.is_empty();
     if !(extension_provides.is_empty() && provides_cheetah_ui) {
         validate_extension_features(&extension_provides)?;
     }

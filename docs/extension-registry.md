@@ -37,7 +37,18 @@ that page is opened, as `extension_auto_update` and `auto_update_extensions` all
 
 ## Publishing
 
-1. Package the extension with the extension CLI (`crates/extension_cli`), which writes
-   `archive.tar.gz`.
-2. Attach the archive to a release of the extension's repository.
-3. Add or change its entry in the index, with the same `id` and `version` as the manifest.
+With the extension in its own GitHub repository, named by `repository` in `extension.toml`:
+
+```sh
+script/cheetah-extension publish ../my-extension --dry-run  # shows what would happen
+script/cheetah-extension publish ../my-extension
+```
+
+It packages the extension, makes a release `v<version>` with the archive, and opens a pull
+request that lists it in the registry (`--registry owner/repository` for another one). It needs
+the GitHub CLI, signed in.
+
+By hand: attach the archive from `script/cheetah-extension package` to a release, then add or
+change the entry in the index, with the same `id` and `version` as the manifest.
+
+See [cheetah-extension-api.md](cheetah-extension-api.md) for writing one.

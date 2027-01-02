@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# Makes, packages and publishes extensions that use Cheetah's API.
+set -euo pipefail
+
+repository="$(cd "$(dirname "$0")/.." && pwd)"
+registry="achillis4/cheetah-extensions"
+
+usage() {
+    cat >&2 <<USAGE
+Usage:
+  script/cheetah-extension new <directory>
+  script/cheetah-extension package <directory>
+  script/cheetah-extension publish <directory> [--registry owner/repository] [--dry-run]
+USAGE
+    exit 2
+}
+
+fail() {
+    echo "error: $1" >&2
+    exit 1
+}
+
+# Reads a top-level string of extension.toml.
+manifest_value() {
+    sed -n "/^\[/q; s/^$2[[:space:]]*=[[:space:]]*\"\(.*\)\"[[:space:]]*\$/\1/p" "$1/extension.toml"
+}
+
+new() {
+    local directory="$1"
+    [ -e "$directory" ] && fail "$directory already exists"
+    local id crate
+    id="$(basename "$directory" | tr '[:upper:]_ ' '[:lower:]--' | tr -cd 'a-z0-9-')"
+    [ -n "$id" ] || fail "the directory's name needs letters or digits"
+    crate="$(echo "$id" | tr '-' '_')"
+    mkdir -p "$directory/src" "$directory/webview"
+
+    cat > "$directory/extension.toml" <<MANIFEST
+id = "$id"
+name = "$id"
+description = "Describe what $id does, in a sentence."
+version = "0.1.0"
+schema_version = 1
+authors = ["Your Name"]
+repository = "https://github.com/OWNER/$id"
+
+# Run from the command palette.
+[commands.greet]
+title = "Greet"
+description = "Shows a message."
+
+# A panel showing webview/notes.html.
+[webview_panels.notes]
+title = "Notes"
+dock = "right"
+entry = "notes.html"
+MANIFEST
+
+    cat > "$directory/Cargo.toml" <<CARGO
+[package]
+name = "$crate"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/$crate.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+serde_json = "1.0"
+zed_extension_api = { git = "https://github.com/achillis4/cheetah", features = ["cheetah"] }
+
+[workspace]
+CARGO
+
+    cat > "$directory/src/$crate.rs" <<'SOURCE'
+use serde_json::{Value, json};
+use zed_extension_api::cheetah::{CheetahExtension, MessageLevel, Webview, window};
+use zed_extension_api as zed;
+
+struct MyExtension;
+
+impl zed::Extension for MyExtension {
+    fn new() -> Self {
+        Self
+    }
+}
+
+impl CheetahExtension for MyExtension {
+    fn run_command(&mut self, id: &str, _args: Value) -> Result<(), String> {
+        match id {
+            "greet" => {
+                window::show_message(MessageLevel::Information, "Hello from Cheetah", &[])?;
+                Ok(())
+            }
+            _ => Err(format!("unknown command {id}")),
+        }
+    }
+
+    fn webview_message(&mut self, webview: Webview, _id: &str, message: Value) {
+        if let Err(error) = webview.post_message(&json!({ "received": message })) {
+            eprintln!("couldn't answer the page: {error}");
+        }
+    }
+}
+
+zed_extension_api::register_cheetah_extension!(MyExtension);
+SOURCE
+
+    cat > "$directory/webview/notes.html" <<'PAGE'
+<!doctype html>
+<meta charset="utf-8">
+<title>Notes</title>
+<button id="send">Send a message to the extension</button>
+<pre id="answers"></pre>
+<!-- Pages can't run inline scripts. -->
+<script src="notes.js"></script>
+PAGE
+
+    cat > "$directory/webview/notes.js" <<'SCRIPT'
+const cheetah = acquireCheetahApi();
+document.getElementById("send").onclick = () => cheetah.postMessage("hello");
+window.addEventListener("message", (event) => {
+  document.getElementById("answers").textContent += JSON.stringify(event.data) + "\n";
+});
+SCRIPT
+
+    printf 'target/\ndist/\nextension.wasm\n' > "$directory/.gitignore"
+    printf '# %s\n\nDescribe the extension here.\n' "$id" > "$directory/README.md"
+    echo "Made $directory. In Cheetah, run \"extensions: install dev extension\" and choose it."
+}
+
+package() {
+    local directory
+    directory="$(cd "$1" && pwd)" || fail "no directory $1"
+    [ -f "$directory/extension.toml" ] || fail "$directory has no extension.toml"
+    local id version
+    id="$(manifest_value "$directory" id)"
+    version="$(manifest_value "$directory" version)"
+    [ -n "$id" ] && [ -n "$version" ] || fail "extension.toml needs an id and a version"
+    mkdir -p "$directory/dist"
+    cargo run --quiet --manifest-path "$repository/Cargo.toml" -p extension_cli -- \
+        --source-dir "$directory" \
+        --output-dir "$directory/dist" \
+        --scratch-dir "${XDG_CACHE_HOME:-$HOME/.cache}/cheetah-extension"
+    mv "$directory/dist/archive.tar.gz" "$directory/dist/$id-$version.tar.gz"
+    echo "Packaged $directory/dist/$id-$version.tar.gz"
+}
+
+publish() {
+    local directory="$1"
+    shift
+    local dry_run=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --registry) [ $# -ge 2 ] || usage; registry="$2"; shift 2 ;;
+            --dry-run) dry_run=1; shift ;;
+            *) usage ;;
+        esac
+    done
+    directory="$(cd "$directory" && pwd)" || fail "no directory $directory"
+    command -v gh >/dev/null || fail "publishing needs the GitHub CLI, gh"
+
+    local id version name description source
+    id="$(manifest_value "$directory" id)"
+    version="$(manifest_value "$directory" version)"
+    name="$(manifest_value "$directory" name)"
+    description="$(manifest_value "$directory" description)"
+    source="$(manifest_value "$directory" repository)"
+    source="${source#https://github.com/}"
+    source="${source%.git}"
+    case "$source" in
+        OWNER/* | "" | *://*) fail "set \"repository\" in extension.toml to the extension's GitHub address" ;;
+    esac
+
+    package "$directory"
+    local archive="$directory/dist/$id-$version.tar.gz"
+    local url="https://github.com/$source/releases/download/v$version/$id-$version.tar.gz"
+    local entry
+    entry="$(python3 -I -c 'import json, sys; print(json.dumps(dict(zip(("id", "name", "version", "description", "url"), sys.argv[1:]))))' \
+        "$id" "$name" "$version" "$description" "$url")"
+
+    if [ -n "$dry_run" ]; then
+        echo "Would release v$version of $source with $archive"
+        echo "Would ask $registry to list: $entry"
+        return
+    fi
+
+    gh release create "v$version" "$archive" --repo "$source" --title "$name $version" --notes "$description"
+
+    local work branch head
+    work="$(mktemp -d)"
+    branch="publish-$id-$version"
+    gh repo clone "$registry" "$work/registry" -- --quiet --depth 1
+    cd "$work/registry"
+    git checkout --quiet -b "$branch"
+    python3 -I - "$entry" <<'PYTHON'
+import json, sys
+
+entry = json.loads(sys.argv[1])
+with open("index.json") as file:
+    index = json.load(file)
+others = [item for item in index["extensions"] if item["id"] != entry["id"]]
+index["extensions"] = sorted(others + [entry], key=lambda item: item["id"])
+with open("index.json", "w") as file:
+    json.dump(index, file, indent=2, ensure_ascii=False)
+    file.write("\n")
+PYTHON
+    git commit --quiet -am "List $name $version"
+    head="$branch"
+    if ! git push --quiet origin "$branch" 2>/dev/null; then
+        # Not a maintainer of the registry: propose the change from a fork.
+        gh repo fork --remote --remote-name fork
+        git push --quiet fork "$branch"
+        head="$(gh api user -q .login):$branch"
+    fi
+    gh pr create --repo "$registry" --head "$head" --title "List $name $version" --body "$url"
+}
+
+[ $# -ge 2 ] || usage
+command="$1"
+shift
+case "$command" in
+    new) [ $# -eq 1 ] || usage; new "$1" ;;
+    package) [ $# -eq 1 ] || usage; package "$1" ;;
+    publish) publish "$@" ;;
+    *) usage ;;
+esac
